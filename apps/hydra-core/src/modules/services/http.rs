@@ -97,6 +97,43 @@ impl From<BackendInput> for Backend {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RelaySubstitutionInput {
+    None,
+    #[default]
+    Responses,
+    Both,
+}
+
+/// Additive (relay with fake flags, DECISIONS065): the operator-named relay
+/// destination. Presence selects `Relay to another host` in the traffic-handling
+/// dropdown; absence keeps capture-in-place. Validation happens on the domain
+/// model (`hydra_domain::Service::validate`) so Core and Guard enforce the same
+/// limits.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelayInput {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub substitute: RelaySubstitutionInput,
+}
+
+impl From<RelayInput> for hydra_domain::RelayConfig {
+    fn from(value: RelayInput) -> Self {
+        Self {
+            host: value.host,
+            port: value.port,
+            substitute: match value.substitute {
+                RelaySubstitutionInput::None => hydra_domain::RelaySubstitution::None,
+                RelaySubstitutionInput::Responses => hydra_domain::RelaySubstitution::Responses,
+                RelaySubstitutionInput::Both => hydra_domain::RelaySubstitution::Both,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Auth(AuthFailure),
@@ -161,6 +198,19 @@ pub struct ServiceInput {
     pub enabled: bool,
     #[serde(default = "history_enabled")]
     pub retain_history: bool,
+    /// Additive (DECISIONS064): framing parameters for the `delimiter`,
+    /// `fixed_size` and `length_prefix` decoder ids; absent for `raw`, `utf8`
+    /// and `http`. Validated by the domain snapshot validator on save, so an
+    /// inconsistent id/parameter pair or an over-limit value is a typed 400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub framing: Option<hydra_domain::FramingProfile>,
+    /// Additive (DECISIONS065): optional relay destination. Absent keeps
+    /// capture-in-place; invalid values are a typed 400 through the domain
+    /// snapshot validator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub relay: Option<RelayInput>,
 }
 /// Convert an internal desired snapshot to its public HTTP representation.
 pub(crate) fn public_desired(desired: super::Desired) -> serde_json::Value {
@@ -176,6 +226,8 @@ impl ServiceInput {
             protocol_id: self.protocol_id,
             enabled: self.enabled,
             retain_history: self.retain_history,
+            framing: self.framing,
+            relay: self.relay.map(Into::into),
         })
     }
 }
@@ -602,12 +654,145 @@ mod backend_input_tests {
             .map_err(|error| format!("{error:?}"))
     }
 
+    /// RED (task 12 / DECISIONS064): the service API accepts the additive
+    /// framing parameters for the framing decoder ids, keeps legacy bodies
+    /// (no `framing` field) exactly as before, and the snapshot validator
+    /// rejects inconsistent id/parameter pairs with a typed reason.
+    #[test]
+    fn framing_input_is_accepted_legacy_bodies_unchanged_and_invalid_pairs_refused() {
+        // Legacy body: no `framing` field at all — byte-for-byte the previous
+        // behaviour.
+        let legacy = build(guard_body()).unwrap();
+        assert_eq!(legacy.framing, None);
+        assert_eq!(legacy.protocol_id, "raw");
+
+        // delimiter decoder with matching parameters: accepted and validated.
+        // Delimiter `bytes` deserialize as a byte array.
+        let mut delimiter_body = guard_body();
+        delimiter_body["protocol_id"] = "delimiter".into();
+        delimiter_body["framing"] = serde_json::json!({
+            "framing": {"kind": "delimiter", "delimiter": [13, 10]},
+            "max_frame": 8192
+        });
+        let service = build(delimiter_body).unwrap();
+        assert_eq!(service.protocol_id, "delimiter");
+        assert!(service.framing.is_some());
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![service]
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // utf8 with framing parameters: refused by the snapshot validator.
+        let mut utf8_body = guard_body();
+        utf8_body["protocol_id"] = "utf8".into();
+        utf8_body["framing"] = serde_json::json!({
+            "framing": {"kind": "fixed_size", "size": 64},
+            "max_frame": 1024
+        });
+        let service = build(utf8_body).unwrap();
+        let error = ServiceSnapshot {
+            revision: 1,
+            services: vec![service],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.contains("utf8"), "{error}");
+
+        // length_prefix without parameters: refused.
+        let mut bare = guard_body();
+        bare["protocol_id"] = "length_prefix".into();
+        let service = build(bare).unwrap();
+        let error = ServiceSnapshot {
+            revision: 1,
+            services: vec![service],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.contains("length_prefix"), "{error}");
+    }
+
     #[test]
     fn absent_backend_is_refused_there_is_no_legacy_default() {
         let mut body = guard_body();
         body.as_object_mut().unwrap().remove("backend");
         let error = build(body).unwrap_err();
         assert!(error.contains("backend"), "{error}");
+    }
+
+    /// RED (DECISIONS065): the service form can send an optional relay
+    /// destination; a legacy body without the field keeps working; invalid
+    /// values reach the typed 400 path via the domain validator.
+    #[test]
+    fn relay_input_is_accepted_validated_and_optional() {
+        // Legacy body: no relay field at all.
+        let legacy = build(guard_body()).unwrap();
+        assert_eq!(legacy.relay, None);
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![legacy]
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // A valid relay destination survives the DTO boundary.
+        let mut relayed = guard_body();
+        relayed["relay"] = serde_json::json!({
+            "host": "10.213.77.9",
+            "port": 21080,
+            "substitute": "both"
+        });
+        let service = build(relayed).unwrap();
+        assert_eq!(
+            service.relay,
+            Some(hydra_domain::RelayConfig {
+                host: "10.213.77.9".into(),
+                port: 21080,
+                substitute: hydra_domain::RelaySubstitution::Both,
+            })
+        );
+        assert!(
+            ServiceSnapshot {
+                revision: 1,
+                services: vec![service]
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // The substitution default is `responses` when the field is omitted.
+        let mut default_sub = guard_body();
+        default_sub["relay"] = serde_json::json!({"host": "dest.example", "port": 9999});
+        let service = build(default_sub).unwrap();
+        assert_eq!(
+            service.relay.as_ref().unwrap().substitute,
+            hydra_domain::RelaySubstitution::Responses
+        );
+
+        // Invalid values are typed 400s through the domain validator.
+        for (host, port) in [("", 80u16), ("a".repeat(254).as_str(), 80), ("dest", 0)] {
+            let mut bad = guard_body();
+            bad["relay"] = serde_json::json!({"host": host, "port": port});
+            let service = build(bad).unwrap();
+            let error = ServiceSnapshot {
+                revision: 1,
+                services: vec![service],
+            }
+            .validate()
+            .unwrap_err();
+            assert!(error.contains("relay"), "{host}:{port}: {error}");
+        }
+
+        // An unknown substitution value fails deserialization (typed 400).
+        let mut unknown = guard_body();
+        unknown["relay"] =
+            serde_json::json!({"host": "dest", "port": 80, "substitute": "both_ways"});
+        assert!(serde_json::from_value::<ServiceInput>(unknown).is_err());
     }
 
     #[test]

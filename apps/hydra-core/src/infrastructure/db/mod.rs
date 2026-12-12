@@ -67,6 +67,8 @@ impl Database {
                 (12,include_str!("../../../../../migrations/0012_traffic_search.sql")),
                 (13,include_str!("../../../../../migrations/0013_farm_retry.sql")),
                 (14,include_str!("../../../../../migrations/0014_account_management.sql")),
+                // Task 14: flagged-stream marks (display and retention only, never a finding).
+                (37,include_str!("../../../../../migrations/0037_traffic_flag_marks.sql")),
 
             ] {
                 let checksum=format!("{:x}",Sha256::digest(migration.as_bytes()));
@@ -92,11 +94,19 @@ impl Database {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> anyhow::Result<T> + Send + 'static,
     {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("database busy"))?;
+        // A caller that races with a saturated pool waits briefly for a slot
+        // instead of failing immediately: a refused `run` looks like a failed
+        // operation to callers and may kill work that merely overlapped
+        // transient load. The wait stays bounded so latency cannot grow.
+        let permit = match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.slots.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => return Err(anyhow::anyhow!("database busy")),
+        };
         let connection = self.connection.clone();
         #[cfg(test)]
         let commits = self.commits.clone();
@@ -232,4 +242,38 @@ fn protect_storage(path: &Path) -> anyhow::Result<()> {
             .sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    async fn open_test_db() -> (Database, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("hydra-db-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        (Database::open(path.join("db")).await.unwrap(), path)
+    }
+
+    /// A transient permit shortage must wait for a slot instead of instantly
+    /// failing the caller: callers treat a `run` error as a failed operation
+    /// and may kill work that merely raced with a busy pool.
+    #[tokio::test]
+    async fn saturated_pool_waits_instead_of_failing_fast() {
+        let (db, path) = open_test_db().await;
+        let held = db.exhaust_for_test();
+        assert!(!held.is_empty());
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(held);
+        });
+        let result = db.run(|_| Ok(7)).await.unwrap();
+        release.await.unwrap();
+        assert_eq!(result, 7);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

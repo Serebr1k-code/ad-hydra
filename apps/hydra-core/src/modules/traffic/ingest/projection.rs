@@ -154,6 +154,22 @@ pub fn project_capture(
         durable_prefix.map_or(Value::Null, Value::from),
     );
     row.insert("wire_bytes".into(), wire_bytes.into());
+    // Additive (Task 11): original transport payload bytes for per-packet
+    // observations only. Guard sends `tcp_segment`/`udp_datagram` rows whose
+    // wire counters carry the pre-truncation payload length (the wire proto
+    // has no separate wire_bytes field; Guard sets body_bytes_seen/body_length
+    // to the original length in telemetry/encode.rs). Parsed message producers
+    // have message-level totals, not per-packet sizes, so they store no field
+    // at all: absent is unknown, never approximated by a counter.
+    if matches!(
+        message.message_type.as_str(),
+        "tcp_segment" | "udp_datagram"
+    ) {
+        row.insert(
+            "packet_size".into(),
+            capture.counters.body_bytes_seen.into(),
+        );
+    }
     row.insert("entity_bytes".into(), capture.counters.entity_bytes.into());
     row.insert(
         "parsed_through".into(),
@@ -240,6 +256,12 @@ pub fn project_capture(
             .into_owned()
             .into(),
     );
+    // Additive retained ORIGINAL bytes (hex pairs) for byte search. This is the
+    // un-lossy captured prefix, not the decoded text; rows dropped by the row
+    // cap lose it together with the preview and are counted as byte-unavailable.
+    if !capture.preview.is_empty() {
+        row.insert("preview_hex".into(), encode_hex(&capture.preview).into());
+    }
     row.insert("preview_offset".into(), capture.preview_offset.into());
     row.insert("preview_truncated".into(), capture.preview_truncated.into());
     row.insert("fields".into(), Value::Object(fields));
@@ -459,6 +481,7 @@ fn fit(row: &mut Value, truncation: &mut TruncationFlags) -> Result<(), Projecti
     set_array(row, "trailers");
     set_map(row, "fields");
     set_str(row, "preview", "");
+    remove_key(row, "preview_hex");
     truncation.inspection |= row.get("inspection").is_some_and(|value| !value.is_null());
     if let Some(object) = row.as_object_mut() {
         object.insert("inspection".into(), Value::Null);
@@ -617,6 +640,12 @@ fn set_map_prefix(row: &mut Value, key: &str, entries: &[(String, Value)]) {
     }
 }
 
+fn remove_key(row: &mut Value, key: &str) {
+    if let Some(map) = row.as_object_mut() {
+        map.remove(key);
+    }
+}
+
 fn set_str(row: &mut Value, key: &str, value: &str) {
     if let Some(map) = row.as_object_mut() {
         map.insert(key.to_owned(), value.into());
@@ -642,6 +671,17 @@ fn set_flag(row: &mut Value, key: &str, dropped: bool) {
     if let Some(map) = row.as_object_mut() {
         map.insert(key.to_owned(), true.into());
     }
+}
+
+/// Bounded hex encoding of retained bytes (lowercase pairs, no separators).
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0xf)] as char);
+    }
+    out
 }
 
 /// Truncate text to a byte cap on a character boundary.

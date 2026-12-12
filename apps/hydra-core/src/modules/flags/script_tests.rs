@@ -263,7 +263,81 @@ async fn configuration_and_regex_survive_reopen() {
     );
     assert_eq!(view.config.revision, 1);
     assert!(!view.config.enabled);
-    assert_eq!(reopened.extract(b"ALT123 FLAG456").unwrap(), ["ALT123"]);
+    // DECISIONS065: the system pattern (Settings) is the ONE source of truth,
+    // so the reopened Farm/submission regex comes from the system pattern
+    // `FLAG[0-9]+`; the saved submitter pattern stays in the submitter form
+    // data only.
+    assert_eq!(reopened.extract(b"ALT123 FLAG456").unwrap(), ["FLAG456"]);
+}
+
+/// RED (DECISIONS065b): saving the system pattern in Settings immediately
+/// recompiles and replaces the live regex used by Farm extraction, import and
+/// validation; an invalid pattern never replaces a working one.
+#[tokio::test]
+async fn replacing_the_system_pattern_updates_the_live_regex_and_keeps_a_working_one() {
+    let fixture = fixture(b"exit 0\n").await;
+    let f = &fixture.flags;
+    assert_eq!(f.extract(b"x FLAG123 y").unwrap(), ["FLAG123"]);
+    // A valid system pattern is applied live.
+    f.replace_system_pattern(Some("NEW_[A-Z]+")).unwrap();
+    assert_eq!(f.extract(b"x NEW_ABC y").unwrap(), ["NEW_ABC"]);
+    assert!(f.extract(b"x FLAG123 y").unwrap().is_empty());
+    // Clearing disables extraction until a pattern is configured again.
+    f.replace_system_pattern(None).unwrap();
+    assert!(f.extract(b"x NEW_ABC y").unwrap().is_empty());
+    // An invalid pattern never replaces a working one: the previous live
+    // regex stays.
+    f.replace_system_pattern(Some("NEW_[A-Z]+")).unwrap();
+    assert!(f.replace_system_pattern(Some("(")).is_err());
+    assert!(f.replace_system_pattern(Some(".*")).is_err());
+    assert_eq!(f.extract(b"x NEW_ABC y").unwrap(), ["NEW_ABC"]);
+}
+
+/// RED (DECISIONS065c): saving the submitter configuration must not override a
+/// configured system pattern; without one, the submitter pattern remains the
+/// live fallback.
+#[tokio::test]
+async fn configure_submitter_does_not_override_a_configured_system_pattern() {
+    let fixture = fixture(b"exit 0\n").await;
+    let f = &fixture.flags;
+    let mut selected = config(false);
+    selected.flag_pattern = "ALT[0-9]+".into();
+    f.configure_submitter(actor(), selected).await.unwrap();
+    // The system pattern (fixture: `FLAG[0-9]+`) still drives extraction; the
+    // submitter's pattern is form data only.
+    assert_eq!(f.extract(b"ALT123 FLAG456").unwrap(), ["FLAG456"]);
+
+    // Without a configured system pattern, the submitter pattern is the live
+    // fallback (existing behaviour).
+    let directory = std::env::temp_dir().join(format!("hydra-no-system-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&directory)
+        .unwrap();
+    let db = crate::infrastructure::db::Database::open(directory.join("db"))
+        .await
+        .unwrap();
+    let auth = AuthState::new(
+        db,
+        crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap(),
+        "https://localhost".into(),
+    );
+    let orphan = Flags::open(
+        auth,
+        Settings {
+            pattern: None,
+            script_runtime: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut selected = config(false);
+    selected.flag_pattern = "ALT[0-9]+".into();
+    orphan.configure_submitter(actor(), selected).await.unwrap();
+    assert_eq!(orphan.extract(b"ALT123 FLAG456").unwrap(), ["ALT123"]);
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]

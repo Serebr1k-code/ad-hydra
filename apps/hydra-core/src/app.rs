@@ -172,7 +172,11 @@ pub async fn run() -> anyhow::Result<()> {
             }
             // Attach live traffic after both modules have migrated so the
             // settings save path can refresh the highlight pattern in place.
-            let settings_state = settings_state.with_traffic(traffic.clone());
+            // The Flags handle lets a settings save recompile the live
+            // Farm/submission regex immediately (DECISIONS065).
+            let settings_state = settings_state
+                .with_traffic(traffic.clone())
+                .with_flags(flags.clone());
             if let Some(snapshot) = snapshot.as_ref() {
                 control.seed_snapshot(snapshot.clone()).await?;
             }
@@ -187,7 +191,14 @@ pub async fn run() -> anyhow::Result<()> {
             let farm_task = tokio::spawn(farm.clone().background(shutdown.child_token()));
             // Guard is an independent data plane. A missing Guard socket is a reported degraded
             // state, never a control-plane failure, so these tasks run alone and never gate the
-            // server below.
+            // server below. The shared flag-pattern channel carries the one system pattern from
+            // Settings saves to the reconcile loop (DECISIONS065).
+            let (guard_pattern_sender, guard_pattern) =
+                crate::infrastructure::guard_client::reconcile::flag_pattern_channel(
+                    settings.flag_pattern.clone(),
+                );
+            let guard_pattern_for_settings = guard_pattern_sender.clone();
+            let settings_state = settings_state.with_guard_pattern(guard_pattern_for_settings);
             let guard_task =
                 tokio::spawn(crate::infrastructure::guard_client::reconcile::reconcile(
                     args.guard_socket.clone(),
@@ -195,6 +206,7 @@ pub async fn run() -> anyhow::Result<()> {
                     shutdown.clone(),
                     control.clone(),
                     mirroring.clone(),
+                    guard_pattern,
                 ));
             let guard_capture_task =
                 crate::infrastructure::guard_client::reconcile::spawn_capture_consumer(

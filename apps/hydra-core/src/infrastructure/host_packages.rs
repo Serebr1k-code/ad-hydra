@@ -19,6 +19,32 @@ const MARKER_FILE: &str = ".hydra-packages";
 static INSTALL_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::const_new(()));
 
+/// Retained install output cap; the pipes are still drained past this point.
+const INSTALL_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+/// Read a child pipe to completion while retaining at most `limit` bytes.
+/// Excess bytes are consumed and discarded so the writer never blocks on a
+/// full pipe and memory stays bounded regardless of process chattiness.
+async fn drain_bounded<R>(mut pipe: R, limit: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = limit.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..chunk.len().min(n).min(room)]);
+            }
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
 struct ProcessGroup(i32);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -62,7 +88,12 @@ pub(crate) async fn ensure_installed(
     if std::fs::read_to_string(pylibs.join(MARKER_FILE)).is_ok_and(|saved| saved == marker) {
         return Ok(pylibs);
     }
-    let _install = INSTALL_LOCK.lock().await;
+    // Waiting for the install lock must respect the deadline: a caller queued
+    // behind a long install fails as timed out instead of starting a pip run
+    // with no time left.
+    let _install = tokio::time::timeout_at(deadline, INSTALL_LOCK.lock())
+        .await
+        .map_err(|_| anyhow::anyhow!("pip install timed out"))?;
     // Re-check under the lock: another caller may have installed this exact
     // list while we waited.
     if std::fs::read_to_string(pylibs.join(MARKER_FILE)).is_ok_and(|saved| saved == marker) {
@@ -114,20 +145,13 @@ pub(crate) async fn ensure_installed(
             .id()
             .ok_or_else(|| anyhow::anyhow!("pip child pid missing"))? as i32,
     );
-    let mut out_pipe = child.stdout.take().unwrap();
-    let mut err_pipe = child.stderr.take().unwrap();
+    let out_pipe = child.stdout.take().unwrap();
+    let err_pipe = child.stderr.take().unwrap();
     // Drain both pipes concurrently so a chatty stderr cannot wedge a run
-    // behind an open stdout pipe.
-    let out_reader = tokio::spawn(async move {
-        let mut stdout = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut out_pipe, &mut stdout).await;
-        stdout
-    });
-    let err_reader = tokio::spawn(async move {
-        let mut stderr = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut stderr).await;
-        stderr
-    });
+    // behind an open stdout pipe. Output is drained fully but retained only
+    // up to the bounded limit, so a hostile install script cannot grow memory.
+    let out_reader = tokio::spawn(drain_bounded(out_pipe, INSTALL_OUTPUT_LIMIT));
+    let err_reader = tokio::spawn(drain_bounded(err_pipe, INSTALL_OUTPUT_LIMIT));
     enum Outcome {
         Done(std::process::ExitStatus),
         Cancelled,
@@ -214,6 +238,7 @@ pub(crate) fn python_command(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
     fn settings_with(work_dir: &Path, system_python: &Path) -> HostRuntimeSettings {
@@ -471,6 +496,46 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
+    /// Queued installs must respect the deadline while waiting for the shared
+    /// install lock instead of starting pip with no time left.
+    #[tokio::test]
+    async fn install_lock_wait_respects_deadline() {
+        let directory = std::env::temp_dir().join(format!("hydra-pkgs-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let settings = settings_with(&directory, Path::new("/nonexistent/python"));
+        // Another caller owns the install lock for a while. The guard lives in
+        // the holder task itself, so it is released without this test's help.
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn(async move {
+            let _held = INSTALL_LOCK.lock().await;
+            let _ = locked_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        });
+        locked_rx.await.unwrap();
+        let started = std::time::Instant::now();
+        let result = ensure_installed(
+            &settings,
+            &["requests".to_string()],
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            result.err().unwrap().to_string().contains("timed out"),
+            "queue wait must be reported as timeout"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "the deadline must bound the lock wait itself"
+        );
+        holder.await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn digest_is_order_independent() {
         let python = Path::new("/usr/bin/python3");
@@ -484,5 +549,49 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d, "switching interpreters must invalidate the marker");
+    }
+
+    /// Pipe output must be drained fully (so pip never wedges on a full pipe)
+    /// while retained memory stays bounded by the output limit.
+    #[tokio::test]
+    async fn output_is_bounded() {
+        struct Counting {
+            data: std::io::Cursor<Vec<u8>>,
+            consumed: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl tokio::io::AsyncRead for Counting {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let before = self.data.position();
+                let result = std::pin::Pin::new(&mut self.data).poll_read(cx, buf);
+                self.consumed.fetch_add(
+                    self.data.position() - before,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                result
+            }
+        }
+        const LIMIT: usize = 64 * 1024;
+        let total = 8 * 1024 * 1024usize;
+        let consumed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reader = Counting {
+            data: std::io::Cursor::new(vec![b'x'; total]),
+            consumed: consumed.clone(),
+        };
+        let kept = drain_bounded(reader, LIMIT).await;
+        assert_eq!(
+            kept.len(),
+            LIMIT,
+            "retained output must be capped at the limit"
+        );
+        assert_eq!(
+            consumed.load(std::sync::atomic::Ordering::Relaxed) as usize,
+            total,
+            "the whole stream must still be drained"
+        );
+        assert!(kept.iter().all(|b| *b == b'x'));
     }
 }

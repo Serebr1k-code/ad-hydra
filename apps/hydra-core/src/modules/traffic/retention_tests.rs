@@ -891,3 +891,388 @@ async fn a_flow_tombstone_does_not_drop_a_newer_flow_sequence() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// One trimmed message removes only its own capture_terminal marker; the other
+/// markers of the same flow must survive for their still-retained messages
+/// (Task 8 / finding "flow-wide capture_terminal cascade").
+#[tokio::test]
+async fn evict_one_message_keeps_other_markers() {
+    let (traffic, path) = setup().await;
+    let mut events = Vec::new();
+    for ordinal in 1..=3u64 {
+        let mut message = crate::modules::traffic::ingest::tests::capture_message("tri", 4, 1);
+        message.ordinal = ordinal;
+        message.message_id = format!("tri:2:{ordinal}");
+        message.body_ref.as_mut().unwrap().message_id = message.message_id.clone();
+        let mut event = crate::modules::traffic::ingest::tests::capture_event(
+            &format!("e{ordinal}"),
+            "tri",
+            "svc",
+            message,
+        );
+        event.capture_sequence = ordinal;
+        event.spool_epoch_id = "epoch".into();
+        events.push(event);
+    }
+    traffic
+        .commit_durable(crate::modules::traffic::DurableBatch {
+            source: crate::modules::traffic::CaptureSource::proxy(),
+            epoch: "epoch".into(),
+            through_sequence: 3,
+            events,
+            losses: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let (before, remaining_markers, remaining_messages) = traffic
+        .auth
+        .db
+        .run(|db| {
+            let before: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_events WHERE flow_id='tri' AND kind='capture_terminal'",
+                [],
+                |r| r.get(0),
+            )?;
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            // The flow stays active, so the pass trims one individual message.
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            let markers: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_events WHERE flow_id='tri' AND kind='capture_terminal'",
+                [],
+                |r| r.get(0),
+            )?;
+            let messages: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_messages WHERE flow_id='tri'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((before, markers, messages))
+        })
+        .await
+        .unwrap();
+    assert_eq!(before, 3, "the fixture starts with one marker per message");
+    assert_eq!(remaining_messages, 2, "exactly one message was trimmed");
+    assert_eq!(
+        remaining_markers, 2,
+        "each surviving message keeps its own terminal marker"
+    );
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let evicted_marker: i64 = db.query_row(
+                "SELECT count(*) FROM traffic_events WHERE event_id='capture_terminal:tri:2:1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(evicted_marker, 0, "the trimmed message's marker is gone");
+            for ordinal in [2u64, 3] {
+                let marker: i64 = db.query_row(
+                    "SELECT count(*) FROM traffic_events WHERE event_id=?1",
+                    [format!("capture_terminal:tri:2:{ordinal}")],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(marker, 1, "marker for ordinal {ordinal} survives");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Quota-state timestamps are wall-clock milliseconds (never bytes), and the
+/// loss ledger saturates instead of wrapping when a u64 disposition is written.
+#[tokio::test]
+async fn quota_state_updated_ms_is_milliseconds_and_the_loss_ledger_saturates() {
+    let (traffic, path) = setup().await;
+    traffic
+        .ingest(p::EventBatch {
+            events: vec![
+                opening("pinned", "aquarius"),
+                message("pinned", "aquarius"),
+                closing("pinned", "aquarius"),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO traffic_favorites(flow_id,raw_history_state) VALUES('pinned','saved')",
+                [],
+            )?;
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='aquarius'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            // V9: updated_ms must carry a millisecond epoch, never a byte count.
+            let updated_ms: i64 = tx.query_row(
+                "SELECT updated_ms FROM traffic_quota_state WHERE service_id='aquarius'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(
+                updated_ms > 1_000_000_000_000,
+                "updated_ms={updated_ms} is not a millisecond timestamp"
+            );
+            // R37: a u64 disposition saturates instead of wrapping negative.
+            let huge = super::repository::LossRow {
+                service_id: "aquarius".into(),
+                epoch: "epoch".into(),
+                reason: "quota_exhausted".into(),
+                first_seq: 0,
+                last_seq: u64::MAX,
+                count: u64::MAX,
+                bytes_rejected: u64::MAX,
+            };
+            super::repository::write_loss(&tx, &huge)?;
+            tx.commit()?;
+            let (count, bytes): (i64, i64) = db.query_row(
+                "SELECT count,bytes_rejected FROM capture_loss WHERE service_id='aquarius' AND epoch='epoch' AND reason='quota_exhausted'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(count, i64::MAX, "count saturates, never wraps negative");
+            assert_eq!(
+                bytes, i64::MAX,
+                "bytes_rejected saturates, never wraps negative"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A flagged legacy message of `bytes` payload bytes for `flow`.
+fn flagged_message(flow: &str, service: &str, index: usize, bytes: i64, marked: bool) -> p::Event {
+    p::Event {
+        event_id: format!("ev-{flow}-{index}"),
+        flow_id: flow.into(),
+        service_id: service.into(),
+        payload: Some(Payload::Message(p::ParsedMessage {
+            message_id: format!("{flow}:{index}"),
+            direction: 1,
+            original_size: bytes.max(0) as u32,
+            fields: Some(p::FieldObject {
+                fields: std::collections::HashMap::from([(
+                    "utf8.text".into(),
+                    p::FieldValue {
+                        value: Some(p::field_value::Value::StringValue(
+                            if marked { "FLAG{abc}" } else { "filler" }.into(),
+                        )),
+                    },
+                )]),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+async fn retained_ids(traffic: &Traffic, flow: &str) -> Vec<String> {
+    traffic
+        .messages(flow.into(), super::Query::default())
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|m| m["message_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn flow_field(traffic: &Traffic, flow: &str, key: &str) -> serde_json::Value {
+    traffic.flow(flow.into()).await.unwrap().unwrap()[key].clone()
+}
+
+/// Task 14: under quota pressure a flagged flow keeps its FIRST 512 KiB and
+/// LAST 512 KiB in arrival order; its middle is evicted first and the flow row
+/// says so explicitly. A budget smaller than the protected context keeps as
+/// much head and tail as fits, evicting head/tail only as a last resort.
+#[tokio::test]
+async fn flagged_stream_keeps_head_and_tail() {
+    let (traffic, path) = setup().await;
+    let traffic = traffic.with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    const HALF: i64 = 512 * 1024;
+    // `flagged-edge` sits in its own service so its budget is independent:
+    // 512 KiB + 512 KiB + 1 byte (1 MiB + 1) — no middle at all; head {0},
+    // tail {1, 2}, overlap counted once.
+    let mut events = vec![
+        opening("flagged", "svc"),
+        opening("flagged-edge", "ark"),
+        flagged_message("flagged-edge", "ark", 0, HALF, true),
+    ];
+    for i in 0..3usize {
+        events.push(flagged_message("flagged", "svc", i, HALF, i == 0));
+    }
+    events.push(flagged_message("flagged-edge", "ark", 1, HALF, false));
+    events.push(flagged_message("flagged-edge", "ark", 2, 1, false));
+    traffic
+        .ingest(p::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(flow_field(&traffic, "flagged", "has_flag").await, true);
+
+    // One byte of pressure: at least one row must be evicted from each flow.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Head (exactly 512 KiB) and tail (exactly 512 KiB) kept; middle evicted.
+    assert_eq!(
+        retained_ids(&traffic, "flagged").await,
+        vec!["flagged:0".to_owned(), "flagged:2".to_owned()],
+        "the flagged stream keeps its 512 KiB head and 512 KiB tail"
+    );
+    // The flow row says the middle was evicted, with the evicted payload bytes.
+    assert_eq!(
+        flow_field(&traffic, "flagged", "flag_context_evicted").await,
+        true
+    );
+    assert_eq!(
+        flow_field(&traffic, "flagged", "flag_context_evicted_bytes").await,
+        HALF
+    );
+    // The mark and the badge survive the eviction.
+    assert_eq!(flow_field(&traffic, "flagged", "has_flag").await, true);
+
+    // Under the same one-byte pressure `ark` must evict something too, and
+    // `flagged-edge` has no middle: its protected head/tail are released only
+    // as a last resort, in arrival order, keeping as much head-and-tail as
+    // fits. The 512 KiB + 1 byte tail survives; only the head was released.
+    assert_eq!(
+        retained_ids(&traffic, "flagged-edge").await,
+        vec!["flagged-edge:1".to_owned(), "flagged-edge:2".to_owned()],
+        "the tail is kept; only the head was released as a last resort"
+    );
+    assert_eq!(
+        flow_field(&traffic, "flagged-edge", "flag_context_evicted").await,
+        true
+    );
+    assert_eq!(
+        flow_field(&traffic, "flagged-edge", "flag_context_evicted_bytes").await,
+        HALF
+    );
+
+    // Flagged rows count against the same per-service budget: the budget
+    // reflects exactly the rows that remain and there is no separate budget.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let counted: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let actual: i64 = db.query_row(
+                "SELECT (SELECT COALESCE(sum(length(data)),0) FROM traffic_events_zstd WHERE service_id='svc')+(SELECT COALESCE(sum(length(data)),0) FROM traffic_messages_zstd WHERE service_id='svc')+(SELECT COALESCE(sum(length(data)),0) FROM traffic_flows_zstd WHERE service_id='svc')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(counted, actual, "no separate budget for flagged rows");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Task 14: without a mark, eviction behaves exactly as before — messages of
+/// unflagged flows are evicted in arrival order and no flag metadata appears.
+#[tokio::test]
+async fn unflagged_stream_evicts_as_before() {
+    let (traffic, path) = setup().await;
+    let traffic = traffic.with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    let mut events = vec![opening("plain", "svc")];
+    for i in 0..3usize {
+        events.push(flagged_message("plain", "svc", i, 512 * 1024, false));
+    }
+    traffic
+        .ingest(p::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let used: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
+                [],
+                |r| r.get(0),
+            )?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Arrival order eviction: the oldest message goes first, the rest stay.
+    assert_eq!(
+        retained_ids(&traffic, "plain").await,
+        vec!["plain:1".to_owned(), "plain:2".to_owned()]
+    );
+    // No mark and no flag metadata for an unflagged flow.
+    assert_eq!(flow_field(&traffic, "plain", "has_flag").await, false);
+    assert_ne!(
+        flow_field(&traffic, "plain", "flag_context_evicted").await,
+        true
+    );
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_flag_marks", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

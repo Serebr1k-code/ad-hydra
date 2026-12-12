@@ -45,6 +45,11 @@ impl IntoResponse for Error {
                 failure.code().to_owned(),
                 failure.message().to_owned(),
             ),
+            Error::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "mirror_origin_rejected".to_owned(),
+                "request Origin does not match the configured origin".to_owned(),
+            ),
             Error::NotFound => (
                 StatusCode::NOT_FOUND,
                 "mirror_not_found".to_owned(),
@@ -91,7 +96,15 @@ impl IntoResponse for Error {
     }
 }
 
-async fn actor(mirroring: &Mirroring, headers: &HeaderMap) -> Result<Actor, Error> {
+async fn actor(mirroring: &Mirroring, headers: &HeaderMap, mutation: bool) -> Result<Actor, Error> {
+    // Defense-in-depth CSRF origin check for state-changing requests, matching the other mutating
+    // modules: an authenticated browser context driven by a third-party page must not be able to
+    // mutate mirroring configuration.
+    if mutation
+        && headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&mirroring.auth.origin)
+    {
+        return Err(Error::Forbidden);
+    }
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -158,7 +171,7 @@ async fn status(
     State(m): State<Mirroring>,
     headers: HeaderMap,
 ) -> Result<Json<MirrorStatusView>, Error> {
-    actor(&m, &headers).await?;
+    actor(&m, &headers, false).await?;
     let revision = m.revision().await.map_err(Error::Internal)?;
     let policies = m.policies().await.map_err(Error::Internal)?;
     let destinations = m.destinations().await.map_err(Error::Internal)?;
@@ -179,7 +192,7 @@ async fn list_destinations(
     State(m): State<Mirroring>,
     headers: HeaderMap,
 ) -> Result<Json<DestinationsResponse>, Error> {
-    actor(&m, &headers).await?;
+    actor(&m, &headers, false).await?;
     Ok(Json(DestinationsResponse {
         destinations: m
             .destinations()
@@ -191,38 +204,38 @@ async fn list_destinations(
     }))
 }
 
-#[utoipa::path(post, path = "/api/v1/mirroring/destinations", request_body = DestinationInput, responses((status = 200, body = DestinationView), (status = 400), (status = 401)), tag = "mirroring")]
+#[utoipa::path(post, path = "/api/v1/mirroring/destinations", request_body = DestinationInput, responses((status = 200, body = DestinationView), (status = 400), (status = 401), (status = 403)), tag = "mirroring")]
 async fn create_destination(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Json(body): Json<DestinationInput>,
 ) -> Result<Json<DestinationView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.create_destination(body, a, request())
         .await
         .map(|d| Json(DestinationView::from(d)))
 }
 
-#[utoipa::path(put, path = "/api/v1/mirroring/destinations/{id}", params(("id" = String, Path)), request_body = DestinationInput, responses((status = 200, body = DestinationView), (status = 400), (status = 401), (status = 404), (status = 409)), tag = "mirroring")]
+#[utoipa::path(put, path = "/api/v1/mirroring/destinations/{id}", params(("id" = String, Path)), request_body = DestinationInput, responses((status = 200, body = DestinationView), (status = 400), (status = 401), (status = 403), (status = 404), (status = 409)), tag = "mirroring")]
 async fn update_destination(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<DestinationInput>,
 ) -> Result<Json<DestinationView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.update_destination(id, body, a, request())
         .await
         .map(|d| Json(DestinationView::from(d)))
 }
 
-#[utoipa::path(delete, path = "/api/v1/mirroring/destinations/{id}", params(("id" = String, Path)), responses((status = 204), (status = 401), (status = 404), (status = 409)), tag = "mirroring")]
+#[utoipa::path(delete, path = "/api/v1/mirroring/destinations/{id}", params(("id" = String, Path)), responses((status = 204), (status = 401), (status = 403), (status = 404), (status = 409)), tag = "mirroring")]
 async fn delete_destination(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.delete_destination(id, a, request()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -232,7 +245,7 @@ async fn list_policies(
     State(m): State<Mirroring>,
     headers: HeaderMap,
 ) -> Result<Json<PoliciesResponse>, Error> {
-    actor(&m, &headers).await?;
+    actor(&m, &headers, false).await?;
     let revision = m.revision().await.map_err(Error::Internal)?;
     Ok(Json(PoliciesResponse {
         desired_revision: revision.desired,
@@ -247,64 +260,64 @@ async fn list_policies(
     }))
 }
 
-#[utoipa::path(post, path = "/api/v1/mirroring/policies", request_body = PolicyInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401)), tag = "mirroring")]
+#[utoipa::path(post, path = "/api/v1/mirroring/policies", request_body = PolicyInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 403)), tag = "mirroring")]
 async fn create_policy(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Json(body): Json<PolicyInput>,
 ) -> Result<Json<PolicyView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.create_policy(body, a, request())
         .await
         .map(|p| Json(PolicyView::from(p)))
 }
 
-#[utoipa::path(put, path = "/api/v1/mirroring/policies/{id}", params(("id" = String, Path)), request_body = PolicyInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 404), (status = 409)), tag = "mirroring")]
+#[utoipa::path(put, path = "/api/v1/mirroring/policies/{id}", params(("id" = String, Path)), request_body = PolicyInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 403), (status = 404), (status = 409)), tag = "mirroring")]
 async fn update_policy(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<PolicyInput>,
 ) -> Result<Json<PolicyView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     let expected = body.expected_revision;
     m.update_policy(id, body, expected, a, request())
         .await
         .map(|p| Json(PolicyView::from(p)))
 }
 
-#[utoipa::path(delete, path = "/api/v1/mirroring/policies/{id}", params(("id" = String, Path)), responses((status = 204), (status = 401), (status = 404)), tag = "mirroring")]
+#[utoipa::path(delete, path = "/api/v1/mirroring/policies/{id}", params(("id" = String, Path)), responses((status = 204), (status = 401), (status = 403), (status = 404)), tag = "mirroring")]
 async fn delete_policy(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.delete_policy(id, a, request()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(post, path = "/api/v1/mirroring/policies/{id}/toggle", params(("id" = String, Path)), request_body = ToggleInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 404), (status = 409)), tag = "mirroring")]
+#[utoipa::path(post, path = "/api/v1/mirroring/policies/{id}/toggle", params(("id" = String, Path)), request_body = ToggleInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 403), (status = 404), (status = 409)), tag = "mirroring")]
 async fn toggle_policy(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<ToggleInput>,
 ) -> Result<Json<PolicyView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.set_enabled(id, body.enabled, body.expected_revision, a, request())
         .await
         .map(|p| Json(PolicyView::from(p)))
 }
 
-#[utoipa::path(post, path = "/api/v1/mirroring/policies/{id}/raw-approval", params(("id" = String, Path)), request_body = RawApprovalInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 404), (status = 409)), tag = "mirroring")]
+#[utoipa::path(post, path = "/api/v1/mirroring/policies/{id}/raw-approval", params(("id" = String, Path)), request_body = RawApprovalInput, responses((status = 200, body = PolicyView), (status = 400), (status = 401), (status = 403), (status = 404), (status = 409)), tag = "mirroring")]
 async fn raw_approval(
     State(m): State<Mirroring>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<RawApprovalInput>,
 ) -> Result<Json<PolicyView>, Error> {
-    let a = actor(&m, &headers).await?;
+    let a = actor(&m, &headers, true).await?;
     m.set_raw_approval(id, body.approved, a, request())
         .await
         .map(|p| Json(PolicyView::from(p)))
@@ -316,7 +329,7 @@ async fn history(
     headers: HeaderMap,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<HistoryResponse>, Error> {
-    actor(&m, &headers).await?;
+    actor(&m, &headers, false).await?;
     Ok(Json(HistoryResponse {
         entries: m
             .status_history(query.limit.unwrap_or(50))
@@ -390,4 +403,80 @@ pub fn router(m: Mirroring) -> Router {
         )
         .route("/api/v1/mirroring/history", get(history))
         .with_state(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::crypto::Crypto;
+    use crate::infrastructure::db::Database;
+    use crate::modules::auth::AuthState;
+
+    /// Non-network unit fixture: real temporary SQLite, no sockets or live processes.
+    async fn mirroring() -> (Mirroring, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("hydra-mirror-http-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db = Database::open(path.join("db")).await.unwrap();
+        let crypto = Crypto::load(&path.join("key")).unwrap();
+        let auth = AuthState::new(db, crypto, "https://hydra.test".into());
+        let mirroring = Mirroring::open(
+            auth,
+            hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
+        )
+        .await
+        .unwrap();
+        (mirroring, path)
+    }
+
+    fn headers_with(origin: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_str("Bearer x").unwrap(),
+        );
+        if let Some(origin) = origin {
+            headers.insert(
+                header::ORIGIN,
+                header::HeaderValue::from_str(origin).unwrap(),
+            );
+        }
+        headers
+    }
+
+    /// Mutations require the configured Origin; a mismatched third-party origin is rejected.
+    #[tokio::test]
+    async fn mutation_rejects_a_mismatched_origin() {
+        let (m, path) = mirroring().await;
+        let err = actor(&m, &headers_with(Some("https://evil.example")), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutation_without_an_origin_header_is_rejected() {
+        let (m, path) = mirroring().await;
+        let err = actor(&m, &headers_with(None), true).await.unwrap_err();
+        assert!(matches!(err, Error::Forbidden));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn matching_origin_and_reads_do_not_require_the_header() {
+        let (m, path) = mirroring().await;
+        // The token is deliberately invalid: passing the origin check must fail as *auth*, never
+        // as the Forbidden origin rejection.
+        let err = actor(&m, &headers_with(Some("https://hydra.test")), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Auth(_)));
+        let err = actor(&m, &headers_with(None), false).await.unwrap_err();
+        assert!(matches!(err, Error::Auth(_)));
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

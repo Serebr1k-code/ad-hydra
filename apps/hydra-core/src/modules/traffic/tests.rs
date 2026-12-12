@@ -975,3 +975,165 @@ async fn authentication_storage_failure_is_503_not_401_and_is_not_a_failed_login
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+// --- Task 11 remainder: per-packet original payload size filter ---
+
+fn packet_capture(event_id: &str, flow: &str, seconds: i64, original_len: u64) -> proto::Event {
+    let payload = vec![0x41u8; original_len.min(64) as usize];
+    let message = proto::CaptureMessage {
+        message_id: event_id.into(),
+        flow_id: flow.into(),
+        direction: 1,
+        message_type: "tcp_segment".into(),
+        protocol_id: "raw".into(),
+        state: 4,
+        revision: 1,
+        generation: payload.len() as u64,
+        prefix_len: payload.len() as u64,
+        ordinal: 1,
+        entire_parse: false,
+        entire_parse_supported: false,
+        preview_mode: 2,
+        preview: payload,
+        has_body_length: true,
+        body_length: original_len,
+        body_bytes_seen: original_len,
+        ..Default::default()
+    };
+    proto::Event {
+        event_id: event_id.into(),
+        flow_id: flow.into(),
+        service_id: "svc".into(),
+        occurred_at: Some({
+            let mut stamp = proto::Event::default().occurred_at.unwrap_or_default();
+            stamp.seconds = seconds;
+            stamp
+        }),
+        payload: Some(Payload::Capture(message)),
+        ..Default::default()
+    }
+}
+
+/// The packet size is the ORIGINAL transport payload length, never the captured
+/// prefix, never flow totals, never HTTP entity size; 0 is a valid size;
+/// missing size is unknown and never matches a range.
+#[tokio::test]
+async fn packet_size_filter_matches_a_single_packet_within_inclusive_bounds() {
+    let (t, path) = setup().await;
+    // flow-under: one packet below the minimum, one above the maximum.
+    // flow-in: one packet exactly inside [200, 600].
+    // flow-zero: a zero-length packet (valid size 0).
+    // flow-http: a parsed message with no packet size (unknown).
+    let mut events = Vec::new();
+    for (suffix, flow, seconds) in [
+        ("open", "flow-under", 1i64),
+        ("open", "flow-in", 2),
+        ("open", "flow-zero", 3),
+        ("open", "flow-http", 4),
+    ] {
+        let _ = suffix;
+        events.push(proto::Event {
+            event_id: format!("{flow}-open"),
+            flow_id: flow.into(),
+            service_id: "svc".into(),
+            occurred_at: Some({
+                let mut stamp = proto::Event::default().occurred_at.unwrap_or_default();
+                stamp.seconds = seconds;
+                stamp
+            }),
+            payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                transport: 1,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+    events.push(packet_capture("u1", "flow-under", 5, 100));
+    events.push(packet_capture("u2", "flow-under", 6, 5_000));
+    events.push(packet_capture("i1", "flow-in", 7, 400));
+    events.push(packet_capture("z1", "flow-zero", 8, 0));
+    events.push(proto::Event {
+        event_id: "h1".into(),
+        flow_id: "flow-http".into(),
+        service_id: "svc".into(),
+        occurred_at: Some({
+            let mut stamp = proto::Event::default().occurred_at.unwrap_or_default();
+            stamp.seconds = 9;
+            stamp
+        }),
+        payload: Some(Payload::Message(proto::ParsedMessage {
+            message_id: "h1".into(),
+            protocol_id: "http".into(),
+            message_type: "request".into(),
+            direction: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let result = t
+        .ingest(proto::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    if result.accepted != 9 {
+        panic!(
+            "ingest accepted {} duplicates {} rejected {} stale {} refused {:?}",
+            result.accepted, result.duplicates, result.rejected, result.stale, result.refused
+        );
+    }
+
+    // Sanity: the projection stored the original length, not the prefix.
+    let row = t.message("u2".into()).await.unwrap().unwrap();
+    assert_eq!(
+        row["packet_size"], 5_000,
+        "original payload length, not prefix"
+    );
+    assert_eq!(row["prefix_len"], 64, "the retained prefix is separate");
+    let zero = t.message("z1".into()).await.unwrap().unwrap();
+    assert_eq!(zero["packet_size"], 0, "zero is a valid size");
+    let http = t.message("h1".into()).await.unwrap().unwrap();
+    assert!(
+        http.get("packet_size").is_none(),
+        "parsed messages have no packet size field: absent is unknown"
+    );
+
+    let q = |min: Option<u64>, max: Option<u64>| Query {
+        min_packet_bytes: min,
+        max_packet_bytes: max,
+        ..Default::default()
+    };
+    let page = t.flows(q(Some(200), Some(600))).await.unwrap();
+    let found: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|v| v["flow_id"].as_str())
+        .collect();
+    assert_eq!(
+        found,
+        vec!["flow-in"],
+        "packets on both sides of the range do not qualify"
+    );
+
+    // Exact bounds are inclusive on both ends.
+    let exact = t.flows(q(Some(400), Some(400))).await.unwrap();
+    assert_eq!(exact.items.len(), 1);
+    // Zero is a valid size and matches when in range.
+    let zero = t.flows(q(Some(0), Some(0))).await.unwrap();
+    assert_eq!(zero.items.len(), 1);
+    assert_eq!(zero.items[0]["flow_id"], "flow-zero");
+    // An unknown size never matches any range.
+    let any = t.flows(q(Some(0), Some(u32::MAX as u64))).await.unwrap();
+    assert!(
+        !any.items.iter().any(|v| v["flow_id"] == "flow-http"),
+        "missing packet size is unknown, never in range"
+    );
+    // Reversed ranges are a validation error.
+    assert!(t.flows(q(Some(600), Some(200))).await.is_err());
+    // Sane upper bound.
+    assert!(t.flows(q(None, Some(u32::MAX as u64 + 1))).await.is_err());
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}

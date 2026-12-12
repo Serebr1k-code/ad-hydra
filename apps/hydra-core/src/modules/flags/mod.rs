@@ -9,7 +9,10 @@ mod script_config;
 mod script_dispatch;
 mod script_http;
 mod submitter;
-use crate::modules::{audit::Actor, auth::AuthState};
+use crate::modules::{
+    audit::{self, Actor},
+    auth::{AuthState, now},
+};
 pub use adapters::{Checker, CheckerAdapter, CheckerReply};
 pub use http::{FlagsApi, router};
 use regex::Regex;
@@ -30,26 +33,18 @@ pub struct Flags {
     script: Arc<std::sync::RwLock<Option<script_config::SubmitterConfig>>>,
     configuration: Arc<tokio::sync::Mutex<()>>,
     submission_slot: Arc<tokio::sync::Semaphore>,
+    /// Shared throttle state for submitter view read audits.
+    read_audit: Arc<std::sync::atomic::AtomicI64>,
 }
+/// Minimum seconds between two submitter read audit records.
+const READ_AUDIT_THROTTLE_SECS: i64 = 60;
 impl Flags {
     pub async fn open(auth: AuthState, settings: Settings) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !settings.auto_submit_captured || settings.checker.is_some(),
             "automatic submission requires configured checker"
         );
-        let settings_regex = settings
-            .pattern
-            .as_ref()
-            .map(|p| {
-                anyhow::ensure!(p.len() <= 4096, "flag pattern too large");
-                let regex = regex::RegexBuilder::new(p)
-                    .size_limit(1024 * 1024)
-                    .dfa_size_limit(1024 * 1024)
-                    .build()?;
-                anyhow::ensure!(!regex.is_match(""), "flag regex must not match empty input");
-                Ok(regex)
-            })
-            .transpose()?;
+        let settings_regex = Self::compile_system_pattern(settings.pattern.as_deref())?;
         if let Some(checker) = &settings.checker {
             checker.validate()?;
         }
@@ -111,11 +106,53 @@ impl Flags {
             })
             .await?;
         let script = auth.db.run(|db| script_config::load(db)).await?;
-        let farm_regex = script
-            .as_ref()
-            .map(|s| s.validate())
-            .transpose()?
-            .or(settings_regex);
+        // A saved configuration that no longer validates (for example after a
+        // regex-crate version change) must not stop Core from starting: fall
+        // back to the operator settings pattern and let the operator repair
+        // the submitter configuration from the UI.
+        let saved_regex = match script.as_ref().map(|s| s.validate()) {
+            Some(Ok(regex)) => Some(regex),
+            Some(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    "saved submitter configuration is invalid; ignoring its flag pattern until it is repaired"
+                );
+                // The degradation must be reported in the audit trail, not
+                // only in the process log: the operator has to be able to see
+                // that the stored pattern was not applied.
+                auth.db
+                    .run(move |db| {
+                        let tx = db.transaction()?;
+                        audit::append(
+                            &tx,
+                            &Actor {
+                                kind: "system".into(),
+                                id: "submitter.config".into(),
+                            },
+                            "submitter.config_degraded",
+                            "python-submitter",
+                            &uuid::Uuid::new_v4().to_string(),
+                            false,
+                            now(),
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
+                None
+            }
+            None => None,
+        };
+        let farm_regex = match settings_regex.as_ref() {
+            // The system pattern (Settings → flag_pattern) is the ONE source
+            // of truth for all of Hydra (2026-12-13): when it is configured
+            // and valid, it wins and the saved submitter pattern is kept only
+            // as submitter-form data. Without a valid system pattern the
+            // saved submitter pattern remains the fallback, so an older
+            // installation keeps extracting flags.
+            Some(regex) => Some(regex.clone()),
+            None => saved_regex,
+        };
         Ok(Self {
             auth,
             settings: Arc::new(settings),
@@ -123,8 +160,44 @@ impl Flags {
             script: Arc::new(std::sync::RwLock::new(script)),
             configuration: Arc::new(tokio::sync::Mutex::new(())),
             submission_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            read_audit: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         })
     }
+    /// Replace the live Farm/submission regex with the system pattern
+    /// (DECISIONS065: Settings → flag_pattern is the one source of truth).
+    /// The same bounded compile as startup applies; an invalid pattern never
+    /// replaces a working one — the previous regex stays live and the error is
+    /// returned to the caller. `None` clears the live pattern (extraction is
+    /// then disabled until a pattern is configured again).
+    pub fn replace_system_pattern(&self, pattern: Option<&str>) -> anyhow::Result<()> {
+        let compiled = Self::compile_system_pattern(pattern)?;
+        *self.farm_regex.write().unwrap_or_else(|e| e.into_inner()) = compiled;
+        Ok(())
+    }
+
+    /// The bounded startup compile of the system pattern, shared by startup,
+    /// Settings saves and submitter re-configuration.
+    fn compile_system_pattern(pattern: Option<&str>) -> anyhow::Result<Option<Regex>> {
+        match pattern {
+            None => Ok(None),
+            Some(pattern) => {
+                anyhow::ensure!(pattern.len() <= 4096, "flag pattern too large");
+                let regex = regex::RegexBuilder::new(pattern)
+                    .size_limit(1024 * 1024)
+                    .dfa_size_limit(1024 * 1024)
+                    .build()?;
+                anyhow::ensure!(!regex.is_match(""), "flag regex must not match empty input");
+                Ok(Some(regex))
+            }
+        }
+    }
+
+    /// Whether the system pattern (Settings) is configured, which makes it the
+    /// single source of truth for Farm extraction and submission validation.
+    fn system_pattern_configured(&self) -> bool {
+        self.settings.pattern.is_some()
+    }
+
     fn validate(&self, value: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             !value.is_empty() && value.len() <= 256 && !value.contains('\0'),

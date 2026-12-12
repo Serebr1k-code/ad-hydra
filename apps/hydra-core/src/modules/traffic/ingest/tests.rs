@@ -1282,3 +1282,192 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Task 14: a stored message whose bytes match the configured flag pattern
+/// marks the flow for display and retention. The mark is never a finding: no
+/// row in `flags`, `flag_events` or `submissions`, and no auto-submission.
+#[tokio::test]
+async fn flag_pattern_marks_a_stream_without_a_submission() {
+    let (traffic, path) = setup().await;
+    let traffic = traffic.with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    // Both flows need opening rows so they appear in the flow list.
+    traffic
+        .ingest(batch(vec![
+            proto::Event {
+                event_id: "open-marked".into(),
+                flow_id: "marked".into(),
+                service_id: "svc".into(),
+                payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                    transport: 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            proto::Event {
+                event_id: "open-capflow".into(),
+                flow_id: "capflow".into(),
+                service_id: "svc".into(),
+                payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                    transport: 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        ]))
+        .await
+        .unwrap();
+    // Legacy parsed message whose stored text matches the configured pattern.
+    traffic
+        .ingest(batch(vec![proto::Event {
+            event_id: "e1".into(),
+            flow_id: "marked".into(),
+            service_id: "svc".into(),
+            payload: Some(Payload::Message(proto::ParsedMessage {
+                message_id: "marked:2:1".into(),
+                direction: 2,
+                fields: Some(proto::FieldObject {
+                    fields: HashMap::from([(
+                        "utf8.text".into(),
+                        proto::FieldValue {
+                            value: Some(proto::field_value::Value::StringValue(
+                                "hello FLAG{abc} world".into(),
+                            )),
+                        },
+                    )]),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }]))
+        .await
+        .unwrap();
+    // Capture message whose original bytes (preview_hex) match the pattern.
+    let mut capture = capture_message("capflow", 4, 1);
+    capture.preview = b"report FLAG{xyz} end".to_vec();
+    traffic
+        .ingest(batch(vec![capture_event("e2", "capflow", "svc", capture)]))
+        .await
+        .unwrap();
+
+    let page = traffic.flows(Query::default()).await.unwrap();
+    let marked = page
+        .items
+        .iter()
+        .find(|flow| flow["flow_id"] == "marked")
+        .expect("marked flow listed");
+    assert_eq!(marked["has_flag"], true, "marked stream shows the badge");
+    let capflow = page
+        .items
+        .iter()
+        .find(|flow| flow["flow_id"] == "capflow")
+        .expect("capture-marked flow listed");
+    assert_eq!(
+        capflow["has_flag"], true,
+        "a preview_hex byte match also marks the flow"
+    );
+    assert_eq!(
+        traffic.flow("marked".into()).await.unwrap().unwrap()["has_flag"],
+        true
+    );
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_flag_marks", [], |r| r
+                    .get::<_, i64>(0))?,
+                2,
+                "both matched flows carry a persisted mark"
+            );
+            // The mark never creates a finding or a submission.
+            for table in ["flags", "flag_events", "submissions"] {
+                assert_eq!(
+                    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                    0,
+                    "{table} must stay untouched by the mark"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Task 14: the persisted mark survives a Core restart, so a flagged stream
+/// keeps its badge and retention protection without re-matching.
+#[tokio::test]
+async fn mark_survives_restart() {
+    let (traffic, path) = setup().await;
+    let traffic = traffic.with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    traffic
+        .ingest(batch(vec![
+            proto::Event {
+                event_id: "open-restart".into(),
+                flow_id: "restart".into(),
+                service_id: "svc".into(),
+                payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                    transport: 1,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            proto::Event {
+                event_id: "e1".into(),
+                flow_id: "restart".into(),
+                service_id: "svc".into(),
+                payload: Some(Payload::Message(proto::ParsedMessage {
+                    message_id: "restart:2:1".into(),
+                    direction: 2,
+                    fields: Some(proto::FieldObject {
+                        fields: HashMap::from([(
+                            "utf8.text".into(),
+                            proto::FieldValue {
+                                value: Some(proto::field_value::Value::StringValue(
+                                    "token FLAG{abc} here".into(),
+                                )),
+                            },
+                        )]),
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        ]))
+        .await
+        .unwrap();
+    let auth = traffic.auth.clone();
+    drop(traffic);
+    let reopened = super::super::Traffic::open(auth)
+        .await
+        .unwrap()
+        .with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    assert_eq!(
+        reopened.flow("restart".into()).await.unwrap().unwrap()["has_flag"],
+        true,
+        "the mark is still visible after a restart"
+    );
+    reopened
+        .auth
+        .db
+        .run(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM traffic_flag_marks WHERE flow_id='restart'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1,
+                "the persisted mark survives the restart"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}

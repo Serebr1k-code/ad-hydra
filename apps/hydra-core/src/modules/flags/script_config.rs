@@ -238,7 +238,25 @@ impl Flags {
             audit::append_change(&tx,&actor,"submitter.configure","python-submitter",&uuid::Uuid::new_v4().to_string(),true,now(),&serde_json::json!({"revision":config.revision+1,"enabled":config.enabled,"mode":config.mode,"source_sha256":format!("{:x}",Sha256::digest(config.source.as_bytes())),"interval_seconds":1}))?;
             tx.commit()?;load(db)?.ok_or_else(||anyhow::anyhow!("submitter config did not persist"))
         }).await?;
-        *self.farm_regex.write().unwrap_or_else(|e| e.into_inner()) = Some(regex);
+        // DECISIONS065: the system pattern (Settings) is the one source of
+        // truth. Saving the submitter configuration never overrides a
+        // configured system pattern — the submitter's own `flag_pattern` field
+        // stays in storage and the submitter form only. Without a configured
+        // system pattern, the submitter pattern remains the live fallback.
+        if self.system_pattern_configured() {
+            match Self::compile_system_pattern(self.settings.pattern.as_deref()) {
+                Ok(compiled) => {
+                    *self.farm_regex.write().unwrap_or_else(|e| e.into_inner()) = compiled;
+                }
+                // An invalid system pattern never replaces a working regex.
+                Err(error) => tracing::warn!(
+                    %error,
+                    "system flag pattern is invalid; the live regex is unchanged"
+                ),
+            }
+        } else {
+            *self.farm_regex.write().unwrap_or_else(|e| e.into_inner()) = Some(regex);
+        }
         *self.script.write().unwrap_or_else(|e| e.into_inner()) = Some(cached);
         Ok(())
     }
@@ -266,6 +284,7 @@ impl Flags {
                 team_token_configured: false,
                 timeout_seconds: 20,
             });
+        let read_audit = self.read_audit.clone();
         let (queued_flags, next_batch_at, last_batch) = self
             .auth
             .db
@@ -287,15 +306,31 @@ impl Flags {
                     .optional()?
                     .map(decode_batch)
                     .transpose()?;
-                audit::append(
-                    &tx,
-                    &actor,
-                    "submitter.read",
-                    "python-submitter",
-                    &uuid::Uuid::new_v4().to_string(),
-                    true,
-                    now(),
-                )?;
+                // UI polling shares one read audit per throttle window so a
+                // 3-second tab poll cannot flood the audit log; access remains
+                // provenanced.
+                let at = now();
+                let last = read_audit.load(std::sync::atomic::Ordering::Relaxed);
+                if at - last >= super::READ_AUDIT_THROTTLE_SECS
+                    && read_audit
+                        .compare_exchange(
+                            last,
+                            at,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    audit::append(
+                        &tx,
+                        &actor,
+                        "submitter.read",
+                        "python-submitter",
+                        &uuid::Uuid::new_v4().to_string(),
+                        true,
+                        at,
+                    )?;
+                }
                 tx.commit()?;
                 Ok((queued, next, batch))
             })

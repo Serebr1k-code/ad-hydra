@@ -120,7 +120,7 @@ pub(super) async fn emit_selected(
     flow_id: &str,
 ) {
     match t.flow(flow_id.to_owned()).await {
-        Ok(flow) => out.emit(
+        Ok(Some(flow)) => out.emit(
             session.generation,
             json!({
                 "type": "selected",
@@ -130,7 +130,9 @@ pub(super) async fn emit_selected(
                 "flow_id": flow_id,
             }),
         ),
-        Err(_) => error_frame(
+        // A missing flow is an error, never a `selected` frame with a null
+        // flow record (the frame contract forbids `flow: null`).
+        Ok(None) | Err(_) => error_frame(
             out,
             session.generation,
             request_id,

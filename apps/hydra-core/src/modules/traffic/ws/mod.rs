@@ -17,6 +17,9 @@ mod searching;
 mod session;
 mod subscribe;
 
+#[cfg(test)]
+mod task8_tests;
+
 use super::Traffic;
 use crate::modules::auth::{AuthFailure, now};
 use axum::{

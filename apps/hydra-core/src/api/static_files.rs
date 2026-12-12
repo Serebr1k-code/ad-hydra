@@ -24,6 +24,8 @@ async fn asset(OriginalUri(uri): OriginalUri) -> Response {
         [
             ("content-type", *mime),
             ("x-content-type-options", "nosniff"),
+            // The console must refuse to be embedded in third-party frames.
+            ("content-security-policy", "frame-ancestors 'none'"),
             (
                 "cache-control",
                 if *path == "/" {
@@ -115,6 +117,24 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// The console must refuse to be embedded: every served asset carries a
+    /// restrictive frame-ancestors policy.
+    #[tokio::test]
+    async fn frame_ancestors_denied() {
+        for path in ["/", ASSETS.iter().find(|(p, _, _)| *p != "/").unwrap().0] {
+            let response = router()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "frame-ancestors 'none'",
+                "{path}"
+            );
         }
     }
 }

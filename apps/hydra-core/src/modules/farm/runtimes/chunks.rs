@@ -125,7 +125,33 @@ fn rotate_to(
         }
         let n=tx.execute("DELETE FROM farm_log_chunks WHERE id IN (SELECT id FROM farm_log_chunks WHERE id<>(SELECT MAX(id) FROM farm_log_chunks) ORDER BY id LIMIT 128)",[])?;
         if n == 0 {
-            let n=tx.execute("DELETE FROM farm_runs WHERE id IN (SELECT id FROM farm_runs WHERE status NOT IN ('queued','running') AND logs_complete=1 ORDER BY COALESCE(finished_at,created_at),rowid LIMIT 1)",[])?;
+            // Deleting a whole completed run must leave audit provenance.
+            let evicted: Vec<String> = tx
+                .prepare("SELECT id FROM farm_runs WHERE status NOT IN ('queued','running') AND logs_complete=1 ORDER BY COALESCE(finished_at,created_at),rowid LIMIT 1")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = if evicted.is_empty() {
+                0
+            } else {
+                tx.execute(
+                    "DELETE FROM farm_runs WHERE id IN (SELECT id FROM farm_runs WHERE status NOT IN ('queued','running') AND logs_complete=1 ORDER BY COALESCE(finished_at,created_at),rowid LIMIT 1)",
+                    [],
+                )?
+            };
+            for id in evicted {
+                audit::append(
+                    tx,
+                    &Actor {
+                        kind: "system".into(),
+                        id: "farm.retention".into(),
+                    },
+                    "farm.run.evicted",
+                    &id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    true,
+                    now(),
+                )?;
+            }
             if n == 0 {
                 break;
             }
@@ -137,6 +163,65 @@ fn rotate_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// When the log budget forces deletion of whole completed runs, each
+    /// evicted run must leave an audit record with system provenance.
+    #[tokio::test]
+    async fn run_eviction_writes_audit_record() {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!("hydra-chunks-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let db = Database::open(path.join("db")).await.unwrap();
+        db.migrate(
+            16,
+            include_str!("../../../../../../migrations/0016_farm_catalog_logs.sql"),
+        )
+        .await
+        .unwrap();
+        db.migrate(
+            20,
+            include_str!("../../../../../../migrations/0020_farm_stream_logs.sql"),
+        )
+        .await
+        .unwrap();
+        db.run(|db|{db.execute("INSERT INTO farm_runs(id,exploit_id,version,manifest,target_ids,initiated_by,status,created_at,finished_at,logs_complete) VALUES('gone','e','v','{}','[]','a','finished',0,1,1)",[])?;Ok(())}).await.unwrap();
+        append(&db, "gone", "stdout", &[b'x'; 32768]).await.unwrap();
+        db.run(|db| {
+            let tx = db.transaction()?;
+            rotate_to(&tx, 67108864, 1024)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let evicted: i64 = db
+            .run(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='farm.run.evicted' AND target='gone' AND actor_kind='system'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(evicted, 1, "every evicted run needs an audit record");
+        let survived: i64 = db
+            .run(|db| {
+                Ok(
+                    db.query_row("SELECT count(*) FROM farm_runs WHERE id='gone'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(survived, 0);
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[tokio::test]
     async fn rotation_exposes_history_loss_and_run_deletion_cascades_budget() {
         use std::os::unix::fs::DirBuilderExt;

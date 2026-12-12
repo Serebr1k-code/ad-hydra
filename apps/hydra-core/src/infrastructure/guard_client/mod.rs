@@ -73,15 +73,20 @@ pub fn guard_request(snapshot: &ServiceSnapshot) -> v1::ApplyServiceSnapshotRequ
 /// Apply the desired snapshot's guard-scoped services. An empty guard scope is a valid "apply
 /// nothing" request (for example the last guard service was removed) and still names the revision
 /// so the Guard can record that it applied it.
+///
+/// `flag_pattern` carries the one system flag pattern (relay substitution) with every snapshot
+/// (DECISIONS065); the Guard accepts an updated pattern at an unchanged services revision.
 pub async fn apply_services(
     channel: Channel,
     snapshot: &ServiceSnapshot,
+    flag_pattern: Option<&str>,
     actor: v1::Actor,
     request_id: String,
 ) -> anyhow::Result<v1::ApplyResult> {
     let mut wire = guard_request(snapshot);
     wire.request_id = request_id;
     wire.actor = Some(actor);
+    wire.flag_pattern = flag_pattern.unwrap_or_default().to_owned();
     Ok(
         guard::guard_control_client::GuardControlClient::new(channel)
             .apply_service_snapshot(request(wire))

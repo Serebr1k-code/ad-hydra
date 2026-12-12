@@ -101,7 +101,7 @@ impl Farm {
             tokio::select! {_=shutdown.cancelled()=>break,_=interval.tick()=>{if let Err(e)=self.tick(&shutdown).await {tracing::warn!(error=%e,"farm scheduler tick failed");}}}
         }
     }
-    async fn tick(&self, shutdown: &CancellationToken) -> anyhow::Result<()> {
+    pub(super) async fn tick(&self, shutdown: &CancellationToken) -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
         if now() - self.last_cleanup.load(Ordering::Relaxed) >= 60 {
             self.prune_runs(
@@ -118,12 +118,26 @@ impl Farm {
         let due=self.auth.db.run(|db| {Ok(db.prepare("SELECT id,revision,initiated_by,next_run FROM farm_exploits WHERE enabled=1 AND interval_seconds IS NOT NULL AND next_run<=?1 ORDER BY next_run LIMIT 64")?.query_map([now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?)))?.collect::<Result<Vec<_>,_>>()?)}).await?;
         for (id, revision, user, due_at) in due {
             let key = format!("scheduled-{id}-{due_at}");
-            if self
+            match self
                 .enqueue_scheduled(user.clone(), id.clone(), revision, key)
                 .await
-                .is_ok()
             {
-                self.auth.db.run(move |db| {let tx=db.transaction()?;tx.execute("UPDATE farm_exploits SET next_run=?2+interval_seconds WHERE id=?1 AND revision=?3 AND next_run=?4",params![id,now(),revision,due_at])?;system_audit(&tx,"farm.schedule.advance",&id,&user,true)?;tx.commit()?;Ok(())}).await?;
+                Ok(_) => {
+                    self.auth.db.run(move |db| {let tx=db.transaction()?;tx.execute("UPDATE farm_exploits SET next_run=?2+interval_seconds WHERE id=?1 AND revision=?3 AND next_run=?4",params![id,now(),revision,due_at])?;system_audit(&tx,"farm.schedule.advance",&id,&user,true)?;tx.commit()?;Ok(())}).await?;
+                }
+                // Swallowing the error here would retry the same tick every
+                // second forever. Advance the schedule with a bounded backoff
+                // (capped at 5 minutes) and log the error kind without any
+                // exploit content.
+                Err(error) => {
+                    tracing::error!(
+                        target: "hydra::farm::scheduler",
+                        kind = "scheduled_enqueue_failed",
+                        error = %error,
+                        "advancing a scheduled farm run with bounded backoff after a failed enqueue"
+                    );
+                    self.auth.db.run(move |db| {let tx=db.transaction()?;tx.execute("UPDATE farm_exploits SET next_run=?2+min(interval_seconds,300) WHERE id=?1 AND revision=?3 AND next_run=?4",params![id,now(),revision,due_at])?;tx.commit()?;Ok(())}).await?;
+                }
             }
         }
         let job=self.auth.db.run(|db|{let tx=db.transaction()?;let row=tx.query_row("SELECT id,exploit_id,version,manifest,target_ids,initiated_by,service_id,target_snapshot FROM farm_runs WHERE status='queued' ORDER BY created_at,id LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?))).optional()?;let Some((run_id,exploit_id,version,manifest,target_ids,initiated_by,service_id,snapshot))=row else{return Ok(None)};let artifact:Option<String>=tx.query_row("SELECT path FROM farm_versions WHERE exploit_id=?1 AND version=?2",params![exploit_id,version],|r|r.get(0)).optional()?;

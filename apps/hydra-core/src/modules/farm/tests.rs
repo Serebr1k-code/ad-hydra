@@ -349,3 +349,113 @@ fn packages_default_empty_and_non_python_packages_are_rejected() {
     manifest.python_packages.push("requests==2.32.5".into());
     assert!(manifest.validate().is_err());
 }
+
+#[tokio::test]
+async fn scheduler_backs_off_when_scheduled_enqueue_fails() {
+    let (f, dir) = setup().await;
+    let a = Actor::user("operator".into());
+    f.target(a.clone(), target()).await.unwrap();
+    f.upload(a.clone(), "toy".into(), "v1".into(), vec![1])
+        .await
+        .unwrap();
+    let mut e = exploit();
+    e.interval_seconds = Some(10);
+    f.exploit(a.clone(), e).await.unwrap();
+    // The exploit row is due, but the artifact row is gone: the scheduled
+    // enqueue fails every tick until the schedule advances.
+    f.auth
+        .db
+        .run(|db| {
+            db.execute("DELETE FROM farm_versions", [])?;
+            db.execute("UPDATE farm_exploits SET next_run=0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before: i64 = f
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT next_run FROM farm_exploits WHERE id='toy'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    f.tick(&tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    f.auth
+        .db
+        .run(|db| {
+            let (next_run, interval): (i64, Option<i64>) = db.query_row(
+                "SELECT next_run,interval_seconds FROM farm_exploits WHERE id='toy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(interval, Some(10));
+            assert!(
+                next_run > crate::modules::auth::now(),
+                "a failed enqueue must advance next_run instead of retrying every second (was {next_run})"
+            );
+            assert!(
+                next_run <= crate::modules::auth::now() + 300,
+                "backoff must stay bounded (was {next_run})"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(f);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_upload_removes_orphan_artifact_and_retry_succeeds() {
+    let (f, dir) = setup().await;
+    let a = Actor::user("operator".into());
+    let bytes = b"exit 0".to_vec();
+    // Force the INSERT to fail after the artifact file was created.
+    f.auth
+        .db
+        .run(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER block_version_insert BEFORE INSERT ON farm_versions \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        f.upload(a.clone(), "toy".into(), "v2".into(), bytes.clone())
+            .await
+            .is_err()
+    );
+    let orphans = std::fs::read_dir(dir.join("uploads"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("toy-v2-"))
+        .count();
+    assert_eq!(
+        orphans, 0,
+        "a failed upload must not leave an orphan artifact file"
+    );
+    f.auth
+        .db
+        .run(|db| {
+            db.execute("DROP TRIGGER block_version_insert", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The same content must be uploadable again (previously EEXIST forever).
+    f.upload(a.clone(), "toy".into(), "v2".into(), bytes)
+        .await
+        .unwrap();
+    drop(f);
+    std::fs::remove_dir_all(dir).unwrap();
+}

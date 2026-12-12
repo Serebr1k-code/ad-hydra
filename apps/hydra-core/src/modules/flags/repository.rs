@@ -70,6 +70,31 @@ pub(super) fn enqueue(
     )?;
     Ok(())
 }
+/// Best-effort enqueue for automatically captured flags (REPORT finding 10):
+/// a full submission queue must never abort the flag insert, so the enqueue
+/// error is swallowed into a distinct audit record and the flag stays saved.
+/// Explicit submissions keep the strict `enqueue` behavior.
+pub(super) fn enqueue_best_effort(
+    tx: &Transaction<'_>,
+    id: &str,
+    actor: &Actor,
+    request: &str,
+) -> anyhow::Result<()> {
+    if enqueue(tx, id, actor, request).is_ok() {
+        return Ok(());
+    }
+    audit::append_change(
+        tx,
+        actor,
+        "flags.enqueue_skipped",
+        id,
+        request,
+        true,
+        now(),
+        &serde_json::json!({"initiated_by":actor.id,"reason":"submission queue full","after":{"flag_saved":true,"enqueued":false}}),
+    )?;
+    Ok(())
+}
 pub(super) fn quarantine_defensive(
     tx: &Transaction<'_>,
     digest: &str,
@@ -135,7 +160,7 @@ impl Flags {
             if let Some(event)=event {let n:i64=tx.query_row("SELECT count(*) FROM flag_events",[],|r|r.get(0))?;anyhow::ensure!(n<1000000,"flag event quota exhausted");tx.execute("INSERT INTO flag_events(event_id,flag_id) VALUES(?1,?2)",params![event,id])?;}
             audit::append_change(&tx,&audit_actor,"flags.record",&id,&request,true,now(),&serde_json::json!({"initiated_by":actor.id,"before":{"existed":existing.is_some()},"after":{"category":category,"target_id":target,"run_id":run}}))?;
             if category=="own_exposed" {quarantine_defensive(&tx,&digest,&audit_actor,&request)?;}
-            if auto {enqueue(&tx,&id,&actor,&request)?;}
+            if auto {enqueue_best_effort(&tx,&id,&actor,&request)?;}
             tx.commit()?;Ok(id)
         }).await
     }

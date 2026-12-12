@@ -426,3 +426,153 @@ async fn farm_counts_distinguish_new_existing_and_deduplicate_observation_replay
         .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A saved submitter configuration that no longer validates (for example after
+/// a regex-crate version change) must not prevent Core from starting: the
+/// startup falls back to the configured settings pattern and the operator can
+/// repair the configuration from the UI.
+#[tokio::test]
+async fn invalid_saved_submitter_config_falls_back_to_settings_pattern() {
+    let (f, dir) = fixture().await;
+    f.auth
+        .db
+        .run(|db| {
+            db.execute(
+                "INSERT INTO flag_submitter_config(id,revision,enabled,flag_pattern,python_packages,source,timeout_seconds,updated_at,author_id,batch_size,mode,forcad_ip,forcad_port,team_token) VALUES(1,1,0,'(', '[]','','20',0,'a',240,'custom','','8080','')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reopened = Flags::open(
+        f.auth.clone(),
+        Settings {
+            pattern: Some("FLAG[0-9]+".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("an invalid saved config must not stop startup");
+    assert_eq!(
+        reopened.extract(b"noise FLAG42 tail").unwrap(),
+        vec!["FLAG42".to_string()],
+        "the settings pattern must remain active"
+    );
+    let degraded: i64 = reopened
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM audit WHERE action='submitter.config_degraded' AND actor_kind='system'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(degraded, 1, "the configuration degradation must be audited");
+    drop(f);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A full submission queue must not lose a captured flag: the flag is saved
+/// while the enqueue is skipped as best-effort (REPORT finding 10).
+#[tokio::test]
+async fn queue_full_still_saves_the_flag() {
+    let (f, dir) = fixture().await;
+    use crate::modules::auth::now;
+    f.auth
+        .db
+        .run(|db| {
+            let mut batch = String::new();
+            for i in 0..5000 {
+                batch.push_str(&format!(
+                    "INSERT INTO flags(id,digest,category,value,target_id,run_id,initiated_by,created_at) VALUES('f{i}','digest-{i}','captured','FLAG{i}','allowed',NULL,'user',{});",
+                    now()
+                ));
+                batch.push_str(&format!(
+                    "INSERT INTO submissions(id,flag_id,state,next_attempt,created_at,initiated_by) VALUES('s{i}','f{i}','retry',0,0,'user');"
+                ));
+            }
+            db.execute_batch(&batch)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let id = f
+        .record_captured(
+            "FLAG777".into(),
+            "allowed".into(),
+            None,
+            Actor::user("user-id".into()),
+            "request".into(),
+        )
+        .await
+        .expect("a full submission queue must not abort the capture");
+    let (flag, queued): (i64, i64) = {
+        let value = id.clone();
+        f.auth
+            .db
+            .run(move |db| {
+                Ok((
+                    db.query_row("SELECT count(*) FROM flags WHERE id=?1", [&value], |r| r.get(0))?,
+                    db.query_row(
+                        "SELECT count(*) FROM submissions WHERE flag_id=?1 AND state IN ('queued','inflight','retry')",
+                        [&value],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(flag, 1, "the captured flag must be saved");
+    assert_eq!(queued, 0, "enqueue is best-effort and must be skipped");
+    let skipped: i64 = {
+        let value = id.clone();
+        f.auth
+            .db
+            .run(move |db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='flags.enqueue_skipped' AND target=?1",
+                    [&value],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(skipped, 1, "the skipped enqueue must be audited");
+    drop(f);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Polling the submitter view every few seconds must not flood the audit log:
+/// read audits are throttled while provenance for real access is retained.
+#[tokio::test]
+async fn submitter_read_audit_is_throttled() {
+    let (f, dir) = fixture().await;
+    let actor = Actor::user("reader".into());
+    f.submitter_view(actor.clone()).await.unwrap();
+    f.submitter_view(actor.clone()).await.unwrap();
+    f.submitter_view(actor).await.unwrap();
+    let reads: i64 = f
+        .auth
+        .db
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM audit WHERE action='submitter.read'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reads, 1,
+        "back-to-back views must share one read audit record"
+    );
+    drop(f);
+    std::fs::remove_dir_all(dir).unwrap();
+}

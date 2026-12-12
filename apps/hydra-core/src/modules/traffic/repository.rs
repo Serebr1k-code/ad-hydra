@@ -1,6 +1,7 @@
 use super::ingest::{CommittedLiveIds, Prepared, projection::ProjectedCapture};
 use crate::modules::auth::AuthState;
 use hydra_wire::v1::{self as proto, event::Payload};
+use regex::Regex;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -154,6 +155,11 @@ pub struct Query {
     pub matched_rule: Option<String>,
     /// Matches durable critical finding provenance without returning flag values.
     pub has_flag: Option<bool>,
+    /// Inclusive per-packet original payload bounds (bytes). A flow qualifies
+    /// when a single observed packet/datagram satisfies BOTH bounds; 0 is a
+    /// valid size and a missing size never matches. Bound by `u32::MAX`.
+    pub min_packet_bytes: Option<u64>,
+    pub max_packet_bytes: Option<u64>,
 }
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct Page {
@@ -355,6 +361,8 @@ impl Traffic {
         #[cfg(test)]
         self.wait_ingest_barrier().await;
         let committed = self.runtime.committed_live_ids.clone();
+        // The configured highlight pattern drives eager flag marking (Task 14).
+        let highlight = self.highlight();
         #[cfg(test)]
         let tx_attempts = self.runtime.tx_attempts.clone();
         #[cfg(test)]
@@ -400,7 +408,8 @@ impl Traffic {
                             // pinned path increment neither and are never cached.
                             let event_id = row.event_id.clone();
                             let before = result.accepted + result.duplicates;
-                            let event = ingest_legacy(&tx, row, &mut result)?;
+                            let event =
+                                ingest_legacy(&tx, row, &mut result, highlight.as_ref())?;
                             if result.accepted + result.duplicates > before {
                                 persisted.push(event_id);
                             }
@@ -411,7 +420,9 @@ impl Traffic {
                         Prepared::Capture(capture) => {
                             // Capture/reparse events are never cached: their stable
                             // revision semantics and the durable ACK stay outside.
-                            if let Some(data) = ingest_capture(&tx, &capture, &mut result)? {
+                            if let Some(data) =
+                                ingest_capture(&tx, &capture, &mut result, highlight.as_ref())?
+                            {
                                 published.push(data);
                             }
                         }
@@ -434,7 +445,7 @@ impl Traffic {
                 for data in &mut published {
                     if matches!(data["kind"].as_str(), Some("flow_opened" | "flow_closed")) {
                         let sql = format!(
-                            "SELECT {},EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1)",
+                            "SELECT {},(EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1) OR EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1))",
                             super::visibility::blocked_sql("?1", None)
                         );
                         let (blocked, flagged) = tx.query_row(
@@ -568,6 +579,13 @@ impl Traffic {
     async fn list(&self, q: Query, flow: Option<String>) -> anyhow::Result<Page> {
         validate_query(&q)?;
         let limit = q.limit.unwrap_or(50);
+        // Task 14: lazily mark older traffic when its messages are displayed,
+        // so existing flows get the badge and retention protection when seen.
+        let lazy_pattern = if flow.is_some() {
+            self.highlight()
+        } else {
+            None
+        };
         self.auth.db.run(move |db| {
             use rusqlite::types::Value as Sql;
             let messages=flow.is_some();
@@ -575,9 +593,46 @@ impl Traffic {
             let flow_ref=if messages {"t.flow_id"} else {"t.id"};
             let newest = q.newest_first.unwrap_or(false);
             let comparison = if newest { "<" } else { ">" };
+            if let (Some(pattern), Some(flow_id)) = (lazy_pattern.as_ref(), flow.as_ref()) {
+                let already_marked: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1)",
+                    [flow_id],
+                    |row| row.get(0),
+                )?;
+                if !already_marked {
+                    let mut scanner = db.prepare(
+                        "SELECT id,flow_id,service_id,hydra_text(data) FROM traffic_messages_zstd WHERE flow_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+                    )?;
+                    let rows = scanner
+                        .query_map(
+                            rusqlite::params_from_iter([
+                                Sql::Text(flow_id.clone()),
+                                Sql::Integer(q.after.unwrap_or(if newest { i64::MAX } else { 0 })),
+                                Sql::Integer((limit + 1) as i64),
+                            ]),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                ))
+                            },
+                        )?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for (_, message_flow, service_id, data) in rows {
+                        let Ok(data) = serde_json::from_str::<Value>(&data) else {
+                            continue;
+                        };
+                        mark_flow_if_pattern_matches(
+                            db, Some(pattern), &message_flow, &service_id, &data,
+                        )?;
+                    }
+                }
+            }
             let blocked=super::visibility::blocked_sql(flow_ref, messages.then_some("t.id"));
             let favorite=format!("EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref})");
-            let flagged=format!("(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref} AND has_flag=1))");
+            let flagged=format!("(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref} AND has_flag=1) OR EXISTS(SELECT 1 FROM traffic_flag_marks k WHERE k.flow_id={flow_ref}))");
             let raw_history=format!("COALESCE((SELECT raw_history_state FROM traffic_favorites WHERE flow_id={flow_ref}),'not_saved')");
             let incomplete=format!("EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref} AND decoded_incomplete=1)");
             let incomplete=if messages {incomplete}else{format!("({incomplete} OR COALESCE(json_extract(t.data,'$.decoded_incomplete'),0)=1)")};
@@ -628,7 +683,7 @@ impl Traffic {
         let (findings,has_flag,decoder_warnings)=self.auth.db.run(move |db| {
             let mut statement=db.prepare("SELECT data FROM traffic_events WHERE flow_id=?1 AND kind='rule_hit' ORDER BY seq LIMIT 101")?;
             let findings=statement.query_map([&id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-            let has_flag:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id=?1 AND has_flag=1)",[&id],|r|r.get(0))?;
+            let has_flag:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id=?1 AND has_flag=1) OR EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1)",[&id],|r|r.get(0))?;
             // Expose only known decoder status codes; event_loss also carries arbitrary
             // diagnostic reasons that must not be returned from flow detail.
             let mut statement=db.prepare("SELECT DISTINCT json_extract(data,'$.reason') FROM traffic_events WHERE flow_id=?1 AND kind='event_loss' AND json_extract(data,'$.reason') IN ('http_response_decoder_disabled','http_decoder_disabled','protocol_decoder_disabled') ORDER BY 1 LIMIT 3")?;
@@ -746,6 +801,18 @@ pub(crate) fn validate_query(q: &Query) -> anyhow::Result<()> {
             .is_none_or(|(a, b)| a == b),
         "conflicting source filters"
     );
+    let bound = u32::MAX as u64;
+    anyhow::ensure!(
+        q.min_packet_bytes.is_none_or(|v| v <= bound)
+            && q.max_packet_bytes.is_none_or(|v| v <= bound),
+        "invalid packet size bound"
+    );
+    anyhow::ensure!(
+        q.min_packet_bytes
+            .zip(q.max_packet_bytes)
+            .is_none_or(|(a, b)| a <= b),
+        "reversed packet size range"
+    );
     Ok(())
 }
 
@@ -761,7 +828,7 @@ pub(crate) fn filter_sql(
     let blocked = super::visibility::blocked_sql(flow_ref, messages.then_some("t.id"));
     let favorite = format!("EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref})");
     let flagged = format!(
-        "(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref} AND has_flag=1))"
+        "(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites WHERE flow_id={flow_ref} AND has_flag=1) OR EXISTS(SELECT 1 FROM traffic_flag_marks k WHERE k.flow_id={flow_ref}))"
     );
     let mut sql = String::new();
     let mut values = Vec::new();
@@ -821,6 +888,23 @@ pub(crate) fn filter_sql(
     }
     if let Some(v) = q.has_flag {
         sql.push_str(&format!(" AND {}({flagged})", if v { "" } else { "NOT " }));
+    }
+    if q.min_packet_bytes.is_some() || q.max_packet_bytes.is_some() {
+        // Per-packet semantics: one observed packet/datagram must satisfy both
+        // bounds; packets on opposite sides of the range never qualify. A row
+        // with an unknown size (null) never matches any range.
+        sql.push_str(&format!(
+            " AND EXISTS(SELECT 1 FROM traffic_messages p WHERE p.flow_id={flow_ref} AND json_extract(p.data,'$.packet_size') IS NOT NULL"
+        ));
+        if let Some(min) = q.min_packet_bytes {
+            sql.push_str(" AND json_extract(p.data,'$.packet_size')>=?");
+            values.push(Sql::Integer(min as i64));
+        }
+        if let Some(max) = q.max_packet_bytes {
+            sql.push_str(" AND json_extract(p.data,'$.packet_size')<=?");
+            values.push(Sql::Integer(max as i64));
+        }
+        sql.push(')');
     }
     if q.direction.is_some() || q.field_path.is_some() {
         let predicate = if messages {
@@ -1013,6 +1097,7 @@ fn ingest_legacy(
     tx: &Transaction<'_>,
     mut row: Row,
     result: &mut IngestResult,
+    pattern: Option<&Regex>,
 ) -> anyhow::Result<Option<Value>> {
     if let Some(state) = pinned(tx, &row.flow_id)?
         && pin_exceeded(state, row.data.len(), row.kind == "message")
@@ -1096,6 +1181,8 @@ fn ingest_legacy(
                 return Ok(None);
             }
             data["stream_sequence"] = tx.last_insert_rowid().into();
+            // Task 14: eager flag marking for new traffic.
+            mark_flow_if_pattern_matches(tx, pattern, &row.flow_id, &row.service_id, &data)?;
         }
         _ => {}
     }
@@ -1108,6 +1195,7 @@ fn ingest_capture(
     tx: &Transaction<'_>,
     capture: &ProjectedCapture,
     result: &mut IngestResult,
+    pattern: Option<&Regex>,
 ) -> anyhow::Result<Option<Value>> {
     let row = &capture.row;
     let flow_id = text(row, "flow_id")?;
@@ -1154,6 +1242,9 @@ fn ingest_capture(
     if matches!(outcome, UpsertOutcome::Duplicate | UpsertOutcome::Stale) {
         return Ok(None);
     }
+    // Task 14: eager flag marking for new traffic (original bytes via
+    // `preview_hex`, else the stored text).
+    mark_flow_if_pattern_matches(tx, pattern, flow_id, service_id, row)?;
     Ok(Some(capture_frame(row, outcome)?))
 }
 
@@ -2024,6 +2115,8 @@ impl Traffic {
         let losses_for_write = losses.clone();
         self.consumer_probe()
             .phase(crate::modules::traffic::ingest::consumer_probe::Phase::Tx);
+        // The configured highlight pattern drives eager flag marking (Task 14).
+        let highlight = self.highlight();
         let (outcome, published) = self
             .auth
             .db
@@ -2049,8 +2142,12 @@ impl Traffic {
                         continue;
                     }
                     let event = match item {
-                        Prepared::Legacy(row) => ingest_legacy(&tx, row, &mut result)?,
-                        Prepared::Capture(capture) => ingest_capture(&tx, &capture, &mut result)?,
+                        Prepared::Legacy(row) => {
+                            ingest_legacy(&tx, row, &mut result, highlight.as_ref())?
+                        }
+                        Prepared::Capture(capture) => {
+                            ingest_capture(&tx, &capture, &mut result, highlight.as_ref())?
+                        }
                     };
                     if let Some(data) = event {
                         published.push(data);
@@ -2153,30 +2250,56 @@ pub(super) fn write_loss(tx: &Transaction<'_>, loss: &LossRow) -> anyhow::Result
         loss.last_seq >= loss.first_seq,
         "invalid loss sequence range"
     );
-    let merged = tx.execute(
-        "UPDATE capture_loss SET last_seq=MAX(last_seq,?5),count=count+?6,bytes_rejected=bytes_rejected+?7,updated_ms=?8 WHERE service_id=?1 AND epoch=?2 AND reason=?3 AND first_seq=?4",
-        params![
-            loss.service_id,
-            loss.epoch,
-            loss.reason,
-            loss.first_seq as i64,
-            loss.last_seq as i64,
-            loss.count as i64,
-            loss.bytes_rejected as i64,
-            now_ms()
-        ],
-    )?;
-    if merged == 0 {
+    // Merge into the neighbouring row with saturation in Rust: SQLite raises
+    // an error on `i64` overflow, so a huge u64 disposition must be clamped
+    // before it reaches an existing aggregate.
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT count,bytes_rejected FROM capture_loss WHERE service_id=?1 AND epoch=?2 AND reason=?3 AND first_seq=?4",
+            params![
+                loss.service_id,
+                loss.epoch,
+                loss.reason,
+                saturating_i64(loss.first_seq)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (count, bytes_rejected) = match existing {
+        Some((count, bytes)) => (
+            count.saturating_add(saturating_i64(loss.count)),
+            bytes.saturating_add(saturating_i64(loss.bytes_rejected)),
+        ),
+        None => (
+            saturating_i64(loss.count),
+            saturating_i64(loss.bytes_rejected),
+        ),
+    };
+    if existing.is_some() {
+        tx.execute(
+            "UPDATE capture_loss SET last_seq=MAX(last_seq,?5),count=?6,bytes_rejected=?7,updated_ms=?8 WHERE service_id=?1 AND epoch=?2 AND reason=?3 AND first_seq=?4",
+            params![
+                loss.service_id,
+                loss.epoch,
+                loss.reason,
+                saturating_i64(loss.first_seq),
+                saturating_i64(loss.last_seq),
+                count,
+                bytes_rejected,
+                now_ms()
+            ],
+        )?;
+    } else {
         tx.execute(
             "INSERT INTO capture_loss(service_id,epoch,reason,first_seq,last_seq,count,bytes_rejected,updated_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 loss.service_id,
                 loss.epoch,
                 loss.reason,
-                loss.first_seq as i64,
-                loss.last_seq as i64,
-                loss.count as i64,
-                loss.bytes_rejected as i64,
+                saturating_i64(loss.first_seq),
+                saturating_i64(loss.last_seq),
+                count,
+                bytes_rejected,
                 now_ms()
             ],
         )?;
@@ -2184,12 +2307,105 @@ pub(super) fn write_loss(tx: &Transaction<'_>, loss: &LossRow) -> anyhow::Result
     Ok(())
 }
 
+/// Bounded loss-ledger conversion: a `u64` disposition saturates at `i64::MAX`
+/// instead of wrapping negative under an `as i64` cast.
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// Wall-clock receipt time in milliseconds, for cursor/loss bookkeeping only.
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
+}
+
+/// Per-row bounded matching input for flag-pattern marking (Task 14).
+const FLAG_MATCH_INPUT_CAP: usize = 64 * 1024;
+
+/// Mark one flow when a stored message's bytes match the configured flag
+/// pattern (Task 14). Display and retention only: the mark never creates a row
+/// in `flags`, `flag_events` or `submissions`, and it never auto-submits. The
+/// mark is persisted, so it survives a restart. Matching is bounded: at most
+/// [`FLAG_MATCH_INPUT_CAP`] bytes are examined per row, and only a *positive*
+/// match is acted on — a truncated or partial row is never claimed as a
+/// definitive negative. Returns true when a new mark was inserted.
+pub(super) fn mark_flow_if_pattern_matches(
+    conn: &rusqlite::Connection,
+    pattern: Option<&Regex>,
+    flow_id: &str,
+    service_id: &str,
+    data: &Value,
+) -> anyhow::Result<bool> {
+    let Some(pattern) = pattern else {
+        return Ok(false);
+    };
+    if flow_id.is_empty() || flow_id.len() > 128 || service_id.is_empty() || service_id.len() > 128
+    {
+        return Ok(false);
+    }
+    let marked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1)",
+        [flow_id],
+        |row| row.get(0),
+    )?;
+    if marked {
+        return Ok(false);
+    }
+    if !row_matches_flag_pattern(pattern, data) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO traffic_flag_marks(flow_id,service_id,marked_ms) VALUES(?1,?2,?3) ON CONFLICT(flow_id) DO NOTHING",
+        params![flow_id, service_id, now_ms()],
+    )?;
+    Ok(true)
+}
+
+/// Match one stored message row against the configured pattern: the original
+/// bytes (`preview_hex`) when present, else the stored text.
+fn row_matches_flag_pattern(pattern: &Regex, data: &Value) -> bool {
+    let mut haystack = String::new();
+    if let Some(hex) = data.get("preview_hex").and_then(Value::as_str)
+        && let Some(bytes) = bounded_hex(hex)
+    {
+        haystack.push_str(&String::from_utf8_lossy(&bytes));
+        haystack.push('\n');
+    }
+    haystack.push_str(&super::text::search_text("message", data));
+    if let Some(preview) = data.get("preview").and_then(Value::as_str) {
+        haystack.push('\n');
+        haystack.push_str(preview);
+    }
+    if haystack.is_empty() {
+        return false;
+    }
+    let end = if haystack.len() <= FLAG_MATCH_INPUT_CAP {
+        haystack.len()
+    } else {
+        let mut index = FLAG_MATCH_INPUT_CAP;
+        while index > 0 && !haystack.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    };
+    pattern.is_match(&haystack[..end])
+}
+
+/// Bounded strict-pair hex decode for a stored `preview_hex` field.
+fn bounded_hex(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > 2 * FLAG_MATCH_INPUT_CAP {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let high = (*pair.first()? as char).to_digit(16)?;
+        let low = (*pair.last()? as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Some(out)
 }
 
 /// How long an eviction tombstone stays useful.

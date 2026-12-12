@@ -829,3 +829,100 @@ async fn binary_and_oversized_inbound_frames_close_with_4400() {
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Pre-job search rejections are audited with metadata only: the query text
+/// never reaches the audit record.
+#[tokio::test]
+async fn search_prejob_rejections_are_audited_without_query_text() {
+    let (t, auth, path) = setup().await;
+    let (_id, tokens) = user_and_token(&auth).await;
+    let (url, server) = spawn(t.clone()).await;
+    let mut ws = connect_ok(&url).await;
+    auth_frame(&mut ws, &tokens.response.access_token).await;
+
+    // Invalid mode.
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-mode","q":"needle","mode":"glob"}),
+    )
+    .await;
+    let error = next_json_type(&mut ws, "error", Duration::from_secs(2)).await;
+    assert_eq!(error["code"], "invalid_query");
+
+    // Invalid scope.
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-scope","q":"needle","scope":"everywhere"}),
+    )
+    .await;
+    let error = next_json_type(&mut ws, "error", Duration::from_secs(2)).await;
+    assert_eq!(error["code"], "invalid_frame");
+
+    // Invalid cursor.
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-cursor","q":"needle","after":"garbage"}),
+    )
+    .await;
+    let error = next_json_type(&mut ws, "error", Duration::from_secs(2)).await;
+    assert_eq!(error["code"], "invalid_frame");
+
+    // Invalid pattern (hex and regex).
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-hex","q":"0f f","mode":"hex"}),
+    )
+    .await;
+    let error = next_json_type(&mut ws, "error", Duration::from_secs(2)).await;
+    assert_eq!(error["code"], "invalid_query");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("hex"),
+        "the mode-specific reason reaches the client"
+    );
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-regex","q":"(","mode":"regex"}),
+    )
+    .await;
+    let error = next_json_type(&mut ws, "error", Duration::from_secs(2)).await;
+    assert_eq!(error["code"], "invalid_query");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("regex"),
+        "the mode-specific reason reaches the client"
+    );
+
+    let rejected: Vec<String> = t
+        .auth
+        .db
+        .run(|db| {
+            let mut statement =
+                db.prepare("SELECT metadata FROM audit WHERE action='traffic.search'")?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter(|meta| meta.contains("\"status\":\"rejected\""))
+                .collect())
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected.len(), 5, "each pre-job rejection is audited once");
+    for meta in &rejected {
+        assert!(
+            !meta.contains("needle") && !meta.contains("0f f"),
+            "audit metadata never carries query text: {meta}"
+        );
+        assert!(meta.contains("code"), "rejection code is recorded: {meta}");
+    }
+
+    server.abort();
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}

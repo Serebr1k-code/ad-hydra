@@ -34,6 +34,8 @@ fn guard(id: &str, port: u16) -> Service {
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     }
 }
 

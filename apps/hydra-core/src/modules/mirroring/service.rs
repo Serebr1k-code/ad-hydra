@@ -43,6 +43,9 @@ pub enum Error {
     /// The destination is still referenced by these policies (delete, or a routing/disable edit).
     DestinationInUse(Vec<String>),
     Auth(crate::modules::auth::AuthFailure),
+    /// A state-changing request carried an `Origin` header that does not match the configured
+    /// origin (defense-in-depth CSRF check, same policy as the other mutating modules).
+    Forbidden,
     Internal(anyhow::Error),
 }
 
@@ -689,8 +692,15 @@ impl Mirroring {
 }
 
 /// Milliseconds since the Unix epoch as a `u64` (the domain model uses `u64` timestamps).
-fn now_ms() -> u64 {
-    u64::try_from(crate::modules::auth::now()).unwrap_or(0)
+///
+/// The clock falls back to 0 only when the system clock is before the Unix epoch (which also means
+/// a caller cannot distinguish a real 1970 timestamp from a broken clock — intentional: there is no
+/// silent zero substitution for a healthy clock).
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Canonical digest of the validated operator allowlist (typed identities/endpoints only, no raw

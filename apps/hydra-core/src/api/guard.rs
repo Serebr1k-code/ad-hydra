@@ -48,6 +48,10 @@ pub struct GuardView {
     pub last_error: Option<String>,
     pub mirror_enabled: bool,
     pub capture: Option<GuardCaptureStatusView>,
+    /// Additive (relay with fake flags, DECISIONS065): measured relay listener
+    /// state per service, as reported by the Guard. Empty when no relay
+    /// service is configured.
+    pub relay: Vec<RelayListenerView>,
 }
 
 impl GuardView {
@@ -137,6 +141,34 @@ impl GuardView {
             last_error: (!status.last_error.is_empty()).then_some(status.last_error),
             mirror_enabled: status.mirror_enabled,
             capture: status.capture.map(GuardCaptureStatusView::from_status),
+            relay: status
+                .relay
+                .into_iter()
+                .map(RelayListenerView::from_status)
+                .collect(),
+        }
+    }
+}
+
+/// One relay listener as reported by the Guard (DECISIONS065). `running` and
+/// `failed` are measured listener states, never an inferred apply outcome.
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
+pub struct RelayListenerView {
+    pub service_id: String,
+    pub port: u32,
+    /// `running` | `failed`.
+    pub state: String,
+    /// Bounded error code; empty when running.
+    pub error_code: String,
+}
+
+impl RelayListenerView {
+    pub fn from_status(status: hydra_wire::hydra::guard::v1::RelayListenerStatus) -> Self {
+        Self {
+            service_id: status.service_id,
+            port: status.port,
+            state: status.state,
+            error_code: status.error_code,
         }
     }
 }
@@ -158,6 +190,8 @@ pub struct InlineCountersView {
     pub queue_overflow: u64,
     pub checker_fail_allow: u64,
     pub checker_fail_deny: u64,
+    /// No applied rules with the service's unavailable policy = deny: dropped fail-closed.
+    pub unavailable_deny: u64,
 }
 
 impl InlineCountersView {
@@ -175,6 +209,7 @@ impl InlineCountersView {
             queue_overflow: status.queue_overflow,
             checker_fail_allow: status.checker_fail_allow,
             checker_fail_deny: status.checker_fail_deny,
+            unavailable_deny: status.unavailable_deny,
         }
     }
 }
@@ -201,6 +236,21 @@ pub struct GuardCaptureStatusView {
     /// Bounded loss counters keyed by reason (admission, reserve, decode, truncation, gap, ...).
     pub loss: Vec<GuardLossEntry>,
     pub dropped_events: u64,
+    /// False means the Guard could not read its kernel counter map (or has no
+    /// kernel backend): an unavailable reading, never a measured zero. See
+    /// `counters_unavailable_reason`.
+    pub counters_available: bool,
+    /// Why counters are unavailable; empty when available.
+    pub counters_unavailable_reason: String,
+    /// Activation fact, separate from `kernel_available` (build-time): the
+    /// Guard's kernel scope maps are currently published.
+    pub kernel_scope_published: bool,
+    /// Capture length the Guard published to the kernel `CONFIG` map (bytes,
+    /// clamped); 0 means nothing was published.
+    pub kernel_capture_bytes: u32,
+    /// Re-apply windows that replaced the TCX links while capture was
+    /// configured: reconfiguration, never kernel loss.
+    pub apply_gaps: u64,
 }
 
 impl GuardCaptureStatusView {
@@ -239,6 +289,11 @@ impl GuardCaptureStatusView {
                 .collect(),
             loss,
             dropped_events: status.dropped_events,
+            counters_available: status.counters_available,
+            counters_unavailable_reason: status.counters_unavailable_reason,
+            kernel_scope_published: status.kernel_scope_published,
+            kernel_capture_bytes: status.kernel_capture_bytes,
+            apply_gaps: status.apply_gaps,
         }
     }
 }
@@ -283,6 +338,17 @@ mod tests {
     use hydra_wire::hydra::guard::v1 as guard;
     use hydra_wire::v1;
 
+    #[test]
+    fn unavailable_deny_is_projected_into_the_status_view() {
+        let counters = InlineCountersView::from_status(guard::InlineCounters {
+            unavailable_allow: 1,
+            unavailable_deny: 2,
+            ..Default::default()
+        });
+        assert_eq!(counters.unavailable_allow, 1);
+        assert_eq!(counters.unavailable_deny, 2);
+    }
+
     fn status() -> guard::GuardStatus {
         guard::GuardStatus {
             instance_id: "guard-1".into(),
@@ -318,6 +384,30 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    /// Additive capture-health fields are projected truthfully: counter
+    /// availability (with a reason) and activation facts stay separate from a
+    /// measured zero and from build-time capabilities.
+    fn counter_availability_and_activation_facts_are_projected() {
+        let mut wire = status();
+        let capture = wire.capture.as_mut().unwrap();
+        capture.counters_available = false;
+        capture.counters_unavailable_reason = "kernel_map_missing: COUNTERS".into();
+        capture.kernel_scope_published = true;
+        capture.kernel_capture_bytes = 256;
+        capture.apply_gaps = 2;
+        let view = GuardView::from_status(wire, 7);
+        let capture = view.capture.expect("capture block present");
+        assert!(!capture.counters_available);
+        assert_eq!(
+            capture.counters_unavailable_reason,
+            "kernel_map_missing: COUNTERS"
+        );
+        assert!(capture.kernel_scope_published);
+        assert_eq!(capture.kernel_capture_bytes, 256);
+        assert_eq!(capture.apply_gaps, 2);
     }
 
     #[test]
@@ -384,5 +474,37 @@ mod tests {
         assert!(!view.installed);
         assert_eq!(view.applied_revision, 0);
         assert!(view.capture.is_none());
+    }
+
+    /// RED (DECISIONS065): relay listener rows are projected truthfully into
+    /// the status view — `running` and `failed` are measured states with a
+    /// bounded error code, never an inferred apply outcome.
+    #[test]
+    fn relay_listener_rows_are_projected() {
+        let mut wire = status();
+        wire.relay = vec![
+            guard::RelayListenerStatus {
+                service_id: "game".into(),
+                port: 21080,
+                state: "running".into(),
+                error_code: String::new(),
+            },
+            guard::RelayListenerStatus {
+                service_id: "other".into(),
+                port: 21090,
+                state: "failed".into(),
+                error_code: "relay_bind_failed".into(),
+            },
+        ];
+        let view = GuardView::from_status(wire, 7);
+        assert_eq!(view.relay.len(), 2);
+        assert_eq!(view.relay[0].service_id, "game");
+        assert_eq!(view.relay[0].state, "running");
+        assert_eq!(view.relay[0].error_code, "");
+        assert_eq!(view.relay[1].state, "failed");
+        assert_eq!(view.relay[1].error_code, "relay_bind_failed");
+        // No relay configured: an empty list, never an invented row.
+        let view = GuardView::from_status(status(), 7);
+        assert!(view.relay.is_empty());
     }
 }

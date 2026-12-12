@@ -19,8 +19,143 @@ const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 const CHUNK_ROWS: usize = 100;
 /// Per-row decoded bound; matches the retained 64 KiB row CHECK.
 const MAX_ROW_BYTES: usize = 65_536;
+/// Per-row retained-byte bound for hex decoding (a 4/3-encoded 64 KiB row).
+const MAX_ROW_RAW_BYTES: usize = 65_536;
+/// Compiled-regex resource caps (pattern bytes are separately capped).
+const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
+const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
+/// Hex snippet window in bytes around the match.
+const HEX_SNIPPET_BYTES: usize = 24;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 50;
+
+/// Matching mode. Absent (`Text`) is the historical literal, case-insensitive
+/// behavior; existing callers and tests are unchanged by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Text,
+    Regex,
+    Hex,
+}
+
+impl SearchMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "text" => Some(Self::Text),
+            "regex" => Some(Self::Regex),
+            "hex" => Some(Self::Hex),
+            _ => None,
+        }
+    }
+}
+
+/// Prepared matcher for one request: compiled once, before the scan permit is
+/// taken, so a bad pattern is rejected without occupying a search slot.
+#[derive(Clone, Debug)]
+pub enum Matcher {
+    /// Literal, case-insensitive text (the historical behavior).
+    Text(regex::Regex),
+    /// User regex, case-sensitive; bounded compile with no backtracking engine.
+    Regex(regex::Regex),
+    /// Strict hex pairs, matched against retained original bytes only.
+    Hex(Vec<u8>),
+}
+
+impl Matcher {}
+
+/// Compile the matcher for one query, applying every mode-specific validation
+/// bound. An invalid or over-budget pattern is a rejection with a clear error,
+/// never silently treated as text.
+pub fn prepare(q: &SearchQuery) -> anyhow::Result<Matcher> {
+    match q.mode {
+        SearchMode::Text => {
+            validate_text(&q.q)?;
+            Ok(Matcher::Text(literal_regex(&q.q)?))
+        }
+        SearchMode::Regex => {
+            anyhow::ensure!(
+                (1..=256).contains(&q.q.len()) && !q.q.chars().any(char::is_control),
+                "invalid regex pattern: must be 1..=256 bytes without control characters"
+            );
+            let regex = regex::RegexBuilder::new(&q.q)
+                .case_insensitive(false)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                .build()
+                .map_err(|error| anyhow::anyhow!("invalid regex pattern: {error}"))?;
+            Ok(Matcher::Regex(regex))
+        }
+        SearchMode::Hex => {
+            let bytes = parse_hex(&q.q)?;
+            anyhow::ensure!(
+                (1..=MAX_LIMIT * 8).contains(&bytes.len()),
+                "invalid hex pattern: must decode to at least one byte"
+            );
+            Ok(Matcher::Hex(bytes))
+        }
+    }
+}
+
+fn validate_text(q: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (2..=256).contains(&q.len()) && !q.chars().any(char::is_control),
+        "search text must be 2..=256 bytes without control characters"
+    );
+    Ok(())
+}
+
+fn literal_regex(pattern: &str) -> anyhow::Result<regex::Regex> {
+    regex::RegexBuilder::new(&regex::escape(pattern))
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+        .map_err(|error| anyhow::anyhow!("invalid search text: {error}"))
+}
+
+/// Strict hex pairs with optional single spaces between bytes (`00 ff 1a`).
+/// Odd digits, other characters and doubled spaces are rejections.
+pub fn parse_hex(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let mut digits = 0u8;
+    let mut previous_space = false;
+    let mut first = true;
+    let mut out = Vec::new();
+    let mut current = 0u8;
+    for ch in raw.chars() {
+        if ch == ' ' {
+            anyhow::ensure!(
+                digits == 0 && !first && !previous_space,
+                "invalid hex pattern: a space may only separate whole bytes"
+            );
+            previous_space = true;
+            continue;
+        }
+        previous_space = false;
+        let value = ch.to_digit(16).filter(|_| ch.is_ascii_hexdigit());
+        anyhow::ensure!(
+            digits < 2 && ch.is_ascii(),
+            "invalid hex pattern: expected strict hex digit pairs"
+        );
+        current = (current << 4)
+            | value.ok_or_else(|| {
+                anyhow::anyhow!("invalid hex pattern: expected strict hex digit pairs")
+            })? as u8;
+        digits += 1;
+        if digits == 2 {
+            out.push(current);
+            current = 0;
+            digits = 0;
+            first = false;
+        }
+    }
+    anyhow::ensure!(
+        digits == 0 && !previous_space,
+        "invalid hex pattern: trailing half byte or space"
+    );
+    Ok(out)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchScope {
@@ -102,6 +237,7 @@ impl SearchCursor {
 #[derive(Clone, Debug)]
 pub struct SearchQuery {
     pub q: String,
+    pub mode: SearchMode,
     pub scope: SearchScope,
     pub service_id: Option<String>,
     pub since_ms: Option<i64>,
@@ -120,6 +256,11 @@ pub struct SearchCoverage {
     /// Explicit contract constants for this implementation.
     pub decoded_only: bool,
     pub raw_history_searched: bool,
+    /// Rows scanned whose retained original bytes were unavailable for byte
+    /// search (older rows, or rows whose preview was dropped by the row cap).
+    /// Greater than zero means "no match" is not a definitive negative.
+    #[serde(default)]
+    pub byte_unavailable: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -145,13 +286,19 @@ impl Traffic {
     /// Bounded search over all retained decoded rows. One call is one unit;
     /// `next_cursor` continues strictly after the last scanned row.
     pub async fn search(&self, q: SearchQuery) -> anyhow::Result<SearchPage> {
+        let matcher = prepare(&q)?;
+        self.search_with(q, matcher).await
+    }
+
+    /// Search with a matcher already compiled and validated before the scan
+    /// permit was taken (the WebSocket path rejects bad patterns pre-job).
+    pub async fn search_with(
+        &self,
+        q: SearchQuery,
+        matcher: Matcher,
+    ) -> anyhow::Result<SearchPage> {
         validate(&q)?;
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
-        let matcher = regex::RegexBuilder::new(&regex::escape(&q.q))
-            .case_insensitive(true)
-            .size_limit(1024 * 1024)
-            .dfa_size_limit(1024 * 1024)
-            .build()?;
         // At most two global searches; saturation is retryable, never queued.
         let _permit = self
             .searches
@@ -161,8 +308,12 @@ impl Traffic {
         let started = Instant::now();
         // Live-refreshed compiled highlight pattern (settings save hook).
         let pattern = self.highlight();
+        // Task 14: lazily mark older traffic when it is searched, so existing
+        // flows get the badge and retention protection when seen.
+        let mark_pattern = std::sync::Arc::new(pattern.clone());
         let mut scanned = 0u64;
         let mut undecodable = 0u64;
+        let mut byte_unavailable = 0u64;
         let mut decoded_bytes = 0usize;
         let mut items = Vec::new();
         let mut cursor = q.after;
@@ -183,6 +334,9 @@ impl Traffic {
             let until = q.until_ms;
             let has_flag = q.has_flag;
             let (sql, values) = chunk_sql(scope, after, service, since, until, has_flag);
+            // One Arc clone per chunk: the marking pattern stays alive for the
+            // loop without being moved away by the `move` closure.
+            let mark_pattern = mark_pattern.clone();
             let rows = self
                 .auth
                 .db
@@ -205,6 +359,29 @@ impl Traffic {
                             })
                         })?
                         .collect::<Result<Vec<_>, _>>()?;
+                    // Task 14: lazy marking while searched. Only a positive
+                    // match writes a mark; the per-row input is bounded by the
+                    // row cap. Already-marked flows are skipped cheaply.
+                    if let Some(pattern) = mark_pattern.as_ref() {
+                        for row in &rows {
+                            if row.kind != SearchKind::Message {
+                                continue;
+                            }
+                            if let Some(text) = hydra_compression::decode(&row.data, MAX_ROW_BYTES)
+                                .ok()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                                && let Ok(data) = serde_json::from_str::<Value>(&text)
+                            {
+                                let _ = super::repository::mark_flow_if_pattern_matches(
+                                    db,
+                                    Some(pattern),
+                                    &row.flow_id,
+                                    &row.service_id,
+                                    &data,
+                                );
+                            }
+                        }
+                    }
                     Ok(rows)
                 })
                 .await?;
@@ -236,10 +413,31 @@ impl Traffic {
                     undecodable += 1;
                     continue;
                 };
-                // Full decoded row text (values and field names), not the
-                // bounded display projection.
-                let text = super::text::search_text(row.kind.literal(), &data);
-                let Some(snippet) = super::text::snippet(&text, &matcher) else {
+                // Hex mode matches the retained ORIGINAL bytes of the row only:
+                // never the lossy text projection, and never across rows, TCP
+                // gaps, directions or UDP datagram boundaries (one row is one
+                // observed packet/datagram).
+                let snippet = match &matcher {
+                    Matcher::Hex(needle) => {
+                        // Flow rows carry metadata only, never payload bytes:
+                        // they are skipped without an unavailable count.
+                        if row.kind == SearchKind::Flow {
+                            continue;
+                        }
+                        let Some(raw) = retained_bytes(&data) else {
+                            byte_unavailable += 1;
+                            continue;
+                        };
+                        hex_snippet(&raw, needle)
+                    }
+                    Matcher::Text(regex) | Matcher::Regex(regex) => {
+                        // Full decoded row text (values and field names), not
+                        // the bounded display projection.
+                        let text = super::text::search_text(row.kind.literal(), &data);
+                        super::text::snippet(&text, regex)
+                    }
+                };
+                let Some(snippet) = snippet else {
                     if decoded_bytes >= MAX_DECODED_BYTES || started.elapsed().as_millis() >= MAX_MS
                     {
                         break;
@@ -305,6 +503,7 @@ impl Traffic {
                 undecodable,
                 decoded_only: true,
                 raw_history_searched: false,
+                byte_unavailable,
             },
             took_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         })
@@ -312,10 +511,7 @@ impl Traffic {
 }
 
 fn validate(q: &SearchQuery) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (2..=256).contains(&q.q.len()) && !q.q.chars().any(char::is_control),
-        "search text must be 2..=256 bytes without control characters"
-    );
+    validate_text(&q.q)?;
     anyhow::ensure!(
         q.service_id
             .as_ref()
@@ -341,6 +537,67 @@ fn validate(q: &SearchQuery) -> anyhow::Result<()> {
         "invalid search cursor for scope"
     );
     Ok(())
+}
+
+/// Bounded hex encoding of retained original bytes (lowercase pairs).
+fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// The retained original bytes of one projected row, when fully available.
+///
+/// Rows that never carried raw bytes (older rows) and rows whose preview was
+/// dropped or truncated by the row cap return `None`: matching a partial
+/// prefix would let a definitive "no match" rest on unseen bytes.
+fn retained_bytes(data: &Value) -> Option<Vec<u8>> {
+    if data.get("preview_truncated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let hex = data.get("preview_hex").and_then(Value::as_str)?;
+    if hex.len() > 2 * MAX_ROW_RAW_BYTES {
+        return None;
+    }
+    parse_hex(hex).ok()
+}
+
+/// Bounded hex-dump snippet around the first byte match, with UTF-16 spans.
+fn hex_snippet(bytes: &[u8], needle: &[u8]) -> Option<super::text::Snippet> {
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    let start = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)?;
+    let end = start + needle.len();
+    let window_start = start.saturating_sub(HEX_SNIPPET_BYTES);
+    let window_end = (end + HEX_SNIPPET_BYTES).min(bytes.len());
+    let mut text = String::new();
+    if window_start > 0 {
+        text.push('…');
+    }
+    for (index, byte) in bytes[window_start..window_end].iter().enumerate() {
+        if index > 0 {
+            text.push(' ');
+        }
+        text.push_str(&encode_hex(std::slice::from_ref(byte)));
+    }
+    if window_end < bytes.len() {
+        text.push('…');
+    }
+    let prefix = usize::from(window_start > 0);
+    let match_start = prefix + 3 * (start - window_start);
+    let match_end = match_start + (3 * (end - window_start) - 1);
+    Some(super::text::Snippet {
+        truncated: window_start > 0 || window_end < bytes.len(),
+        text,
+        spans: vec![[match_start, match_end]],
+    })
 }
 
 fn chunk_sql(
@@ -407,7 +664,7 @@ fn branch(
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value as Sql;
     let flagged = format!(
-        "(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites fv WHERE fv.flow_id={flow_ref} AND fv.has_flag=1))"
+        "(EXISTS(SELECT 1 FROM flag_events fe WHERE fe.flow_id={flow_ref}) OR EXISTS(SELECT 1 FROM traffic_favorites fv WHERE fv.flow_id={flow_ref} AND fv.has_flag=1) OR EXISTS(SELECT 1 FROM traffic_flag_marks k WHERE k.flow_id={flow_ref}))"
     );
     let flow_column = if kind == SearchKind::Flow {
         "t.id"

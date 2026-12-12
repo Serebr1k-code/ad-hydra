@@ -12,11 +12,35 @@ use axum::{
 pub(super) struct Error(StatusCode, &'static str, String);
 impl From<anyhow::Error> for Error {
     fn from(value: anyhow::Error) -> Self {
-        Self(
-            StatusCode::BAD_REQUEST,
-            "submitter_request_failed",
-            value.to_string(),
-        )
+        let text = value.to_string();
+        // Storage pressure and stale revisions are not client mistakes: they
+        // get their own status and a redacted message instead of leaking
+        // internal error text as a 400 body.
+        if text.contains("submitter revision conflict") {
+            return Self(
+                StatusCode::CONFLICT,
+                "submitter_revision_conflict",
+                "Submitter configuration changed; reload and retry".into(),
+            );
+        }
+        const UNAVAILABLE_MARKERS: [&str; 5] = [
+            "database busy",
+            "lock poisoned",
+            "password hashing busy",
+            "timed out",
+            "did not persist",
+        ];
+        if UNAVAILABLE_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+        {
+            return Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "submitter_unavailable",
+                "Submitter temporarily unavailable".into(),
+            );
+        }
+        Self(StatusCode::BAD_REQUEST, "submitter_request_failed", text)
     }
 }
 impl IntoResponse for Error {
@@ -114,4 +138,42 @@ pub(super) fn router(flags: Flags) -> Router {
         .route("/api/v1/submitter/batches/{id}", get(batch_detail))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024 + 65536))
         .with_state(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Infrastructure failures must not leak internal details as 400 bodies:
+    /// storage pressure is a 503, a stale revision is a 409, and both carry
+    /// redacted messages.
+    #[test]
+    fn infra_errors_are_redacted_and_conflicts_are_409() {
+        for text in [
+            "database busy",
+            "database lock poisoned",
+            "password hashing busy",
+        ] {
+            let error: Error = anyhow::anyhow!("{text}").into();
+            assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+            assert_eq!(error.1, "submitter_unavailable");
+            assert!(
+                !error
+                    .2
+                    .to_lowercase()
+                    .contains(text.split(' ').next().unwrap()),
+                "message must be redacted: {}",
+                error.2
+            );
+        }
+        let conflict: Error =
+            anyhow::anyhow!("submitter revision conflict; reload configuration").into();
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
+        assert_eq!(conflict.1, "submitter_revision_conflict");
+        assert!(
+            !conflict.2.contains("revision conflict; reload"),
+            "{}",
+            conflict.2
+        );
+    }
 }

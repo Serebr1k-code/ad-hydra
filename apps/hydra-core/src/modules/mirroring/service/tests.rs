@@ -2072,3 +2072,53 @@ async fn approve_on_enabled_deauthorized_collector_is_a_hard_error() {
     assert!(matches!(err, Error::Invalid(e) if e.code.as_str() == "collector_not_approved"));
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Every `*_ms` mirroring column must carry milliseconds since the Unix epoch, not seconds:
+/// the status history and entity timestamps are exposed to the API under `_ms` names (plan
+/// 2026-12-12 report remediation R-sequence, "mirror_time_is_unix_ms").
+#[tokio::test]
+async fn mirror_time_is_unix_ms() {
+    let (m, path, actor) = fixture().await;
+    // Safe lower bound: 2020-01-01 in *milliseconds*. If a seconds clock leaks in here, the
+    // timestamp (~1.7e9) is three orders of magnitude below it.
+    const YEAR_2020_MS: u64 = 1_577_836_800_000;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let destination = m
+        .create_destination(destination_input(), actor.clone(), "r".into())
+        .await
+        .unwrap();
+    assert!(
+        destination.created_at_ms > YEAR_2020_MS && destination.created_at_ms <= now_ms + 5_000,
+        "created_at_ms {} is not milliseconds since the Unix epoch",
+        destination.created_at_ms
+    );
+
+    let policy = m
+        .create_policy(policy_input(&destination.id), actor.clone(), "r".into())
+        .await
+        .unwrap();
+    assert!(
+        policy.created_at_ms > YEAR_2020_MS && policy.created_at_ms <= now_ms + 5_000,
+        "policy created_at_ms {} is not milliseconds since the Unix epoch",
+        policy.created_at_ms
+    );
+
+    // Status-history rows share the same clock convention (`at_ms`).
+    m.repository
+        .record_status(1, false, "test".into(), "test".into())
+        .await
+        .unwrap();
+    let history = m.status_history(10).await.unwrap();
+    assert!(!history.is_empty());
+    let at_ms = u64::try_from(history[0].at_ms).unwrap();
+    assert!(
+        at_ms > YEAR_2020_MS && at_ms <= now_ms + 5_000,
+        "status history at_ms {} is not milliseconds since the Unix epoch",
+        at_ms
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}

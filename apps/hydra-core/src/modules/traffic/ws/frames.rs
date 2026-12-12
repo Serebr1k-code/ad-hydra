@@ -48,6 +48,10 @@ pub(super) struct LiveQuery {
     pub(super) matched_rule: Option<String>,
     #[serde(default)]
     pub(super) has_flag: Option<bool>,
+    #[serde(default)]
+    pub(super) min_packet_bytes: Option<u64>,
+    #[serde(default)]
+    pub(super) max_packet_bytes: Option<u64>,
 }
 
 impl LiveQuery {
@@ -70,6 +74,8 @@ impl LiveQuery {
             field_value: self.field_value.clone(),
             matched_rule: self.matched_rule.clone(),
             has_flag: self.has_flag,
+            min_packet_bytes: self.min_packet_bytes,
+            max_packet_bytes: self.max_packet_bytes,
         }
     }
 
@@ -100,6 +106,8 @@ impl LiveQuery {
             "field_value": query.field_value,
             "matched_rule": query.matched_rule,
             "has_flag": query.has_flag,
+            "min_packet_bytes": query.min_packet_bytes,
+            "max_packet_bytes": query.max_packet_bytes,
         })
     }
 }
@@ -146,6 +154,8 @@ pub(super) struct MessagesFrame {
 pub(super) struct SearchFrame {
     pub(super) request_id: String,
     pub(super) q: String,
+    #[serde(default)]
+    pub(super) mode: Option<String>,
     #[serde(default)]
     pub(super) scope: Option<String>,
     #[serde(default)]

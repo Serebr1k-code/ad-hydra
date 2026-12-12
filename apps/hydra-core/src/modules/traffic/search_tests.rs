@@ -4,7 +4,7 @@
 //! design (SearchQuery/SearchScope/SearchPage/SearchCursor) plus the real ingest and
 //! raw SQLite backing rows. They never touch an FTS table or a projection column.
 use super::*;
-use super::{SearchCursor, SearchPage, SearchQuery, SearchScope};
+use super::{SearchCursor, SearchMode, SearchPage, SearchQuery, SearchScope};
 use crate::{
     infrastructure::{crypto::Crypto, db::Database},
     modules::auth::AuthState,
@@ -103,6 +103,7 @@ async fn ingest(t: &Traffic, events: Vec<proto::Event>) {
 fn query(q: &str) -> SearchQuery {
     SearchQuery {
         q: q.into(),
+        mode: SearchMode::default(),
         scope: SearchScope::Both,
         service_id: None,
         since_ms: None,
@@ -616,8 +617,30 @@ async fn flag_spans_are_utf16_over_the_snippet_and_never_change_finding_truth() 
     let hit = String::from_utf16(&units[start..end]).unwrap();
     assert_eq!(hit, "FLAG{abc}");
 
-    // A highlight match never creates a finding.
-    assert!(!item["has_flag"].as_bool().unwrap());
+    // Task 14: a highlight match MARKS the stream (display and retention
+    // only) — has_flag becomes true — but it still never creates a finding
+    // and never submits anything.
+    assert!(
+        item["has_flag"].as_bool().unwrap(),
+        "a highlight match marks the stream"
+    );
+    let (findings, submissions): (i64, i64) = t
+        .auth
+        .db
+        .run(move |db| {
+            Ok((
+                db.query_row(
+                    "SELECT count(*) FROM flag_events WHERE flow_id='flow-e'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row("SELECT count(*) FROM submissions", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(findings, 0, "a highlight match never creates a finding");
+    assert_eq!(submissions, 0, "a mark never submits anything");
     // The canonical finding survives even with no highlight match.
     let flagged = t
         .search(SearchQuery {
@@ -700,6 +723,221 @@ async fn search_uses_no_fts_table_or_projection() {
     let page = t.search(query("anything")).await.unwrap();
     assert!(page.coverage.decoded_only);
     assert!(!page.coverage.raw_history_searched);
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+// --- Task 13: search modes (text | regex | hex) ---
+
+fn capture_bytes(event_id: &str, flow: &str, seconds: i64, bytes: &[u8]) -> proto::Event {
+    let mut message = super::ingest::tests::capture_message(flow, 4, 1);
+    message.message_id = event_id.into();
+    message.message_type = "tcp_segment".into();
+    message.protocol_id = "raw".into();
+    message.prefix_len = bytes.len() as u64;
+    message.generation = bytes.len() as u64;
+    message.body_ref.as_mut().unwrap().prefix_len = bytes.len() as u64;
+    message.body_ref.as_mut().unwrap().generation = bytes.len() as u64;
+    message.body_ref.as_mut().unwrap().message_id = event_id.into();
+    message.durable_prefix = Some(bytes.len() as u64);
+    message.parsed_through = Some(bytes.len() as u64);
+    message.preview = bytes.to_vec();
+    proto::Event {
+        event_id: event_id.into(),
+        flow_id: flow.into(),
+        service_id: "svc".into(),
+        occurred_at: {
+            let mut t = proto::Event::default().occurred_at.unwrap_or_default();
+            t.seconds = seconds;
+            Some(t)
+        },
+        payload: Some(Payload::Capture(message)),
+        ..Default::default()
+    }
+}
+
+fn mode(q: &str, mode: SearchMode) -> SearchQuery {
+    SearchQuery { mode, ..query(q) }
+}
+
+/// Absent mode is the historical literal, case-insensitive text behavior.
+#[tokio::test]
+async fn search_mode_defaults_to_literal_text() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![
+            message("m-axb", "flow-a", "svc", 1, "axb"),
+            message("m-case", "flow-b", "svc", 2, "MixedCaseNEEDLE"),
+        ],
+    )
+    .await;
+
+    assert_eq!(SearchMode::default(), SearchMode::Text);
+    // Literal: `.` never matches `x`; case-insensitivity preserved.
+    assert!(
+        t.search(mode("a.b", SearchMode::Text))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let case = t
+        .search(mode("mixedcaseneedle", SearchMode::Text))
+        .await
+        .unwrap();
+    assert_eq!(ids(&case), vec!["m-case"]);
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Regex mode compiles the user pattern with bounded resources; invalid or
+/// over-budget patterns are rejected with a clear error, never treated as text.
+#[tokio::test]
+async fn regex_mode_matches_user_pattern_and_rejects_invalid() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![
+            message("m-axb", "flow-a", "svc", 1, "axb"),
+            message("m-num", "flow-n", "svc", 2, "NEEDLE_7"),
+        ],
+    )
+    .await;
+
+    let dot = t.search(mode("a.b", SearchMode::Regex)).await.unwrap();
+    assert_eq!(ids(&dot), vec!["m-axb"]);
+    let class = t
+        .search(mode("NEEDLE_[0-9]+", SearchMode::Regex))
+        .await
+        .unwrap();
+    assert_eq!(ids(&class), vec!["m-num"]);
+    // Regex matching is case-sensitive; case handling is the pattern's job.
+    assert!(
+        t.search(mode("needle", SearchMode::Regex))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    for invalid in ["(", "a{2,1}", r"\1(b)"] {
+        let error = t
+            .search(mode(invalid, SearchMode::Regex))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("regex"),
+            "invalid pattern {invalid:?} must say why: {error}"
+        );
+    }
+    let error = t
+        .search(mode(&"x".repeat(257), SearchMode::Regex))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("regex"));
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Hex mode matches strict hex pairs against the retained ORIGINAL bytes of a
+/// row, never the lossy text projection, and never joins across rows.
+#[tokio::test]
+async fn hex_mode_matches_contiguous_original_bytes_and_rejects_malformed() {
+    let (t, path) = setup().await;
+    // Binary payload that is not valid UTF-8 and contains a NUL byte.
+    ingest(
+        &t,
+        vec![
+            capture_bytes("c-bin", "flow-bin", 1, &[0x00, 0xff, 0x1a]),
+            capture_bytes("c-utf8bad", "flow-bad", 2, &[0xc3, 0x28]),
+            message("m-text", "flow-t", "svc", 3, "plain text NEEDLE"),
+        ],
+    )
+    .await;
+
+    for spelling in ["00 ff 1a", "00ff1a"] {
+        let page = t.search(mode(spelling, SearchMode::Hex)).await.unwrap();
+        assert_eq!(ids(&page), vec!["c-bin"], "spelling {spelling:?}");
+        let item = &page.items[0];
+        // Snippet is hex pairs, not the lossy text dump.
+        let snippet = item["snippet"].as_str().unwrap();
+        assert!(snippet.contains("00 ff 1a"), "hex snippet, got {snippet:?}");
+    }
+    // The lossy preview text is never the hex haystack: searching the hex-dump
+    // style text of the bytes finds nothing.
+    let lossy = t.search(mode("00 ff 1a", SearchMode::Text)).await.unwrap();
+    assert!(
+        lossy.items.is_empty(),
+        "hex mode must not match the lossy text dump"
+    );
+    let bad = t.search(mode("c3 28", SearchMode::Hex)).await.unwrap();
+    assert_eq!(ids(&bad), vec!["c-utf8bad"]);
+    // Text needle still finds the text row; hex needle does not match across rows.
+    let text = t.search(mode("NEEDLE", SearchMode::Text)).await.unwrap();
+    assert_eq!(ids(&text), vec!["m-text"]);
+    let none = t.search(mode("1a ff", SearchMode::Hex)).await.unwrap();
+    assert!(
+        none.items.is_empty(),
+        "hex order is byte order, never reversed across rows"
+    );
+
+    // Strict syntax: odd digit counts and foreign characters are rejected.
+    for invalid in ["0", "0f f", "00  ff", "0g", "00 ff 1a extra", "00-ff"] {
+        let error = t.search(mode(invalid, SearchMode::Hex)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("hex"),
+            "invalid hex {invalid:?} must say why: {error}"
+        );
+    }
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Rows whose original bytes were never retained (older rows, or rows whose
+/// preview was dropped by the row cap) are counted as unavailable and are
+/// NEVER reported as a definitive non-match.
+#[tokio::test]
+async fn hex_mode_counts_rows_without_retained_bytes_as_unavailable() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![capture_bytes("c-new", "flow-new", 1, &[0x00, 0xff])],
+    )
+    .await;
+    // An old-format row: valid JSON, valid UTF-8, but no retained raw bytes.
+    t.auth
+        .db
+        .run(move |db| {
+            let legacy = serde_json::json!({
+                "kind": "message", "message_id": "m-legacy", "flow_id": "flow-old",
+                "protocol_id": "raw", "message_type": "tcp_segment", "direction": 1,
+                "preview": "legacy text", "fields": {}
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?2,?3,?4,hydra_zstd(?5))",
+                rusqlite::params!["m-legacy", "flow-old", "svc", 0i64, legacy],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let page = t.search(mode("00 ff", SearchMode::Hex)).await.unwrap();
+    assert_eq!(ids(&page), vec!["c-new"]);
+    assert_eq!(
+        page.coverage.byte_unavailable, 1,
+        "the legacy row is counted as byte-unavailable, never a silent non-match"
+    );
+    assert!(
+        page.coverage.byte_unavailable > 0 || page.coverage.scanned == 1,
+        "coverage must distinguish unavailable bytes from scanned-and-absent"
+    );
 
     drop(t);
     std::fs::remove_dir_all(path).unwrap();

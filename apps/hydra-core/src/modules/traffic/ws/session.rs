@@ -97,11 +97,17 @@ pub(super) async fn event_matches(
     {
         return false;
     }
-    if let Some(occurred_ms) = event.get("occurred_ms").and_then(Value::as_i64)
-        && (filter.since_ms.is_some_and(|since| occurred_ms < since)
-            || filter.until_ms.is_some_and(|until| occurred_ms > until))
-    {
-        return false;
+    if filter.since_ms.is_some() || filter.until_ms.is_some() {
+        // Fail closed: an event without a timestamp must not bypass a
+        // time-filtered subscription.
+        let Some(occurred_ms) = event.get("occurred_ms").and_then(Value::as_i64) else {
+            return false;
+        };
+        if filter.since_ms.is_some_and(|since| occurred_ms < since)
+            || filter.until_ms.is_some_and(|until| occurred_ms > until)
+        {
+            return false;
+        }
     }
     if filter.include_blocked == Some(false)
         && event.get("blocked").and_then(Value::as_bool) == Some(true)
@@ -163,6 +169,8 @@ fn needs_reconcile(filter: &Query, event: &Value) -> bool {
         || filter.matched_rule.is_some()
         || filter.direction.is_some()
         || filter.field_path.is_some()
+        || filter.min_packet_bytes.is_some()
+        || filter.max_packet_bytes.is_some()
 }
 
 /// Shared display annotation for one message event.

@@ -1,7 +1,7 @@
 //! Client frame dispatch: auth, snapshot/paging, selection, search, resume.
 use super::super::{
     Query,
-    search::{SearchCursor, SearchQuery, SearchScope},
+    search::{self, SearchCursor, SearchQuery, SearchScope},
 };
 use super::{
     frames::{
@@ -211,10 +211,28 @@ pub(super) async fn handle_frame(
         }
         "search" => {
             let Ok(frame) = serde_json::from_value::<SearchFrame>(value) else {
+                searching::audit_search(
+                    t,
+                    session,
+                    request_id.len(),
+                    "rejected",
+                    0,
+                    Some("invalid_frame"),
+                )
+                .await;
                 error_frame(out, session.generation, &request_id, "invalid_frame", false);
                 return None;
             };
             if session.search.is_some() {
+                searching::audit_search(
+                    t,
+                    session,
+                    frame.q.len(),
+                    "rejected",
+                    0,
+                    Some("search_busy"),
+                )
+                .await;
                 error_frame(
                     out,
                     session.generation,
@@ -224,7 +242,36 @@ pub(super) async fn handle_frame(
                 );
                 return None;
             }
+            let Some(mode) = search::SearchMode::parse(frame.mode.as_deref().unwrap_or("text"))
+            else {
+                searching::audit_search(
+                    t,
+                    session,
+                    frame.q.len(),
+                    "rejected",
+                    0,
+                    Some("invalid_mode"),
+                )
+                .await;
+                error_frame(
+                    out,
+                    session.generation,
+                    &frame.request_id,
+                    "invalid_query",
+                    false,
+                );
+                return None;
+            };
             let Some(scope) = SearchScope::parse(frame.scope.as_deref().unwrap_or("both")) else {
+                searching::audit_search(
+                    t,
+                    session,
+                    frame.q.len(),
+                    "rejected",
+                    0,
+                    Some("invalid_scope"),
+                )
+                .await;
                 error_frame(
                     out,
                     session.generation,
@@ -239,6 +286,15 @@ pub(super) async fn handle_frame(
                 Some(raw) => match SearchCursor::parse(raw) {
                     Some(cursor) => Some(cursor),
                     None => {
+                        searching::audit_search(
+                            t,
+                            session,
+                            frame.q.len(),
+                            "rejected",
+                            0,
+                            Some("invalid_cursor"),
+                        )
+                        .await;
                         error_frame(
                             out,
                             session.generation,
@@ -252,6 +308,7 @@ pub(super) async fn handle_frame(
             };
             let query = SearchQuery {
                 q: frame.q,
+                mode,
                 scope,
                 service_id: frame.service_id,
                 since_ms: frame.since_ms,
@@ -260,7 +317,36 @@ pub(super) async fn handle_frame(
                 after,
                 limit: frame.limit,
             };
-            session.search = Some(searching::start(t, frame.request_id, query));
+            // Compile and validate before the job starts: an invalid or
+            // over-budget pattern is rejected without occupying a search slot.
+            let matcher = match search::prepare(&query) {
+                Ok(matcher) => matcher,
+                Err(error) => {
+                    searching::audit_search(
+                        t,
+                        session,
+                        query.q.len(),
+                        "rejected",
+                        0,
+                        Some("invalid_pattern"),
+                    )
+                    .await;
+                    // The mode-specific reason reaches the UI; the query text
+                    // never does.
+                    out.emit(
+                        session.generation,
+                        json!({
+                            "type": "error",
+                            "request_id": frame.request_id,
+                            "code": "invalid_query",
+                            "message": error.to_string(),
+                            "retryable": false,
+                        }),
+                    );
+                    return None;
+                }
+            };
+            session.search = Some(searching::start(t, frame.request_id, query, matcher));
         }
         "resync" => {
             let Ok(frame) = serde_json::from_value::<ResyncFrame>(value) else {

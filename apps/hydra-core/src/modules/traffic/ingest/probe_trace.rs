@@ -30,6 +30,7 @@
 //! increments `overflowed` and never evicts a message already being traced. Disabled by
 //! default; the environment is read once, and the hot path is one cached flag.
 
+use std::collections::VecDeque;
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -213,11 +214,11 @@ struct Inner {
     keys: [Option<MessageKey>; MAX_FLOWS * MAX_MESSAGES],
     slots: [Slot; MAX_FLOWS * MAX_MESSAGES],
     /// Ground-truth deliveries, bounded by `MAX_OBSERVED`.
-    observed: Vec<Observed>,
+    observed: VecDeque<Observed>,
     /// Deliveries dropped from the front when `MAX_OBSERVED` was reached.
     observed_evicted: u64,
     /// Derived merged/chunk groups, bounded by `MAX_GROUPS`.
-    groups: Vec<Group>,
+    groups: VecDeque<Group>,
     /// Groups dropped from the front when `MAX_GROUPS` was reached.
     group_evicted: u64,
     /// Commits refused because a bound was reached. Reported, never silent.
@@ -240,9 +241,9 @@ fn empty_inner(prefix: String) -> Inner {
         pinned: std::array::from_fn(|_| None),
         keys: std::array::from_fn(|_| None),
         slots: [Slot::default(); MAX_FLOWS * MAX_MESSAGES],
-        observed: Vec::new(),
+        observed: VecDeque::new(),
         observed_evicted: 0,
-        groups: Vec::new(),
+        groups: VecDeque::new(),
         group_evicted: 0,
         overflowed: 0,
         rows_seen: 0,
@@ -373,18 +374,18 @@ impl IngestTrace {
 
     fn push_observed(inner: &mut Inner, observed: Observed) {
         if inner.observed.len() >= MAX_OBSERVED {
-            inner.observed.remove(0);
+            inner.observed.pop_front();
             inner.observed_evicted = inner.observed_evicted.saturating_add(1);
         }
-        inner.observed.push(observed);
+        inner.observed.push_back(observed);
     }
 
     fn push_group(inner: &mut Inner, group: Group) {
         if inner.groups.len() >= MAX_GROUPS {
-            inner.groups.remove(0);
+            inner.groups.pop_front();
             inner.group_evicted = inner.group_evicted.saturating_add(1);
         }
-        inner.groups.push(group);
+        inner.groups.push_back(group);
     }
 
     /// Whether `[first, last]` is fully tiled by the sorted intervals.
@@ -542,7 +543,8 @@ impl IngestTrace {
             return;
         }
         let mut inner = ring.lock().unwrap_or_else(|e| e.into_inner());
-        let (recv, admit) = Self::merged_bounds(&inner.observed, epoch, first, last);
+        let (recv, admit) =
+            Self::merged_bounds(inner.observed.make_contiguous(), epoch, first, last);
         Self::push_group(
             &mut inner,
             Group {

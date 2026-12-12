@@ -51,6 +51,8 @@ fn guard_service(id: &str) -> Service {
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     }
 }
 

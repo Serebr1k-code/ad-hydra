@@ -13,12 +13,22 @@ use utoipa::ToSchema;
 pub enum AuthError {
     Unauthenticated,
     Unavailable,
+    RateLimited,
 }
 impl From<AuthFailure> for AuthError {
     fn from(failure: AuthFailure) -> Self {
         match failure {
             AuthFailure::Unauthenticated => Self::Unauthenticated,
             AuthFailure::Unavailable => Self::Unavailable,
+        }
+    }
+}
+impl From<super::LoginError> for AuthError {
+    fn from(error: super::LoginError) -> Self {
+        match error {
+            super::LoginError::InvalidCredentials => Self::Unauthenticated,
+            super::LoginError::RateLimited => Self::RateLimited,
+            super::LoginError::Unavailable => Self::Unavailable,
         }
     }
 }
@@ -43,6 +53,11 @@ impl IntoResponse for AuthError {
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({"error":{"code":"authentication_unavailable","message":"Authentication temporarily unavailable"}})),
+            )
+                .into_response(),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error":{"code":"login_rate_limited","message":"Too many failed login attempts; try again later"}})),
             )
                 .into_response(),
         }
@@ -151,7 +166,7 @@ fn attach_csrf(mut response: Response, value: &str, age: i64) -> Result<Response
     );
     Ok(response)
 }
-#[utoipa::path(post,path="/api/v1/auth/login",request_body=LoginRequest,responses((status=200,body=TokenResponse),(status=401)),tag="auth")]
+#[utoipa::path(post,path="/api/v1/auth/login",request_body=LoginRequest,responses((status=200,body=TokenResponse),(status=401),(status=429)),tag="auth")]
 pub async fn login(
     State(state): State<AuthState>,
     headers: HeaderMap,

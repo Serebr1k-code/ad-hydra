@@ -13,7 +13,10 @@ pub use repository::{
     CaptureSource, CaptureSourceKind, DurableBatch, DurableOutcome, IngestResult, LiveCounters,
     LiveSockets, LossRow, Page, Query, Traffic,
 };
-pub use search::{SearchCoverage, SearchCursor, SearchKind, SearchPage, SearchQuery, SearchScope};
+pub use search::{
+    Matcher, SearchCoverage, SearchCursor, SearchKind, SearchMode, SearchPage, SearchQuery,
+    SearchScope,
+};
 
 /// Traffic routes. The page-scoped WS lives here beside the unchanged SSE route.
 pub fn router(t: Traffic) -> axum::Router {

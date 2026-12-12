@@ -77,6 +77,14 @@ pub struct Settings {
     /// Live traffic state that caches the highlight pattern; refreshed on save
     /// so a `flag_pattern` change applies without a Core restart.
     traffic: Option<crate::modules::traffic::Traffic>,
+    /// Additive (DECISIONS065): the Flags module handle. Saving Settings
+    /// replaces the live Farm/submission regex with the saved system pattern
+    /// (the one source of truth) using the same bounded compile as startup.
+    flags: Option<crate::modules::flags::Flags>,
+    /// Additive (DECISIONS065): the Guard reconcile loop's flag-pattern
+    /// channel. Saving Settings pushes the system pattern to the Guard's relay
+    /// immediately, at an unchanged services revision.
+    guard_pattern: Option<Arc<tokio::sync::watch::Sender<Option<String>>>>,
 }
 #[utoipa::path(get,path="/api/v1/system/settings",responses((status=200,body=SettingsView),(status=401)),tag="system")]
 async fn settings(
@@ -143,12 +151,29 @@ impl Settings {
             auth,
             view,
             file: Arc::new(Mutex::new(file::ConfigFile::new(path)?)),
+            flags: None,
             history_policy: None,
             traffic: None,
+            guard_pattern: None,
         })
     }
     pub fn with_history_policy(mut self, policy: tokio::sync::watch::Sender<(u64, i32)>) -> Self {
         self.history_policy = Some(policy);
+        self
+    }
+    /// Attach the Guard reconcile flag-pattern channel so saving the system
+    /// pattern pushes it to the Guard's relay without waiting for a restart.
+    pub fn with_guard_pattern(
+        mut self,
+        sender: Arc<tokio::sync::watch::Sender<Option<String>>>,
+    ) -> Self {
+        self.guard_pattern = Some(sender);
+        self
+    }
+    /// Attach the Flags module so saving the system pattern recompiles the
+    /// live Farm/submission regex immediately.
+    pub fn with_flags(mut self, flags: crate::modules::flags::Flags) -> Self {
+        self.flags = Some(flags);
         self
     }
     /// Attach the traffic runtime so saved highlight patterns take effect live.
@@ -310,6 +335,25 @@ async fn update_settings(
     // frames instead of keeping the startup value until restart.
     if let Some(traffic) = &state.traffic {
         traffic.refresh_flag_pattern(flag_pattern.as_deref());
+    }
+    // DECISIONS065: the system pattern is the one source of truth for all of
+    // Hydra. Recompile the live Farm/submission regex with the same bounded
+    // compile used at startup — an invalid pattern never replaces a working
+    // one (the save itself already validated the pattern).
+    if let Some(flags) = &state.flags
+        && let Err(failure) = flags.replace_system_pattern(flag_pattern.as_deref())
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            &format!("flag pattern not applied: {failure}"),
+        ));
+    }
+    // Push the system pattern to the Guard's relay (DECISIONS065): the
+    // reconcile loop wakes and re-sends the services snapshot at an unchanged
+    // revision. An invalid pattern is rejected by Guard without touching its
+    // running plan; Settings save already validates the pattern here.
+    if let Some(sender) = &state.guard_pattern {
+        let _ = sender.send(flag_pattern.clone());
     }
     if let Some(policy) = &state.history_policy {
         policy.send_replace((history_bytes, compression_level));

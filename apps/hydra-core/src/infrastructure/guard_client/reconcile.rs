@@ -36,6 +36,22 @@ pub struct GuardTick {
     pub status: Option<guard::GuardStatus>,
 }
 
+/// Live shared handle to the one system flag pattern (relay substitution).
+/// Saving Settings updates it, which wakes the reconcile loop so the pattern
+/// is pushed to Guard immediately — at an unchanged services revision.
+pub type FlagPatternHandle = Arc<tokio::sync::watch::Receiver<Option<String>>>;
+
+/// Create the shared flag-pattern channel (app wiring).
+pub fn flag_pattern_channel(
+    initial: Option<String>,
+) -> (
+    Arc<tokio::sync::watch::Sender<Option<String>>>,
+    FlagPatternHandle,
+) {
+    let (sender, receiver) = tokio::sync::watch::channel(initial);
+    (Arc::new(sender), Arc::new(receiver))
+}
+
 /// Supervise the Guard connection until shutdown.
 ///
 /// Never returns an error: an unreachable Guard is a reported degraded state, not a control-plane
@@ -46,31 +62,37 @@ pub async fn reconcile(
     shutdown: CancellationToken,
     control: Control,
     mirroring: crate::modules::mirroring::Mirroring,
+    flag_pattern: FlagPatternHandle,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
+    // A private clone of the receiver: `changed()` needs `&mut`, which the
+    // shared `Arc` does not give.
+    let mut flag_pattern = (*flag_pattern).clone();
+    // The last pattern the Guard actually received; a settings save pushes a
+    // different value, which re-applies the services snapshot at an unchanged
+    // revision.
+    let mut last_sent_pattern = flag_pattern.borrow().clone();
+    let mut current_pattern = last_sent_pattern.clone();
     loop {
+        let mut needs_apply = false;
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = tick.tick() => {
-                let outcome = tick_once(&socket, &control).await;
-                let mut current = view.write().await;
-                current.record(outcome);
-                drop(current);
-                // Mirror configuration is applied after services so a service is never observed
-                // before its mirror policy exists. A mirror apply failure is recorded in history
-                // and never blocks service reconcile.
-                let _ = apply_mirror(&socket, &mirroring).await;
-            }
-            _ = control.changed.notified() => {
-                // A desired change retries immediately instead of waiting for the next tick, so a
-                // just-configured Guard service is not paused behind a 2 s timer.
-                let outcome = tick_once(&socket, &control).await;
-                let mut current = view.write().await;
-                current.record(outcome);
-                drop(current);
-                let _ = apply_mirror(&socket, &mirroring).await;
+            _ = tick.tick() => {}
+            _ = control.changed.notified() => {}
+            _ = flag_pattern.changed() => {
+                current_pattern = flag_pattern.borrow().clone();
+                needs_apply = current_pattern != last_sent_pattern;
             }
         }
+        let outcome = tick_once(&socket, &control, current_pattern.as_deref(), needs_apply).await;
+        last_sent_pattern = current_pattern.clone();
+        let mut current = view.write().await;
+        current.record(outcome);
+        drop(current);
+        // Mirror configuration is applied after services so a service is never observed
+        // before its mirror policy exists. A mirror apply failure is recorded in history
+        // and never blocks service reconcile.
+        let _ = apply_mirror(&socket, &mirroring).await;
     }
 }
 
@@ -234,7 +256,15 @@ fn sanitize_snapshot_error(error: &crate::modules::mirroring::Error) -> (String,
 }
 
 /// One reconcile attempt. Public so the app and tests share exactly one code path.
-pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick {
+///
+/// `flag_pattern` is sent with every services snapshot; `force_apply` re-sends
+/// the snapshot at an unchanged revision (a pattern update from Settings).
+pub async fn tick_once(
+    socket: &std::path::Path,
+    control: &Control,
+    flag_pattern: Option<&str>,
+    force_apply: bool,
+) -> GuardTick {
     let desired = match control.desired().await {
         Ok(desired) => desired,
         Err(error) => {
@@ -311,8 +341,9 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
             .await;
     }
     // A Guard that already applied this desired revision is not re-applied: the loop is
-    // idempotent and a re-apply would churn its revision and last-known-good state.
-    if applied_revision >= desired_revision {
+    // idempotent and a re-apply would churn its revision and last-known-good state — unless a
+    // settings-driven flag-pattern update arrives, which is applied at an unchanged revision.
+    if applied_revision >= desired_revision && !force_apply {
         // Services are current, but a filter-only change bumps the rule revision
         // without touching services; push rules when the Guard's applied rule
         // revision lags. Same-revision applies short-circuit on the Guard.
@@ -370,6 +401,7 @@ pub async fn tick_once(socket: &std::path::Path, control: &Control) -> GuardTick
     let result = super::apply_services(
         channel.clone(),
         &desired.services,
+        flag_pattern,
         crate::infrastructure::capture_consumer::system_actor(),
         uuid::Uuid::new_v4().to_string(),
     )

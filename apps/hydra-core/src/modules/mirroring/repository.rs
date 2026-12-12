@@ -832,7 +832,8 @@ impl Repository {
         error_code: String,
         error_message: String,
     ) -> anyhow::Result<()> {
-        let at_ms = crate::modules::auth::now();
+        // The `at_ms` column is milliseconds since the Unix epoch (see `mirror_time_is_unix_ms`).
+        let at_ms = super::service::now_ms() as i64;
         self.db
             .run(move |db| {
                 let tx = db.transaction()?;

@@ -3,7 +3,7 @@
 //! The search future runs in its own task with a hard 5 s timeout, so ticks
 //! (expiry, revocation, counters, heartbeat) and cancellation stay responsive.
 //! Every attempt is audited with the query length only — never its content.
-use super::super::{SearchPage, SearchQuery, Traffic};
+use super::super::{SearchPage, SearchQuery, Traffic, search};
 use super::{
     outbound::{Outbound, error_frame},
     session::Session,
@@ -33,15 +33,21 @@ impl SearchJob {
     }
 }
 
-pub(super) fn start(t: &Traffic, request_id: String, query: SearchQuery) -> SearchJob {
+pub(super) fn start(
+    t: &Traffic,
+    request_id: String,
+    query: SearchQuery,
+    matcher: search::Matcher,
+) -> SearchJob {
     let query_bytes = query.q.len();
     let traffic = t.clone();
     let (tx, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let outcome = match tokio::time::timeout(SEARCH_TIMEOUT, traffic.search(query)).await {
-            Ok(result) => SearchOutcome::Completed(result),
-            Err(_) => SearchOutcome::TimedOut,
-        };
+        let outcome =
+            match tokio::time::timeout(SEARCH_TIMEOUT, traffic.search_with(query, matcher)).await {
+                Ok(result) => SearchOutcome::Completed(result),
+                Err(_) => SearchOutcome::TimedOut,
+            };
         let _ = tx.send(outcome);
     });
     SearchJob {
@@ -111,7 +117,7 @@ pub(super) async fn finish(
 }
 
 /// Audit one search attempt/result. Metadata is bounded and content-free.
-async fn audit_search(
+pub(super) async fn audit_search(
     t: &Traffic,
     session: &Session,
     query_bytes: usize,
