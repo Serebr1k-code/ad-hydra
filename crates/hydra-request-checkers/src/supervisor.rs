@@ -19,6 +19,14 @@ use tokio::{
 /// Delay before a failed slot may spawn a fresh worker.
 pub const RESTART_DELAY: Duration = Duration::from_secs(2);
 
+/// Maximum fresh worker spawns per [`SPAWN_WINDOW`], charged on every
+/// spawn attempt regardless of outcome, so a broken sandbox or a failing
+/// program cannot be spammed into an unbounded spawn storm.
+pub const MAX_SPAWNS_PER_WINDOW: u32 = 8;
+
+/// Length of one spawn budget window.
+pub const SPAWN_WINDOW: Duration = Duration::from_secs(10);
+
 /// Checker program runtime. 2026-12-12: `Wasm` was removed with the proxy
 /// (its only consumer); Guard uses `Python` exclusively.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -51,6 +59,12 @@ pub enum SupervisorError {
     WorkerExited,
     /// No decision inside the deadline; the child is killed on drop.
     TimedOut,
+    /// The spawn budget for the current window is exhausted.
+    SpawnBudgetExhausted,
+    /// Writing the request frame to the worker failed.
+    IpcWriteFailed,
+    /// Reading the decision frame from the worker failed.
+    IpcReadFailed,
 }
 
 impl SupervisorError {
@@ -62,6 +76,9 @@ impl SupervisorError {
             Self::SpawnFailed => "spawn_failed",
             Self::WorkerExited => "worker_exited",
             Self::TimedOut => "timeout",
+            Self::SpawnBudgetExhausted => "spawn_budget_exhausted",
+            Self::IpcWriteFailed => "ipc_write_failed",
+            Self::IpcReadFailed => "ipc_read_failed",
         }
     }
 }
@@ -75,9 +92,95 @@ impl std::fmt::Display for SupervisorError {
             Self::SpawnFailed => "could not start isolated worker",
             Self::WorkerExited => "worker exited or returned an invalid decision",
             Self::TimedOut => "worker timed out",
+            Self::SpawnBudgetExhausted => "worker spawn budget exhausted",
+            Self::IpcWriteFailed => "could not send the request to the worker",
+            Self::IpcReadFailed => "could not read the decision from the worker",
         };
         f.write_str(text)
     }
+}
+
+/// Which half of the worker pipe failed.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum IpcHalf {
+    Write,
+    Read,
+}
+
+/// Map one IPC failure onto a typed error. End-of-file on the read half means
+/// the worker is gone; every other failure is a distinct I/O category. The
+/// error text is static — program content, payload bytes and secrets are
+/// never carried into diagnostics.
+pub fn categorize_io(error: &io::Error, half: IpcHalf) -> SupervisorError {
+    if half == IpcHalf::Read && error.kind() == io::ErrorKind::UnexpectedEof {
+        return SupervisorError::WorkerExited;
+    }
+    match half {
+        IpcHalf::Write => SupervisorError::IpcWriteFailed,
+        IpcHalf::Read => SupervisorError::IpcReadFailed,
+    }
+}
+
+/// Bounded spawn budget: at most [`MAX_SPAWNS_PER_WINDOW`] fresh spawn
+/// attempts per [`SPAWN_WINDOW`], regardless of success.
+#[derive(Default)]
+pub struct SpawnBudget {
+    window_start: Option<Instant>,
+    charged: u32,
+    /// Workers killed by timeout or exit, for diagnostics only.
+    killed: u64,
+}
+
+impl SpawnBudget {
+    /// Charge one spawn attempt. Refused once the current window's budget is
+    /// exhausted; a new window resets the charge.
+    pub fn try_charge(&mut self) -> bool {
+        if let Some(start) = self.window_start
+            && Instant::now().duration_since(start) >= SPAWN_WINDOW
+        {
+            self.window_start = None;
+            self.charged = 0;
+        }
+        if self.charged >= MAX_SPAWNS_PER_WINDOW {
+            return false;
+        }
+        if self.window_start.is_none() {
+            self.window_start = Some(Instant::now());
+        }
+        self.charged = self.charged.saturating_add(1);
+        true
+    }
+
+    /// Force the current window to be seen as expired (test and supervision
+    /// hooks): the next charge starts a fresh window.
+    pub fn expire_window(&mut self, _now: Instant) {
+        self.window_start = None;
+        self.charged = 0;
+    }
+
+    /// Account one killed worker (timeout or exit).
+    pub fn note_killed(&mut self) {
+        self.killed = self.killed.saturating_add(1);
+    }
+
+    /// Workers killed by timeout or exit since the supervisor was created.
+    pub fn killed_workers(&self) -> u64 {
+        self.killed
+    }
+}
+
+/// Categorize one decision IPC, distinguishing write, read and worker-death
+/// failures instead of collapsing everything into `WorkerExited`.
+async fn decide_categorized(
+    worker: &mut Worker,
+    request: &Request,
+) -> Result<Decision, SupervisorError> {
+    write_request(&mut worker.input, request)
+        .await
+        .map_err(|e| categorize_io(&e, IpcHalf::Write))?;
+    read_decision(&mut worker.output)
+        .await
+        .map_err(|e| categorize_io(&e, IpcHalf::Read))
 }
 
 /// One sandboxed worker process.
@@ -187,10 +290,12 @@ pub struct WorkerSlot {
 
 impl WorkerSlot {
     /// Take the slot's worker, or spawn a fresh one. On any failure the slot
-    /// enters the restart delay and the error is returned.
+    /// enters the restart delay and the error is returned. Every fresh spawn
+    /// attempt charges the budget, so a broken sandbox cannot spin-restart.
     pub async fn take_or_spawn(
         &mut self,
         options: &SpawnOptions,
+        budget: &mut SpawnBudget,
     ) -> Result<Worker, SupervisorError> {
         if self.retry_after.is_some_and(|retry| Instant::now() < retry) {
             return Err(SupervisorError::Restarting);
@@ -206,6 +311,9 @@ impl WorkerSlot {
         {
             return Ok(worker);
         }
+        if !budget.try_charge() {
+            return Err(SupervisorError::SpawnBudgetExhausted);
+        }
         Worker::start(options).map_err(|_| SupervisorError::SpawnFailed)
     }
 
@@ -220,6 +328,7 @@ impl WorkerSlot {
 #[derive(Default)]
 pub struct CheckerSupervisor {
     slot: Mutex<WorkerSlot>,
+    budget: Mutex<SpawnBudget>,
 }
 
 impl CheckerSupervisor {
@@ -227,8 +336,16 @@ impl CheckerSupervisor {
         Self::default()
     }
 
+    /// Fresh spawn attempts served so far in the current window, plus the
+    /// count of workers killed by timeout or exit (diagnostics only).
+    pub async fn spawn_diagnostics(&self) -> (u32, u64) {
+        let budget = self.budget.lock().await;
+        (budget.charged, budget.killed)
+    }
+
     /// Validate in a fresh sandbox, never reusing a traffic interpreter or
-    /// returning candidate code to the pool. Charges one existing worker slot.
+    /// returning candidate code to the pool. Charges one existing worker slot
+    /// and one spawn-budget slot: a broken sandbox cannot be spammed.
     pub async fn validate_once(
         &self,
         options: &SpawnOptions,
@@ -236,11 +353,28 @@ impl CheckerSupervisor {
     ) -> Result<Decision, SupervisorError> {
         let mut slot = self.slot.try_lock().map_err(|_| SupervisorError::Busy)?;
         slot.process.take();
+        let mut budget = self.budget.lock().await;
+        if !budget.try_charge() {
+            return Err(SupervisorError::SpawnBudgetExhausted);
+        }
         let mut worker = Worker::start(options).map_err(|_| SupervisorError::SpawnFailed)?;
-        tokio::time::timeout(Duration::from_secs(1), worker.decide(request))
-            .await
-            .map_err(|_| SupervisorError::TimedOut)?
-            .map_err(|_| SupervisorError::WorkerExited)
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            decide_categorized(&mut worker, request),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(decision)) => Ok(decision),
+            Ok(Err(SupervisorError::WorkerExited)) => {
+                budget.note_killed();
+                Err(SupervisorError::WorkerExited)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                budget.note_killed();
+                Err(SupervisorError::TimedOut)
+            }
+        }
     }
 
     /// Decide one request. `deadline` bounds the whole decision; on timeout
@@ -254,15 +388,72 @@ impl CheckerSupervisor {
         if request.payload.len() > MAX_PAYLOAD {
             return Err(SupervisorError::Oversize);
         }
+        // The budget is charged per fresh spawn inside `take_or_spawn`; a
+        // reused worker charges nothing, so a healthy pool serves decisions
+        // without spending budget.
         let mut slot = self.slot.try_lock().map_err(|_| SupervisorError::Busy)?;
-        let mut worker = slot.take_or_spawn(options).await?;
-        match tokio::time::timeout(deadline, worker.decide(request)).await {
+        let mut budget = self.budget.lock().await;
+        let mut worker = slot.take_or_spawn(options, &mut budget).await?;
+        match tokio::time::timeout(deadline, decide_categorized(&mut worker, request)).await {
             Ok(Ok(allow)) => {
                 slot.restore(worker);
                 Ok(allow)
             }
-            Ok(Err(_)) => Err(SupervisorError::WorkerExited),
-            Err(_) => Err(SupervisorError::TimedOut),
+            Ok(Err(SupervisorError::WorkerExited)) => {
+                budget.note_killed();
+                Err(SupervisorError::WorkerExited)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                budget.note_killed();
+                Err(SupervisorError::TimedOut)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R21: spawn budget is bounded per window and rotates; a broken or
+    /// absent sandbox cannot be spammed into unbounded spawn attempts.
+    #[test]
+    fn spawn_budget_is_bounded_and_rotates() {
+        let mut budget = SpawnBudget::default();
+        for _ in 0..MAX_SPAWNS_PER_WINDOW {
+            assert!(budget.try_charge());
+        }
+        assert!(
+            !budget.try_charge(),
+            "charging past the budget within one window must be refused"
+        );
+        budget.expire_window(Instant::now() + SPAWN_WINDOW);
+        assert!(budget.try_charge(), "a new window must allow spawns again");
+        assert_eq!(budget.killed, 0);
+        budget.note_killed();
+        assert_eq!(budget.killed, 1);
+    }
+
+    /// IPC failures are categorized: a closed worker pipe is a worker death,
+    /// any other I/O failure on the write or read half is a distinct IPC
+    /// error — never everything collapsed into `WorkerExited`.
+    #[test]
+    fn ipc_errors_are_categorized() {
+        let eof = io::Error::from(io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            categorize_io(&eof, IpcHalf::Read),
+            SupervisorError::WorkerExited,
+            "EOF on the read half means the worker is gone"
+        );
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            categorize_io(&reset, IpcHalf::Read),
+            SupervisorError::IpcReadFailed
+        );
+        assert_eq!(
+            categorize_io(&reset, IpcHalf::Write),
+            SupervisorError::IpcWriteFailed
+        );
     }
 }

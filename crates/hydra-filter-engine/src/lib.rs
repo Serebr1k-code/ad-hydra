@@ -270,6 +270,11 @@ impl CompiledSnapshot {
     /// payload may be truncated by the copy range or GSO-offloaded, so no
     /// expression outcome over it is reliable: the spec's own completeness
     /// contract decides, or `None` (= allow) when no inline rule applies.
+    ///
+    /// Python rules participate like regex rules: their applicability is the
+    /// same inspection-spec gating (scope and direction), only their content
+    /// predicate is external — and the incomplete fallback never consults a
+    /// predicate, it applies the rule's own `on_incomplete` disposition.
     pub fn packet_incomplete_fallback(&self, context: &EvaluationContext<'_>) -> bool {
         self.rules
             .iter()
@@ -278,8 +283,11 @@ impl CompiledSnapshot {
                     && c.rule.mode == Mode::Enforce
                     && c.services.get(context.service_id) == Some(&context.transport)
                     && !c.rule.expires_at_ms.is_some_and(|t| context.now_ms >= t)
+                    && c.rule
+                        .inspection
+                        .as_ref()
+                        .is_none_or(|spec| inspection_spec_applies_to_packet(spec, context))
             })
-            .filter(|c| self.packet_applicable(c, context))
             .any(|c| {
                 c.rule
                     .inspection
@@ -351,7 +359,13 @@ impl CompiledSnapshot {
                     if exceeded.is_none() {
                         result.state_exhausted = true;
                     }
-                    if exceeded.unwrap_or(true) {
+                    // On rate-state exhaustion a *new* key is not exceeded: the
+                    // counters cannot support an enforcement decision over a
+                    // key they never saw, so enforcing `on_exceed` would
+                    // invent a verdict. The exhaustion is flagged
+                    // (`state_exhausted`) and existing keys continue to be
+                    // enforced normally.
+                    if exceeded.unwrap_or(false) {
                         Some(on_exceed.as_ref().clone())
                     } else {
                         None
@@ -445,5 +459,201 @@ pub struct UserspaceBackend;
 impl NetworkFilterBackend for UserspaceBackend {
     fn evaluate(&self, snapshot: &CompiledSnapshot, context: &EvaluationContext<'_>) -> Evaluation {
         snapshot.evaluate(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hydra_domain::{Backend, GuardBackend};
+    use std::collections::BTreeMap;
+
+    /// An inline-mode guard service named `svc` over TCP.
+    fn inline_service() -> Service {
+        Service {
+            backend: Backend::Guard(GuardBackend {
+                interfaces: vec!["lab0".into()],
+                local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                service_ports: vec![21080],
+                inspection_mode: Some(InspectionMode::Inline),
+                on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+            }),
+            id: "svc".into(),
+            transport: Transport::Tcp,
+            protocol_id: "raw".into(),
+            enabled: true,
+            retain_history: true,
+            framing: None,
+            relay: None,
+        }
+    }
+
+    fn compile_one(rule: Rule) -> CompiledSnapshot {
+        CompiledSnapshot::compile(
+            RuleSnapshot {
+                revision: 1,
+                rules: vec![rule],
+            },
+            &[inline_service()],
+        )
+        .expect("rule compiles")
+    }
+
+    fn context(fields: &BTreeMap<String, FieldValue>) -> EvaluationContext<'_> {
+        EvaluationContext {
+            service_id: "svc",
+            transport: Transport::Tcp,
+            fields,
+            now_ms: 0,
+            safe_http: false,
+        }
+    }
+
+    fn fields_with(entries: &[(&str, FieldValue)]) -> BTreeMap<String, FieldValue> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    /// `packet.size` is packet-local metadata: it needs no stream
+    /// reconstruction, and a bound over it decides from one packet's fields.
+    #[test]
+    fn packet_size_is_packet_local_and_decides() {
+        let expression = Expression::Predicate {
+            field: "packet.size".into(),
+            op: Comparison::Lt,
+            value: FieldValue::Uint(100),
+        };
+        let rule = Rule {
+            id: "size".into(),
+            service_id: "svc".into(),
+            additional_service_ids: vec![],
+            name: "size".into(),
+            description: String::new(),
+            enabled: true,
+            mode: Mode::Enforce,
+            priority: 1,
+            expression,
+            action: Action::DropPacket,
+            backend: "userspace".into(),
+            expires_at_ms: None,
+            filter_type: Default::default(),
+            inspection: None,
+        };
+        let snapshot = compile_one(rule);
+        let small = fields_with(&[("packet.size", FieldValue::Uint(44))]);
+        let big = fields_with(&[("packet.size", FieldValue::Uint(1500))]);
+        let missing = fields_with(&[("raw.bytes", FieldValue::Bytes(b"x".to_vec()))]);
+        assert_eq!(
+            snapshot.evaluate_packet(&context(&small)).action,
+            Some(Action::DropPacket)
+        );
+        assert_eq!(snapshot.evaluate_packet(&context(&big)).action, None);
+        // A missing field is an unknown, never a definitive negative that
+        // would drop or allow on invented data.
+        assert_eq!(snapshot.evaluate_packet(&context(&missing)).action, None);
+    }
+
+    /// On rate-state cardinality exhaustion a new key is *not* exceeded: the
+    /// rule must not enforce a decision the counters cannot support, and the
+    /// exhaustion must be flagged (report recommendation on rate.rs).
+    #[test]
+    fn rate_cardinality_exhaustion_counts_not_exceeded_and_flags_state() {
+        let rule = Rule {
+            id: "rate".into(),
+            service_id: "svc".into(),
+            additional_service_ids: vec![],
+            name: "rate".into(),
+            description: String::new(),
+            enabled: true,
+            mode: Mode::Enforce,
+            priority: 1,
+            expression: Expression::Predicate {
+                field: "direction".into(),
+                op: Comparison::Eq,
+                value: FieldValue::String("client_to_server".into()),
+            },
+            action: Action::RateLimit {
+                key: "network.src_ip".into(),
+                requests: 1,
+                window_ms: 50_000,
+                on_exceed: Box::new(Action::DropPacket),
+            },
+            backend: "userspace".into(),
+            expires_at_ms: None,
+            filter_type: Default::default(),
+            inspection: None,
+        };
+        let snapshot = compile_one(rule);
+        for n in 0..1024u32 {
+            let fields = fields_with(&[
+                ("direction", FieldValue::String("client_to_server".into())),
+                ("network.src_ip", FieldValue::String(n.to_string())),
+            ]);
+            let evaluation = snapshot.evaluate_packet(&context(&fields));
+            assert!(
+                evaluation.action.is_none() && !evaluation.state_exhausted,
+                "key {n} must be a normal non-exceeded evaluation: {evaluation:?}"
+            );
+        }
+        let fields = fields_with(&[
+            ("direction", FieldValue::String("client_to_server".into())),
+            ("network.src_ip", FieldValue::String("new-key".into())),
+        ]);
+        let evaluation = snapshot.evaluate_packet(&context(&fields));
+        assert!(
+            evaluation.state_exhausted,
+            "exhaustion must be surfaced: {evaluation:?}"
+        );
+        assert_eq!(
+            evaluation.action, None,
+            "an exhausted counter must not invent an enforcement decision"
+        );
+    }
+
+    /// The incomplete-payload fallback must consult python rules like regex
+    /// rules: their `on_incomplete` disposition applies in the packet's own
+    /// direction only (report finding on packet_incomplete_fallback).
+    #[test]
+    fn incomplete_fallback_applies_direction_gated_python_rules() {
+        let rule = Rule {
+            id: "py-c2s".into(),
+            service_id: "svc".into(),
+            additional_service_ids: vec![],
+            name: "py".into(),
+            description: String::new(),
+            enabled: true,
+            mode: Mode::Enforce,
+            priority: 1,
+            expression: Expression::Predicate {
+                field: "raw.bytes".into(),
+                op: Comparison::Contains,
+                value: FieldValue::Bytes(b"x".to_vec()),
+            },
+            action: Action::DropPacket,
+            backend: "userspace".into(),
+            expires_at_ms: None,
+            filter_type: FilterType::Python,
+            inspection: Some(hydra_domain::InspectionSpec {
+                version: 1,
+                scope: InspectionScope::PacketPayload,
+                direction: InspectionDirection::ClientToServer,
+                on_incomplete: InspectionFallback::Deny,
+                on_error: InspectionFallback::Allow,
+                window_bytes: None,
+            }),
+        };
+        let snapshot = compile_one(rule);
+        let c2s = fields_with(&[("direction", FieldValue::String("client_to_server".into()))]);
+        let s2c = fields_with(&[("direction", FieldValue::String("server_to_client".into()))]);
+        assert!(
+            snapshot.packet_incomplete_fallback(&context(&c2s)),
+            "applicable python rule's on_incomplete deny must hold"
+        );
+        assert!(
+            !snapshot.packet_incomplete_fallback(&context(&s2c)),
+            "a direction-excluded python rule must not deny the reply"
+        );
     }
 }

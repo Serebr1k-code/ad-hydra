@@ -118,7 +118,8 @@ impl Holes {
             .any(|(hole_first, hole_last)| *hole_first <= last && first <= *hole_last)
     }
 
-    fn covers(&self, first: u64, last: u64) -> bool {
+    /// True when `[first, last]` is entirely inside one recorded range.
+    pub fn covers(&self, first: u64, last: u64) -> bool {
         self.ranges
             .iter()
             .any(|(hole_first, hole_last)| *hole_first <= first && last <= *hole_last)

@@ -2435,6 +2435,322 @@ async fn repeated_record_corruption_stays_bounded_and_never_poisons() {
     cleanup(&path);
 }
 
+/// First `.seg` file in the spool's `segments/` directory.
+fn a_segment_file(path: &Path, last: bool) -> PathBuf {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(path.join("segments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| {
+            entry
+                .extension()
+                .is_some_and(|ext| ext == std::ffi::OsStr::new("seg"))
+        })
+        .collect();
+    files.sort();
+    if last {
+        files.pop().unwrap()
+    } else {
+        files.first().unwrap().clone()
+    }
+}
+
+/// Task 1 (critical 3/4): a partial ACK advanced the writer's read head into
+/// the index of the segment that later becomes unreadable. The quarantine must
+/// shift the head, quarantine exactly once, keep admission open in a *fresh*
+/// segment and release the unreadable segment's quota — and the persisted
+/// holes must survive a restart without any fabricated loss.
+#[tokio::test]
+async fn quarantine_after_partial_ack_shifts_head_and_recovers_quota() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    for _ in 0..6 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 200)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    let epoch = spool.epoch().to_owned();
+    assert_eq!(spool.status().durable_seq, 6);
+    let bytes_before = spool.status().bytes;
+    assert!(bytes_before > 0);
+
+    // Core ACKs the first two records: the read head now sits inside the index
+    // of the (still current) segment.
+    spool.ack(&epoch, 2).await.unwrap();
+
+    // The active segment becomes unreadable underneath the running spool.
+    std::fs::remove_file(a_segment_file(&path, false)).unwrap();
+
+    // Replay must quarantine, never panic, never poison and never deliver
+    // already-acked records.
+    let batches = spool
+        .replay(&epoch, 0, 256)
+        .await
+        .expect("replay must quarantine, not fail");
+    assert!(
+        replay_sequences(&batches).is_empty(),
+        "every unacked record of the quarantined segment is a proven loss"
+    );
+    assert!(!spool.poisoned_for_test(), "quarantine must not poison");
+    assert!(!spool.halted(), "quarantine must not stop admission");
+    assert_eq!(
+        spool.status().quarantined_ranges,
+        1,
+        "one segment quarantine, not one per unread record"
+    );
+    assert_eq!(spool.range_state(3, 6), RangeState::Lost);
+    assert_eq!(spool.range_state(1, 2), RangeState::Trimmed);
+
+    // The unreadable segment's bytes must leave the durable account: the spool
+    // is usable again, not quota-locked by data it can never serve.
+    let after = spool.status().bytes;
+    assert!(
+        after < bytes_before,
+        "quarantined segment bytes must be released: {bytes_before} -> {after}"
+    );
+
+    // Admission continues into a fresh segment and the new records replay.
+    for _ in 0..2 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 200)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 8);
+    let fresh = replay_sequences(&spool.replay(&epoch, 6, 256).await.unwrap());
+    assert_eq!(
+        fresh,
+        vec![7, 8],
+        "records written after the quarantine survive"
+    );
+    assert_eq!(spool.earliest_seq(), 7);
+
+    // Restart: the persisted holes survive; nothing is invented and nothing is
+    // silently dropped.
+    drop(spool);
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.epoch(), epoch);
+    assert_eq!(spool.status().durable_seq, 8);
+    assert_eq!(spool.status().resolved_through, 8);
+    assert!(
+        spool.holes_for_test().contains(&(3, 6)),
+        "the quarantined range must persist: {:?}",
+        spool.holes_for_test()
+    );
+    assert_eq!(
+        replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap()),
+        vec![7, 8]
+    );
+    drop(spool);
+    cleanup(&path);
+}
+
+/// Task 1 (R2): quarantine of a segment whose index entries straddle the read
+/// head must neither replay ACKed records nor leak the quota of the removed
+/// segment through the trim path.
+#[tokio::test]
+async fn quarantine_of_a_straddled_segment_keeps_replay_exact_and_frees_quota() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let epoch = spool.epoch().to_owned();
+    // SEGMENT_MAX is 64 KiB under test: ~900-byte records force rotation.
+    for _ in 0..200 {
+        assert_eq!(
+            spool.try_admit(event("svc", 3, 900)),
+            super::AdmissionOutcome::Admitted
+        );
+    }
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 200);
+    assert!(
+        std::fs::read_dir(path.join("segments")).unwrap().count() > 1,
+        "expected rotation"
+    );
+
+    // Determine the first sequence of the active segment before destroying it.
+    let active = a_segment_file(&path, true);
+    let bytes = std::fs::read(&active).unwrap();
+    let first_of_active = super::format::decode_record(&bytes[record_offsets(&bytes)[0]..])
+        .unwrap()
+        .0
+        .seq;
+    assert!(first_of_active > 121, "expected a multi-segment layout");
+
+    // ACK a middle range: the read head lands inside the previous segment's
+    // index, before the records of the segment about to be quarantined.
+    spool.ack(&epoch, 120).await.unwrap();
+    std::fs::remove_file(&active).unwrap();
+
+    // Replay from the committed cursor: everything before the active segment
+    // survives exactly; the active segment is quarantined as one loss.
+    let ids = replay_sequences(&spool.replay(&epoch, 0, 256).await.unwrap());
+    assert_eq!(
+        ids,
+        (121..first_of_active).collect::<Vec<u64>>(),
+        "surviving ids must be exactly the unacked prefix"
+    );
+    assert_eq!(spool.status().quarantined_ranges, 1);
+    assert_eq!(spool.range_state(first_of_active, 200), RangeState::Lost);
+
+    // Admission continues and the whole stream ACKs cleanly, releasing every
+    // accounted byte — including the quarantined segment's.
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 900)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 201);
+    assert_eq!(spool.ack(&epoch, 201).await.unwrap(), 201);
+    assert_eq!(
+        spool.status().bytes,
+        0,
+        "a fully ACKed spool must release all quota, including quarantined bytes"
+    );
+    assert!(!spool.status().degraded, "no outstanding unlink failures");
+
+    drop(spool);
+    cleanup(&path);
+}
+
+/// Task 1 (R11/writer:335): a failed `save_state` must roll back
+/// `resolved_through` together with `durable_seq`, so a later successful save
+/// cannot persist a resolved bound ahead of the records — which recovery would
+/// read as a fabricated, permanently reported loss.
+#[tokio::test]
+async fn a_failed_state_save_rolls_back_resolved_and_never_fabricates_a_loss() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let epoch = spool.epoch().to_owned();
+    spool.try_admit(event("svc", 3, 32));
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 1);
+
+    // Fail the state write after the segment append: the batch rolls back.
+    std::fs::create_dir(path.join("state.json.tmp")).unwrap();
+    spool.try_admit(event("svc", 3, 32));
+    spool.wake_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while spool.loss().spool_write_error == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(spool.loss().spool_write_error, 1);
+    assert_eq!(spool.status().durable_seq, 1);
+    std::fs::remove_dir(path.join("state.json.tmp")).unwrap();
+
+    // A later successful save (the ACK) persists the *rolled-back* watermark.
+    assert_eq!(spool.ack(&epoch, 1).await.unwrap(), 1);
+    drop(spool);
+
+    // Restart: no fabricated hole for the rolled-back sequence.
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(spool.status().durable_seq, 1);
+    assert_eq!(
+        spool.status().resolved_through,
+        1,
+        "resolved_through must never outrun the persisted records"
+    );
+    assert_eq!(spool.holes_for_test(), Vec::new(), "no fabricated loss");
+    assert_eq!(spool.range_state(2, 2), RangeState::NeverDurable);
+    assert!(!spool.status().degraded, "no loss was proven");
+    drop(spool);
+    cleanup(&path);
+}
+
+/// Task 1 (R33): `decode_record` runs on untrusted bytes after a crash. Every
+/// single-byte mutation of the length/checksum/header fields and every
+/// truncation must produce a classified error — never a panic, never an
+/// out-of-bounds stride.
+#[test]
+fn decode_record_survives_arbitrary_single_byte_mutations_and_truncations() {
+    let mut bytes = Vec::new();
+    for seq in 1..=3u64 {
+        let test_event = v1::Event {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            service_id: "svc".into(),
+            flow_id: "flow".into(),
+            payload: Some(Payload::Loss(v1::EventLoss {
+                count: 1,
+                reason: "mutation".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut record = Vec::new();
+        let len = super::format::encode_record(seq, &test_event, &mut record).unwrap();
+        assert_eq!(len, record.len());
+        bytes.extend_from_slice(&record);
+    }
+
+    // Every single-byte mutation: classified result, bounded stride.
+    for offset in 0..bytes.len() {
+        for mask in [0x01u8, 0x80, 0xff] {
+            let mut mutated = bytes.clone();
+            mutated[offset] ^= mask;
+            if let Ok((record, used)) = super::format::decode_record(&mutated) {
+                assert!(used > 0 && used <= mutated.len(), "offset {offset}");
+                assert!(record.seq <= 3, "offset {offset}");
+            }
+        }
+    }
+
+    // Every truncation is a classified error, never a panic.
+    for len in 0..bytes.len() {
+        let _ = super::format::decode_record(&bytes[..len]);
+    }
+
+    // A declared length that lies about the buffer is `Tail`/`Framing`, never
+    // an out-of-bounds read or an infinite loop.
+    let mut huge = bytes.clone();
+    huge[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(super::format::decode_record(&huge).is_err());
+    let mut zero = bytes.clone();
+    zero[6..10].copy_from_slice(&0u32.to_le_bytes());
+    assert!(super::format::decode_record(&zero).is_err());
+}
+
+/// Task 1: a poisoned writer must be surfaced as its own condition, not
+/// reported as quota exhaustion.
+#[test]
+fn a_poisoned_spool_is_surfaced_separately_from_quota_full() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    spool.poison_for_test();
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Poisoned
+    );
+    assert!(spool.poisoned());
+    drop(spool);
+    cleanup(&path);
+}
+
+/// Task 1 (R1): a writer-thread panic must poison the spool explicitly instead
+/// of dying silently and degrading into "queue full" losses.
+#[tokio::test]
+async fn a_writer_panic_poisons_the_spool_instead_of_dying_silently() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    let epoch = spool.epoch().to_owned();
+    spool.arm_writer_panic_for_test();
+    spool.try_admit(event("svc", 3, 32));
+    spool.wake_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !spool.poisoned_for_test() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(spool.poisoned_for_test(), "the panic must poison the spool");
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 32)),
+        super::AdmissionOutcome::Poisoned
+    );
+    assert!(spool.replay(&epoch, 0, 16).await.is_err());
+    assert!(spool.ack(&epoch, 0).await.is_err());
+    drop(spool);
+    cleanup(&path);
+}
+
 /// D7: replaying from a lagging cursor while ACK/trim unlinks segments must never
 /// quarantine a live range. This mirrors Core: it replays from its committed
 /// cursor, which lags the proxy's ACK floor.

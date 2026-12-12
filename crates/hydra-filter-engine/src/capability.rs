@@ -7,7 +7,7 @@
 use crate::{CompileError, invalid};
 use hydra_domain::{
     Action, BackendKind, Capability, Expression, InspectionMode, InspectionScope, Mode, Rule,
-    Service,
+    Service, UnavailablePolicy,
 };
 
 /// Fields whose value is available from packet metadata alone, without reconstructing a stream.
@@ -20,6 +20,7 @@ fn is_packet_local(field: &str) -> bool {
             | "network.dst_port"
             | "transport.kind"
             | "direction"
+            | "packet.size"
     )
 }
 
@@ -99,6 +100,22 @@ pub(crate) fn validate(rule: &Rule, service: &Service) -> Result<(), CompileErro
             mode.as_str()
         )));
     }
+    // The service's declared unavailable policy must reach evaluation unchanged.
+    // A `deny` policy promises the data plane refuses rather than silently runs
+    // without the requested inspection; only INLINE has a synchronous packet
+    // verdict path that can honour that promise. Anywhere else the combination
+    // is refused here instead of being silently weakened to fail-open.
+    if let Some(guard) = service.backend.guard()
+        && guard.on_unavailable == UnavailablePolicy::Deny
+        && service.inspection_mode() != Some(InspectionMode::Inline)
+    {
+        return Err(invalid(&format!(
+            "filter {} requires on_unavailable=deny, which {} cannot honour: only the \
+             inline packet verdict path can refuse traffic when inspection is unavailable",
+            rule.id,
+            describe(service)
+        )));
+    }
     // INLINE is packet-level by construction: one queued packet can be
     // dropped, but the connection cannot be terminated and stream-scope bytes
     // are never the bytes of this packet. Refusing these combinations keeps an
@@ -165,7 +182,87 @@ pub fn capabilities_for(kind: BackendKind, mode: Option<InspectionMode>) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hydra_domain::FieldValue;
+    use hydra_domain::{FieldValue, UnavailablePolicy};
+
+    /// A rule for a guard service with the given mode and unavailable policy.
+    fn rule_for(mode: Option<InspectionMode>, policy: UnavailablePolicy) -> (Rule, Service) {
+        (
+            Rule {
+                id: "r".into(),
+                service_id: "svc".into(),
+                additional_service_ids: vec![],
+                name: "r".into(),
+                description: String::new(),
+                enabled: true,
+                mode: Mode::Enforce,
+                priority: 1,
+                expression: Expression::Predicate {
+                    field: "packet.size".into(),
+                    op: hydra_domain::Comparison::Lt,
+                    value: FieldValue::Uint(100),
+                },
+                action: Action::Log,
+                backend: "userspace".into(),
+                expires_at_ms: None,
+                filter_type: Default::default(),
+                inspection: None,
+            },
+            Service {
+                backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+                    interfaces: vec!["lab0".into()],
+                    local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                    service_ports: vec![21080],
+                    inspection_mode: mode,
+                    on_unavailable: policy,
+                }),
+                id: "svc".into(),
+                transport: hydra_domain::Transport::Tcp,
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                framing: None,
+                relay: None,
+            },
+        )
+    }
+
+    fn compile_one(
+        mode: Option<InspectionMode>,
+        policy: UnavailablePolicy,
+    ) -> Result<crate::CompiledSnapshot, crate::CompileError> {
+        let (rule, service) = rule_for(mode, policy);
+        crate::CompiledSnapshot::compile(
+            crate::RuleSnapshot {
+                revision: 1,
+                rules: vec![rule],
+            },
+            &[service],
+        )
+    }
+
+    /// The service's declared unavailable policy must reach compile unchanged:
+    /// a `deny` policy is only honourable where a synchronous verdict path can
+    /// refuse a packet, so anywhere else the combination is refused with a
+    /// typed error instead of silently running as if it were `allow`.
+    #[test]
+    fn deny_unavailable_policy_outside_inline_is_refused_at_compile() {
+        let error = compile_one(Some(InspectionMode::Observe), UnavailablePolicy::Deny)
+            .expect_err("deny outside inline must be refused");
+        assert!(error.to_string().contains("on_unavailable"), "{error}");
+    }
+
+    #[test]
+    fn deny_unavailable_policy_compiles_for_inline() {
+        compile_one(Some(InspectionMode::Inline), UnavailablePolicy::Deny)
+            .expect("inline can honour the deny policy");
+    }
+
+    #[test]
+    fn allow_unavailable_policy_compiles_everywhere() {
+        for mode in [Some(InspectionMode::Observe), Some(InspectionMode::Inline)] {
+            compile_one(mode, UnavailablePolicy::Allow).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        }
+    }
 
     #[test]
     fn packet_local_fields_do_not_need_the_stream() {
@@ -176,6 +273,7 @@ mod tests {
             "network.dst_port",
             "transport.kind",
             "direction",
+            "packet.size",
         ] {
             let expression = Expression::Predicate {
                 field: field.into(),

@@ -28,6 +28,8 @@ fn guard_service_on(id: &str, interface: &str, mode: InspectionMode) -> Service 
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     }
 }
 

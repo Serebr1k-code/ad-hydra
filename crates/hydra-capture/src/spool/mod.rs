@@ -126,9 +126,13 @@ pub enum AdmissionOutcome {
     /// lost and still counted (`LossReason::AdmissionBusy`), it is only
     /// attributed correctly. No sequence consumed.
     Busy,
+    /// The writer is poisoned (durability uncertain after a failed rollback, an
+    /// unrecoverable replay error or a writer-thread panic). Admission is
+    /// refused with its own outcome, never misreported as queue or quota
+    /// exhaustion. Restart required; `status().degraded` is true.
+    Poisoned,
     /// Durable quota (global or per-service reserve) exhausted; no sequence
-    /// consumed. A poisoned spool also reports this: it has no capacity and
-    /// `status().degraded` is true.
+    /// consumed.
     QuotaFull,
 }
 
@@ -251,6 +255,9 @@ pub struct CaptureSpool {
     notify: Arc<Notify>,
     /// Test-only writer park; `Drop` opens it before joining.
     gate: Option<Arc<Gate>>,
+    /// Test-only per-instance writer panic injection.
+    #[cfg(any(test, feature = "test-support"))]
+    panic_inject: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Optional diagnostic observer. `None` is the default: no allocation, no
     /// call, no tracer dependency on the hot path.
     observer: Option<Arc<dyn SpoolObserver>>,
@@ -352,8 +359,14 @@ impl CaptureSpool {
         }
         let holes = Arc::new(std::sync::Mutex::new(recovered.holes.clone()));
         let holes_complete = recovered.holes.complete;
-        let disk =
-            Disk::from_recovered(dir, recovered, holes.clone()).context("capture spool writer")?;
+        // Test-only per-instance writer panic injection: a global flag would leak
+        // across concurrently running spool tests, so each spool owns its flag.
+        #[cfg(any(test, feature = "test-support"))]
+        let panic_inject_flag = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let panic_inject_flag = None;
+        let disk = Disk::from_recovered(dir, recovered, holes.clone(), panic_inject_flag.clone())
+            .context("capture spool writer")?;
         let epoch = disk.epoch.clone();
 
         let (admit_tx, admit_rx) = mpsc::sync_channel(channel_capacity);
@@ -398,6 +411,8 @@ impl CaptureSpool {
             notify,
             gate,
             observer,
+            #[cfg(any(test, feature = "test-support"))]
+            panic_inject: panic_inject_flag,
             worker: Some(worker),
         }))
     }
@@ -478,7 +493,7 @@ impl CaptureSpool {
                 self.observe(SpoolStage::Dropped, identity, 0);
             }
             self.loss.record(LossReason::SpoolWriteError, 1);
-            return AdmissionOutcome::QuotaFull;
+            return AdmissionOutcome::Poisoned;
         }
         // A persistent append/fsync/quota failure stopped admission (design
         // §9.11). Two things re-open it, both evidence-based and bounded:
@@ -769,6 +784,12 @@ impl CaptureSpool {
         self.metrics.halted()
     }
 
+    /// True when the writer is poisoned (durability uncertain). Admission
+    /// reports [`AdmissionOutcome::Poisoned`] while this is set.
+    pub fn poisoned(&self) -> bool {
+        self.metrics.poisoned.load(Ordering::Acquire)
+    }
+
     pub fn loss(&self) -> LossSnapshot {
         self.loss.snapshot()
     }
@@ -967,6 +988,16 @@ impl CaptureSpool {
     #[cfg(any(test, feature = "test-support"))]
     pub fn wake_for_test(&self) {
         self.wake.unpark();
+    }
+
+    /// Test-only: arm one writer-loop panic for *this* spool, so the
+    /// poisoned-writer path is observable deterministically without leaking
+    /// into other spools.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn arm_writer_panic_for_test(&self) {
+        if let Some(flag) = &self.panic_inject {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     /// Test-only deterministic flush: wait until every currently admitted event

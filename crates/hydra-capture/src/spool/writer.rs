@@ -106,6 +106,8 @@ pub struct Disk {
     pub degraded: bool,
     /// Consecutive failed batches; drives the §9.11 admission halt.
     failures: u32,
+    /// Test-only per-instance writer panic injection; `None` in production.
+    panic_inject: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Disk {
@@ -113,6 +115,7 @@ impl Disk {
         dir: PathBuf,
         recovered: super::recovery::Recovered,
         holes: Arc<std::sync::Mutex<Holes>>,
+        panic_inject_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> io::Result<Self> {
         let current = segments::open_segment_append(&dir, recovered.segment_index)?;
         let metadata_len = current.metadata()?.len();
@@ -143,6 +146,7 @@ impl Disk {
             poisoned: recovered.poisoned,
             degraded: recovered.degraded,
             failures: 0,
+            panic_inject: panic_inject_flag,
         })
     }
 
@@ -239,6 +243,7 @@ impl Disk {
             self.current_len,
             self.next_seq,
             self.durable_seq,
+            self.resolved_through,
         );
         let mut created: Vec<u64> = Vec::new();
 
@@ -315,8 +320,8 @@ impl Disk {
                     services: HashMap::new(),
                 });
             segment.last = seq;
-            segment.bytes = segment.bytes.saturating_add(encoded as u64);
-            *segment.services.entry(service).or_default() += encoded as u64;
+            segment.bytes = segment.bytes.saturating_add(admission.size);
+            *segment.services.entry(service).or_default() += admission.size;
             last_seq = seq;
             self.current_len = self.current_len.saturating_add(encoded as u64);
             self.next_seq = self.next_seq.saturating_add(1);
@@ -426,8 +431,8 @@ impl Disk {
     /// Every segment created for the batch is removed; the previous segment is
     /// truncated to its pre-batch length and fsynced. Returns `false` when the
     /// rollback itself cannot be proven durable.
-    fn rollback(&mut self, pre: (u64, u64, u64, u64), created: &[u64]) -> bool {
-        let (pre_index, pre_len, pre_next, pre_durable) = pre;
+    fn rollback(&mut self, pre: (u64, u64, u64, u64, u64), created: &[u64]) -> bool {
+        let (pre_index, pre_len, pre_next, pre_durable, pre_resolved) = pre;
         let result = (|| -> io::Result<()> {
             if self.current_index != pre_index {
                 self.current = segments::open_segment_append(&self.dir, pre_index)?;
@@ -447,6 +452,11 @@ impl Disk {
         self.current_index = pre_index;
         self.next_seq = pre_next;
         self.durable_seq = pre_durable;
+        // The resolved bound was advanced together with the (failed) commit; it
+        // must roll back too, or a later successful save persists a bound ahead
+        // of the records — which recovery would read as a fabricated,
+        // permanently reported loss.
+        self.resolved_through = pre_resolved;
         result.is_ok()
     }
 
@@ -560,6 +570,7 @@ impl Disk {
     }
 
     /// Return durable records after `after`, in sequence order.
+    #[allow(clippy::too_many_arguments)]
     pub fn replay(
         &mut self,
         epoch: &str,
@@ -567,6 +578,7 @@ impl Disk {
         max: usize,
         loss: &LossLedger,
         metrics: &Metrics,
+        account: &Arc<Mutex<Account>>,
         late: bool,
     ) -> io::Result<Vec<v1::EventBatch>> {
         if self.poisoned {
@@ -592,8 +604,11 @@ impl Disk {
             after = self.durable_seq;
         }
         let max = max.clamp(1, MAX_REPLAY_EVENTS);
-        let start =
-            self.head + self.refs[self.head..].partition_point(|record| record.seq <= after);
+        // The head is maintained by `ack` and `quarantine_segment`; a stale head
+        // (a bug elsewhere) must degrade to a wrong-but-bounded slice instead of
+        // panicking the writer thread.
+        let head = self.head.min(self.refs.len());
+        let start = head + self.refs[head..].partition_point(|record| record.seq <= after);
         // Snapshot the candidate refs so quarantine can mutate the index while we
         // walk it. Bounded: at most one batch of events plus the hole cap of
         // skippable records, so a corrupt-heavy spool cannot make one call
@@ -624,7 +639,7 @@ impl Disk {
                     // range rather than poisoning the spool.
                     let segment = u64::from(record.segment);
                     let last = self.last_seq_in_segment(segment).max(record.seq);
-                    if !self.quarantine_segment(segment, record.seq, last, loss, metrics) {
+                    if !self.quarantine_segment(segment, record.seq, last, loss, metrics, account) {
                         // Even the loss record could not be established: this is
                         // the only remaining last resort.
                         return Err(error);
@@ -661,6 +676,12 @@ impl Disk {
     ///
     /// Returns false when even the loss record could not be established, in which
     /// case the caller surfaces the error (the only remaining last resort).
+    ///
+    /// The quarantine is a real handover, not just a hole entry: the segment's
+    /// records leave the index (with the read head shifted accordingly), the
+    /// file is unlinked and its accounted bytes are credited back to the quota,
+    /// and an unreadable *active* segment is rotated out so no later record is
+    /// ever appended to it. Idempotent per range within one replay pass.
     fn quarantine_segment(
         &mut self,
         segment: u64,
@@ -668,30 +689,104 @@ impl Disk {
         last: u64,
         loss: &LossLedger,
         metrics: &Metrics,
+        account: &Arc<Mutex<Account>>,
     ) -> bool {
         if last < first {
             return false;
         }
-        {
-            let mut holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
-            holes.add(first, last);
+        // One quarantine per range: later candidates of the same segment in this
+        // replay pass must not re-count the loss (the hole covers them).
+        let already_quarantined = {
+            let holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+            holes.covers(first, last)
+        };
+        if !already_quarantined {
+            {
+                let mut holes = self.holes.lock().unwrap_or_else(|error| error.into_inner());
+                holes.add(first, last);
+            }
+            loss.record(LossReason::SpoolTailTruncated, last - first + 1);
+            metrics.record_quarantine();
+            tracing::warn!(
+                segment,
+                first,
+                last,
+                "capture spool quarantined an unreadable segment range; admission continues"
+            );
+            if self.save_state().is_err() {
+                return false;
+            }
         }
-        loss.record(LossReason::SpoolTailTruncated, last - first + 1);
-        metrics.record_quarantine();
-        tracing::warn!(
-            segment,
-            first,
-            last,
-            "capture spool quarantined an unreadable segment range; admission continues"
-        );
-        if self.save_state().is_err() {
+        // An unreadable *active* segment must never keep receiving appends:
+        // rotate first so every later record lands in a fresh, readable file.
+        if segment == self.current_index
+            && let Err(error) = self.rotate()
+        {
+            tracing::warn!(
+                kind = ?error.kind(),
+                segment,
+                "capture spool could not rotate away a quarantined active segment"
+            );
             return false;
         }
-        // Drop the unreadable records from the index so replay never re-reads them.
+        // Drop the unreadable records from the index. The read head may point
+        // into the removed range: shift it by the number of removed records
+        // below it, or the next replay indexes a stale position — panicking, or
+        // worse, silently serving already-ACKed records for ACK advancement.
+        let head = self.head.min(self.refs.len());
+        let removed_below_head = self.refs[..head]
+            .iter()
+            .filter(|record| u64::from(record.segment) == segment)
+            .count();
         self.refs
             .retain(|record| u64::from(record.segment) != segment);
-        self.segments.retain(|meta| meta.index != segment);
+        self.head = head - removed_below_head;
+        // Unlink the unreadable file and credit exactly the bytes the account
+        // still charges for it. A failed unlink keeps the metadata tracked
+        // (sticky, counted once) so the next trim pass retries instead of
+        // leaving the quota permanently occupied by unservable data.
+        if let Some(position) = self.segments.iter().position(|meta| meta.index == segment) {
+            let mut meta = self.segments.remove(position);
+            match segments::remove_segment(&self.dir, meta.index) {
+                Ok(()) => self.release_segment_bytes(&meta, account, metrics),
+                Err(_) => {
+                    if !meta.unlink_failed {
+                        meta.unlink_failed = true;
+                        metrics.record_unlink_failure();
+                    }
+                    let after = self
+                        .segments
+                        .iter()
+                        .position(|meta| meta.index > segment)
+                        .unwrap_or(self.segments.len());
+                    self.segments.insert(after, meta);
+                }
+            }
+        }
         true
+    }
+
+    /// Credit one removed segment's accounted bytes back to the durable quota.
+    fn release_segment_bytes(
+        &self,
+        meta: &SegmentMeta,
+        account: &Arc<Mutex<Account>>,
+        metrics: &Metrics,
+    ) {
+        if meta.per_service.is_empty() {
+            return;
+        }
+        let per_service: Vec<(String, u64)> = meta
+            .per_service
+            .iter()
+            .map(|(id, bytes)| (self.services.name(*id).to_owned(), *bytes))
+            .collect();
+        metrics.clear_capacity_pressure();
+        let mut account = account.lock().unwrap_or_else(|error| error.into_inner());
+        account.ack(&per_service);
+        metrics
+            .bytes
+            .store(account.durable_bytes(), Ordering::Release);
     }
 
     /// Last sequence the index attributes to `segment`.
@@ -954,11 +1049,15 @@ fn batch_events(epoch: &str, events: Vec<v1::Event>) -> Vec<v1::EventBatch> {
 }
 
 /// The dedicated writer loop. One thread; bounded parks; joins on `Drop`.
+///
+/// The loop is `catch_unwind`-outlined: a writer panic must poison the spool
+/// explicitly instead of dying silently and degrading every later admission
+/// into a misleading "queue full" report.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    mut disk: Disk,
+    disk: Disk,
     admit_rx: Receiver<Admission>,
-    mut control_rx: mpsc::Receiver<Control>,
+    control_rx: mpsc::Receiver<Control>,
     account: Arc<Mutex<Account>>,
     metrics: Arc<Metrics>,
     loss: Arc<LossLedger>,
@@ -969,12 +1068,55 @@ pub fn run(
     if let Some(gate) = gate {
         gate.wait();
     }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        writer_loop(
+            disk,
+            admit_rx,
+            control_rx,
+            &account,
+            &metrics,
+            &loss,
+            notify.clone(),
+            observer,
+        );
+    }));
+    if result.is_err() {
+        // The writer thread died: durability is uncertain and no further
+        // record can be committed. Poison the spool so admission reports
+        // `Poisoned` and replay/ack refuse, never a stream that merely looks
+        // contiguous.
+        tracing::error!("capture spool writer panicked; the spool is poisoned until restart");
+        metrics.poisoned.store(true, Ordering::Release);
+        metrics.halt();
+        loss.record(LossReason::SpoolWriteError, 1);
+        notify.notify_waiters();
+    }
+}
+
+/// The writer loop body, outlined so `run` can wrap it in `catch_unwind`.
+#[allow(clippy::too_many_arguments)]
+fn writer_loop(
+    mut disk: Disk,
+    admit_rx: Receiver<Admission>,
+    mut control_rx: mpsc::Receiver<Control>,
+    account: &Arc<Mutex<Account>>,
+    metrics: &Arc<Metrics>,
+    loss: &Arc<LossLedger>,
+    notify: Arc<Notify>,
+    observer: Option<Arc<dyn super::SpoolObserver>>,
+) {
     let mut batch: Vec<Admission> = Vec::new();
     let mut batch_bytes = 0u64;
     let mut last_flush = Instant::now();
     let mut admit_closed = false;
     let mut control_closed = false;
     loop {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(flag) = &disk.panic_inject
+            && flag.swap(false, Ordering::AcqRel)
+        {
+            panic!("injected capture spool writer panic");
+        }
         let mut did_work = false;
         loop {
             match control_rx.try_recv() {
@@ -992,13 +1134,13 @@ pub fn run(
                             "capture spool durability uncertain; restart required",
                         ))
                     } else {
-                        disk.replay(&epoch, after, max, &loss, &metrics, late)
+                        disk.replay(&epoch, after, max, loss, metrics, account, late)
                     };
                     if let Err(error) = &result
                         && !metrics.poisoned.load(Ordering::Acquire)
                     {
                         tracing::warn!(kind = ?error.kind(), "capture spool replay failed");
-                        disk.mark_poisoned(&metrics, &loss);
+                        disk.mark_poisoned(metrics, loss);
                     }
                     let _ = reply.send(result);
                     did_work = true;
@@ -1008,7 +1150,7 @@ pub fn run(
                     through,
                     reply,
                 }) => {
-                    let result = disk.ack(&epoch, through, &account, &metrics);
+                    let result = disk.ack(&epoch, through, account, metrics);
                     let _ = reply.send(result);
                     did_work = true;
                 }
@@ -1036,7 +1178,7 @@ pub fn run(
         let window_elapsed = last_flush.elapsed() >= BATCH_WINDOW;
         let full = batch.len() >= BATCH_RECORDS || batch_bytes >= BATCH_BYTES;
         if !batch.is_empty() && (full || window_elapsed || admit_closed || control_closed) {
-            disk.commit(&batch, &account, &metrics, &loss, observer.as_deref());
+            disk.commit(&batch, account, metrics, loss, observer.as_deref());
             batch.clear();
             batch_bytes = 0;
             last_flush = Instant::now();
@@ -1055,7 +1197,7 @@ pub fn run(
     }
     // Drop flushes whatever was accepted before shutdown.
     if !batch.is_empty() {
-        disk.commit(&batch, &account, &metrics, &loss, observer.as_deref());
+        disk.commit(&batch, account, metrics, loss, observer.as_deref());
     }
 }
 
@@ -1095,7 +1237,7 @@ mod tests {
         let loss = LossLedger::new();
         let recovered = recovery::recover(&dir, &loss).unwrap();
         let holes = Arc::new(Mutex::new(recovered.holes.clone()));
-        let mut disk = Disk::from_recovered(dir.clone(), recovered, holes).unwrap();
+        let mut disk = Disk::from_recovered(dir.clone(), recovered, holes, None).unwrap();
         let account = Arc::new(Mutex::new(ByteAccount::new(8 * 1024 * 1024)));
         let metrics = Metrics::default();
 

@@ -26,6 +26,8 @@ fn inline_service() -> Service {
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        relay: None,
+        framing: None,
     }
 }
 
