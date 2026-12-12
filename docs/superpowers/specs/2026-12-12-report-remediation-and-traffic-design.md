@@ -25,11 +25,15 @@ No resurrected Proxy, WASM, forwarding or rewrite features.
 
 ## Approaches
 
-* **Chosen by operator: promote on detection.** Preserve available recent context
-  when the existing finding signal arrives and retain subsequent observed bytes
-  up to 1 MiB per flow, both directions combined. Bytes already lost stay lost.
-* **Considered: buffer from the beginning.** Better early context for late findings,
-  at the cost of competing for memory on every flow. Rejected.
+* **Operator amendment, 20:00: first and last 512 KiB.** Keep the first
+  524,288 bytes and most recent 524,288 bytes of a flagged stream in arrival
+  order, both directions combined. Keep overlap only once. The middle may be
+  absent, even when it held the match. See §4 for where those bytes live
+  (Core's stored packets) and what marks a stream.
+* **Superseded: tail only.** Lower RAM use but fails to retain early context.
+* **Superseded: Guard-side disk archive with a pre-detection RAM pool.** The
+  byte trace showed Guard already forwards every byte it observes to Core, so
+  the archive would have duplicated Core's rows.
 * Raising every 64 KiB constant would conflate UI pages, SQLite row bounds, and
   reassembly with durable history. Keep each bound independent.
 
@@ -109,24 +113,28 @@ No resurrected Proxy, WASM, forwarding or rewrite features.
 
 ### 4. Promoted history and integration
 
-Guard owns raw bytes, its private disk archive and physical quota enforcement;
-Core owns policy, indexes, SQLite and audit. The current `has_flag` display
-predicate alone is insufficient: no active Guard producer of traffic findings
-was found at baseline. Use a bounded, per-direction match of the configured
-defensive exposure pattern on observed bytes inside Guard, resetting at gaps.
-The trigger is a boolean, never a submission or an exported matched value.
-Scope by service, source instance, epoch and flow. Promote asynchronously on
-Guard: preserve only still-available context, account misses, and never
-reconstruct lost data. Honor the existing per-service `retain_history` setting,
-including propagation to Guard. Keep ordered, direction-tagged chunks with missing ranges and
-whole UDP boundaries; pin the finding-bearing context when available, then append
-until the 1 MiB cap. Use a separate per-service disk budget (proposed 64 MiB,
-configurable 1–1024 MiB), maximum 24 h TTL, explicit global byte/entry/queue
-ceilings and oldest-first rotation. Keep favorite ownership separate. Restart
-must preserve valid retained references and reject mismatched generations.
-Core exposes authenticated, audited HTTP pages through a bounded Guard gRPC
-read with actor provenance. Show the retained vs. observed totals. The cap
-is a maximum, not a promise of full capture. No change to enforcement buffering.
+**Operator amendment (traced).** A trace at the working tree showed Guard's kernel
+capture keeps the first 512 bytes of each packet (`MAX_CAPTURE_BYTES`), sends
+exactly those to Core, and Core already stores them in SQLite. No larger copy
+exists anywhere. A Guard disk archive and a pre-detection RAM pool are
+therefore **dropped**; nothing is saved on the Guard side.
+
+- **Trigger (operator choice: flag regex from configuration).** Core marks a
+  stream when bytes in its stored messages match the configured defensive flag
+  pattern. Display and retention only: it never auto-submits and creates no
+  submission record. A highlight match still does not by itself create a finding;
+  the mark is the protection signal.
+- **Protection (operator choice: keep what Guard observes).** A marked stream is
+  protected from per-service quota eviction while it fits the budget, in two
+  parts: the first 512 KiB and the most recent 512 KiB in arrival order (kept
+  once, no overlap). The middle is released to the budget first. No kernel
+  change and no Guard change; per-packet bytes beyond 512 are still never
+  observed, so bulk transfers keep gaps and the viewer labels them.
+- **Viewer.** Stream text and flag highlighting are computed over the whole
+  retained 1 MiB (the current 256 KiB text cap and 64 KiB highlight scan become
+  server-side or raised accordingly); the retained and observed totals are
+  shown. The cap is a maximum, not a promise of full capture: it covers only
+  bytes that were observed. No change to enforcement buffering.
 
 ## Integration and verification
 
