@@ -15,7 +15,7 @@ const props = defineProps<{
   services: { id: string; name: string }[]
 }>()
 const emit = defineEmits<{
-  search: [query: { q: string; scope: SearchScope; service_id: string | null }]
+  search: [query: { q: string; mode: 'text' | 'regex' | 'hex'; scope: SearchScope; service_id: string | null }]
   more: []
   select: [item: SearchItem]
   clear: []
@@ -23,6 +23,7 @@ const emit = defineEmits<{
 
 const q = ref('')
 const scope = ref<SearchScope>('both')
+const mode = ref<'text' | 'regex' | 'hex'>('text')
 const service = ref('all')
 let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -30,6 +31,21 @@ const tooShort = computed(() => q.value.trim().length > 0 && q.value.trim().leng
 const items = computed(() => props.result?.items ?? [])
 const coverage = computed(() => props.result?.coverage)
 const partial = computed(() => Boolean(coverage.value?.truncated || coverage.value?.continuation))
+const modeHint = computed(() => {
+  switch (mode.value) {
+    case 'regex': return 'Rust regex (bounded, no backreferences or lookaround); matching is case-sensitive. An invalid pattern is rejected.'
+    case 'hex': return 'Hex byte pairs with optional single spaces (e.g. 00 ff 1a). Matches the original retained bytes of a message; never joins across TCP gaps, directions or datagrams.'
+    default: return 'Literal, case-insensitive text.'
+  }
+})
+const placeholder = computed(() => {
+  switch (mode.value) {
+    case 'hex': return 'Hex pairs, e.g. 00 ff 1a…'
+    case 'regex': return 'Regular expression, at least 1 character…'
+    default: return 'Literal text, at least 2 characters…'
+  }
+})
+const minChars = computed(() => (mode.value === 'regex' ? 1 : 2))
 const serviceName = (id: string) => props.services.find(item => item.id === id)?.name ?? id
 function snippetSegments(item: SearchItem) {
   return segments(item.snippet, [...(item.spans ?? []), ...(item.flag_spans ?? [])])
@@ -37,9 +53,9 @@ function snippetSegments(item: SearchItem) {
 
 function submit(): void {
   const value = q.value.trim()
-  if (value.length < 2) { emit('clear'); return }
+  if (value.length < minChars.value) { emit('clear'); return }
   if (value.length > 256) return
-  emit('search', { q: value, scope: scope.value, service_id: service.value === 'all' ? null : service.value })
+  emit('search', { q: value, mode: mode.value, scope: scope.value, service_id: service.value === 'all' ? null : service.value })
 }
 
 function schedule(): void {
@@ -47,7 +63,7 @@ function schedule(): void {
   timer = setTimeout(submit, 250)
 }
 
-watch([q, scope, service], schedule)
+watch([q, scope, service, mode], schedule)
 onUnmounted(() => clearTimeout(timer))
 </script>
 
@@ -56,8 +72,16 @@ onUnmounted(() => clearTimeout(timer))
     <div class="flex flex-wrap items-end gap-2">
       <div class="min-w-48 flex-1 space-y-1">
         <label for="traffic-global-search" class="text-xs font-medium">Search retained traffic</label>
-        <Input id="traffic-global-search" v-model="q" maxlength="256" placeholder="Literal text, at least 2 characters…" autocomplete="off" />
+        <Input id="traffic-global-search" v-model="q" :maxlength="256" :placeholder="placeholder" autocomplete="off" />
       </div>
+      <Select v-model="mode">
+        <SelectTrigger aria-label="Search mode" class="w-28"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="text">Text</SelectItem>
+          <SelectItem value="regex">Regex</SelectItem>
+          <SelectItem value="hex">Hex</SelectItem>
+        </SelectContent>
+      </Select>
       <Select v-model="scope">
         <SelectTrigger aria-label="Search scope" class="w-36"><SelectValue /></SelectTrigger>
         <SelectContent>
@@ -74,8 +98,8 @@ onUnmounted(() => clearTimeout(timer))
         </SelectContent>
       </Select>
     </div>
-    <p v-if="tooShort" class="text-xs text-muted-foreground">Enter at least two characters.</p>
-    <p class="text-xs text-muted-foreground">Searches decoded traffic still retained by Core. Guard raw spool bytes outside the retained window are not searched. Matching is literal, case-insensitive text; it is not a regex.</p>
+    <p v-if="tooShort" class="text-xs text-muted-foreground">Enter at least {{ minChars }} characters.</p>
+    <p class="text-xs text-muted-foreground">Searches decoded traffic still retained by Core. Guard raw spool bytes outside the retained window are not searched. {{ modeHint }}</p>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
     <p v-if="loading" role="status" class="text-xs text-muted-foreground">Searching retained traffic…</p>
     <p v-if="partial" role="status" class="text-xs text-amber-500">Partial results — more available. This scan did not cover every retained row yet.</p>
@@ -83,6 +107,7 @@ onUnmounted(() => clearTimeout(timer))
       <span>{{ items.length }} matches in this page</span>
       <span>{{ coverage?.scanned ?? 0 }} rows scanned</span>
       <span v-if="coverage?.undecodable">· {{ coverage.undecodable }} undecodable rows skipped</span>
+      <span v-if="coverage?.byte_unavailable">· {{ coverage.byte_unavailable }} rows without retained original bytes (not byte-searched)</span>
       <span v-if="coverage?.raw_history_searched === false">· raw capture not searched</span>
     </div>
     <ul v-if="items.length" class="space-y-2" aria-label="Search results">

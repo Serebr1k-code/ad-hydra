@@ -282,6 +282,84 @@ test('a selected frame for a closed out-of-page UDP flow is forwarded with reque
   live.close()
 })
 
+// Task 9 (report V7): Core answers every periodic re-auth with a fresh `ready`
+// frame on the SAME connection. That ready is an acknowledgement, not a new
+// session: it must not re-subscribe, reset the snapshot or invalidate request ids
+// the page is still correlating (V7: the list reset itself every 45 s).
+test('reauth_keeps_pages: a repeated ready on the same connection keeps pages and subscriptions', async () => {
+  const { live, frames, states } = await connect()
+  const ws = socket()
+  ws.serverOpen()
+  ws.serverSend(ready)
+  const subscribe = ws.framesOfType('subscribe').at(-1)
+  ws.serverSend({ type: 'snapshot', request_id: subscribe?.request_id, generation: 2, items: [], next_cursor: null, query })
+  live.page(5000)
+  const firstPage = ws.framesOfType('page').at(-1)
+  ws.serverSend({ type: 'flows_page', request_id: firstPage?.request_id, generation: 2, items: [], next_cursor: 9000 })
+  expect(frames.filter(frame => frame.type === 'flows_page')).toHaveLength(1)
+
+  clock.advance(45_000)
+  await settle()
+  expect(ws.framesOfType('auth').length).toBeGreaterThanOrEqual(2)
+
+  // Same connection_id: an in-band re-auth acknowledgement. No re-subscribe.
+  ws.serverSend({ ...ready, connection_id: 'conn-1' })
+  expect(ws.framesOfType('subscribe')).toHaveLength(1)
+
+  // Earlier request correlation survives; paging continues on the same session.
+  live.page(9000)
+  const secondPage = ws.framesOfType('page').at(-1)
+  ws.serverSend({ type: 'flows_page', request_id: secondPage?.request_id, generation: 2, items: [], next_cursor: null })
+  expect(frames.filter(frame => frame.type === 'flows_page')).toHaveLength(2)
+  expect(states.at(-1)).toBe('live')
+
+  live.close()
+})
+
+// Task 9 (report V8 + R41): a reconnect silently lost the selected conversation —
+// the panel stayed empty at `ready`. The new connection must expire stale request
+// ids from the dead connection and re-issue the last conversation request exactly once.
+test('reconnect_reloads_messages: the conversation is re-requested exactly once after a reconnect', async () => {
+  const { live, frames } = await connect()
+  const first = socket()
+  first.serverOpen()
+  first.serverSend(ready)
+  live.select('flow-1')
+  live.messages('flow-1')
+  const initial = first.framesOfType('messages').at(-1)
+  expect(initial).toMatchObject({ flow_id: 'flow-1' })
+
+  first.serverClose(1013, 'slow consumer')
+  clock.advance(1000)
+  const second = socket()
+  second.serverOpen()
+  second.serverSend(ready)
+
+  // Selection replayed and the conversation reloaded — exactly once, not per frame.
+  const reloaded = second.framesOfType('messages')
+  expect(reloaded).toHaveLength(1)
+  expect(reloaded[0]).toMatchObject({ flow_id: 'flow-1' })
+
+  // Stale request ids from the dead connection are expired: an answer addressed to
+  // the old request must not be applied to the new session.
+  second.serverSend({ type: 'messages_page', request_id: initial?.request_id, generation: 1, flow_id: 'flow-1', items: [], next_cursor: null })
+  expect(frames.filter(frame => frame.type === 'messages_page')).toHaveLength(0)
+  // The re-issued request's answer is applied once.
+  second.serverSend({ type: 'messages_page', request_id: reloaded[0]?.request_id, generation: 1, flow_id: 'flow-1', items: [], next_cursor: 42 })
+  expect(frames.filter(frame => frame.type === 'messages_page')).toHaveLength(1)
+
+  // Deselecting clears the reload memory: a later reconnect must not resurrect it.
+  live.select(null)
+  second.serverClose(1000)
+  clock.advance(1000)
+  const third = socket()
+  third.serverOpen()
+  third.serverSend(ready)
+  expect(third.framesOfType('messages')).toHaveLength(0)
+
+  live.close()
+})
+
 // COVERAGE GAP — deliberately not executed. `TrafficPage.vue:111-115` maps only
 // history_pending/flow_not_found/active_bytes_unavailable/history_unavailable, so a
 // generic `query_failed` error leaves `wsSelectionStatus === 'loading'`. Proving that

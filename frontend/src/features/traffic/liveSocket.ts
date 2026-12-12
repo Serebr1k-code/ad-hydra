@@ -24,12 +24,17 @@ export interface LiveQuery {
   field_value?: string | null
   matched_rule?: string | null
   has_flag?: boolean | null
+  /** Inclusive per-packet original payload bounds; a flow qualifies when one observed packet/datagram satisfies both. */
+  min_packet_bytes?: number | null
+  max_packet_bytes?: number | null
 }
 
 export type SearchScope = 'messages' | 'flows' | 'both'
+export type SearchMode = 'text' | 'regex' | 'hex'
 
 export interface SearchQuery {
   q: string
+  mode?: SearchMode
   scope?: SearchScope
   service_id?: string | null
   since_ms?: number | null
@@ -62,6 +67,8 @@ export interface SearchCoverage {
   undecodable: number
   decoded_only: boolean
   raw_history_searched: boolean
+  /** Rows whose retained original bytes were unavailable for byte search. */
+  byte_unavailable?: number
   flag_pattern?: string
 }
 
@@ -127,6 +134,10 @@ const AUTH_DEADLINE_MS = 5_000
 const MIN_BACKOFF_MS = 1_000
 const MAX_BACKOFF_MS = 5_000
 const MAX_FRAME_CHARS = 2 * 1024 * 1024
+/** Client-side bound for a hung request; the server keeps its own budgets. */
+const MESSAGES_TIMEOUT_MS = 10_000
+/** Search may take longer server-side (bounded scan + job timeout). */
+const SEARCH_TIMEOUT_MS = 15_000
 
 
 /** http(s) API base -> ws(s) socket URL; the access token is never part of this URL. */
@@ -250,12 +261,66 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   let needsDeselect = false
   let subscribed = false
   let pendingMessages: { flowId: string; after?: number; limit: number; requestId: string } | null = null
+  /** Last conversation request, re-issued exactly once when a fresh connection becomes ready (V8/R41). */
+  let lastMessages: { flowId: string; after?: number; limit: number } | null = null
+  /** connection_id of the currently live server session; distinguishes re-auth acks from new sessions. */
+  let connectionId: string | undefined
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let reauthTimer: ReturnType<typeof setTimeout> | undefined
   let authDeadline: ReturnType<typeof setTimeout> | undefined
   let healthTimer: ReturnType<typeof setTimeout> | undefined
   let healthAttempts = 0
   const latest = new Map<string, string>()
+  /** Request ids whose client-side timeout already fired; late answers are dropped. */
+  const expired = new Set<string>()
+  /** One bounded waiter per request kind; superseding a request clears its waiter. */
+  const requestTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const timerKinds = new Map<string, string>()
+
+  function clearRequestTimer(kind: string): void {
+    const timer = requestTimers.get(kind)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      requestTimers.delete(kind)
+      for (const [requestId, mapped] of timerKinds) {
+        if (mapped === kind) timerKinds.delete(requestId)
+      }
+    }
+  }
+
+  function clearRequestTimerFor(requestId: string): void {
+    const kind = timerKinds.get(requestId)
+    if (kind !== undefined) clearRequestTimer(kind)
+  }
+
+  /**
+   * Arm the client-side timeout for one page-scoped request. A request that
+   * never answers surfaces a retryable `client_timeout` error — the existing
+   * reconnect/retry path handles it — and its request id is expired so a late
+   * answer can never be applied to a superseded or hung request.
+   */
+  function armRequestTimeout(kind: string, requestId: string, ms: number): void {
+    clearRequestTimer(kind)
+    requestTimers.set(
+      kind,
+      setTimeout(() => {
+        requestTimers.delete(kind)
+        for (const [requestId, mapped] of timerKinds) {
+          if (mapped === kind) timerKinds.delete(requestId)
+        }
+        if (latest.get(kind) === requestId) latest.delete(kind)
+        expired.add(requestId)
+        opts.onFrame({
+          type: 'error',
+          request_id: requestId,
+          code: 'client_timeout',
+          message: 'The request did not answer in time; it was timed out client-side. Retrying.',
+          retryable: true,
+        })
+      }, ms),
+    )
+    timerKinds.set(requestId, kind)
+  }
 
   function send(frame: Record<string, unknown>): void {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
@@ -287,11 +352,23 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     send({ type: 'select', request_id, flow_id: flowId })
   }
 
-  function flushPendingMessages(): void {
-    if (!pendingMessages) return
+  function flushPendingMessages(): boolean {
+    if (!pendingMessages) return false
     const pending = pendingMessages
     pendingMessages = null
+    latest.set('messages_page', pending.requestId)
+    armRequestTimeout('messages_page', pending.requestId, MESSAGES_TIMEOUT_MS)
     send({ type: 'messages', request_id: pending.requestId, flow_id: pending.flowId, after: pending.after ?? null, limit: pending.limit })
+    return true
+  }
+
+  /** Re-issue the last conversation request on a fresh server session, once. */
+  function resendMessages(): void {
+    if (!lastMessages) return
+    const request_id = newRequestId()
+    latest.set('messages_page', request_id)
+    armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
+    send({ type: 'messages', request_id, flow_id: lastMessages.flowId, after: lastMessages.after ?? null, limit: lastMessages.limit })
   }
 
   function scheduleReauth(): void {
@@ -350,12 +427,22 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     else {
       sendSubscribe()
       if (selected) sendSelectFrame(selected.id)
-      flushPendingMessages()
+      if (!flushPendingMessages()) resendMessages()
     }
   }
 
   function handleFrame(frame: ServerFrame): void {
-    if (frame.type === 'ready') { onReady(); opts.onFrame(frame); return }
+    if (frame.type === 'ready') {
+      // A repeated ready on the still-open connection with the same session id is
+      // the periodic re-auth acknowledgement (V7): it must not re-subscribe, reset
+      // the snapshot or invalidate request ids the page is still correlating.
+      const sameConnection = ready && (frame.connection_id === undefined || frame.connection_id === connectionId)
+      if (sameConnection) { opts.onFrame(frame); return }
+      connectionId = frame.connection_id
+      onReady()
+      opts.onFrame(frame)
+      return
+    }
     const frameGeneration = 'generation' in frame ? frame.generation : undefined
     if (frame.type === 'snapshot') {
       if (frameGeneration !== undefined) {
@@ -366,9 +453,17 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       return
     }
     const key = frame.type === 'snapshot' ? 'snapshot' : frame.type === 'flows_page' ? 'flows_page' : frame.type === 'messages_page' ? 'messages_page' : frame.type === 'search_page' ? 'search_page' : frame.type === 'selected' ? 'selected' : undefined
-    if (key && 'request_id' in frame && frame.request_id) {
+    // A request whose client-side timeout fired is expired: even a late answer
+    // that would pass correlation must never be applied.
+    const frameRequestId = 'request_id' in frame ? frame.request_id : undefined
+    if (frameRequestId && expired.has(frameRequestId)) return
+    if (key && frameRequestId) {
       const expected = latest.get(key)
-      if (expected && expected !== frame.request_id) return
+      if (expected && expected !== frameRequestId) return
+      if (expected === frameRequestId) {
+        // The outstanding request answered: its waiter is no longer needed.
+        clearRequestTimer(key)
+      }
     }
     if (frame.type === 'selected' && frameGeneration !== undefined) {
       // Bound to the matching select request id; a stale generation must not overwrite newer metadata.
@@ -378,7 +473,10 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     if (frame.type === 'reauth_required') {
       void refresh().then(sendAuth).catch(() => undefined)
     }
-    if (frame.type === 'loss' && !paused) {
+    if (frame.type === 'error' && frame.request_id) {
+      // A server-side answer (including an error) completes the request.
+      clearRequestTimerFor(frame.request_id)
+    }    if (frame.type === 'loss' && !paused) {
       const request_id = newRequestId()
       latest.set('snapshot', request_id)
       send({ type: 'resync', request_id, reason: frame.reason ?? 'loss' })
@@ -394,6 +492,11 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       generation = 0
       selectionGeneration = -1
       subscribed = false
+      // Requests in flight on the dead connection are expired: a late answer
+      // addressed to an old request id must never be applied to the new session.
+      latest.clear()
+      for (const kind of [...requestTimers.keys()]) clearRequestTimer(kind)
+      expired.clear()
       let ws: WebSocket
       try { ws = new WebSocket(socketUrl(), ['hydra.traffic.v1']) } catch { scheduleReconnect(); return }
       socket = ws
@@ -435,6 +538,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     page(after, limit = 100) { const request_id = newRequestId(); latest.set('flows_page', request_id); send({ type: 'page', request_id, after, limit }) },
     select(flowId) {
       selected = flowId ? { id: flowId } : null
+      if (!flowId) lastMessages = null
       if (paused) {
         needsSelect = flowId !== null
         needsDeselect = flowId === null
@@ -446,10 +550,17 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     },
     messages(flowId, after, limit = 100) {
       const request_id = newRequestId(); latest.set('messages_page', request_id)
+      lastMessages = { flowId, after, limit }
       if (paused) { pendingMessages = { flowId, after, limit, requestId: request_id }; return }
+      armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
       send({ type: 'messages', request_id, flow_id: flowId, after: after ?? null, limit })
     },
-    search(value) { const request_id = newRequestId(); latest.set('search_page', request_id); send({ type: 'search', request_id, ...value, after: value.after ?? null }); return request_id },
+    search(value) {
+      const request_id = newRequestId(); latest.set('search_page', request_id)
+      armRequestTimeout('search_page', request_id, SEARCH_TIMEOUT_MS)
+      send({ type: 'search', request_id, ...value, after: value.after ?? null })
+      return request_id
+    },
     resync() { const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resync', request_id, reason: 'loss' }) },
     pause() { paused = true; send({ type: 'pause' }) },
     resume() {
@@ -467,7 +578,9 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
         if (selected) sendSelectFrame(selected.id)
         else if (needsDeselect) sendSelectFrame(null)
         needsSelect = needsDeselect = false
-        flushPendingMessages()
+        // A resumed session has no memory of the previous conversation request;
+        // replay it once unless a paused request is already pending.
+        if (!flushPendingMessages()) resendMessages()
       }
       else {
         if (needsSelect) { needsSelect = false; if (selected) sendSelectFrame(selected.id) }
@@ -477,7 +590,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       if (!resuming) return
       const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resume', request_id })
     },
-    close() { closed = true; clearTimers(); connection++; try { socket?.close(1000) } catch { /* already closed */ } socket = undefined; opts.onState('retrying') },
+    close() { closed = true; clearTimers(); for (const kind of [...requestTimers.keys()]) clearRequestTimer(kind); connection++; try { socket?.close(1000) } catch { /* already closed */ } socket = undefined; opts.onState('retrying') },
   }
 }
 

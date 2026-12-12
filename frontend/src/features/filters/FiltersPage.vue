@@ -16,6 +16,8 @@ import { createPendingReconciliation } from './pendingReconciliation'
 import { hitsByService, visibleFilters } from './filterRow'
 import { defaultServiceColor, resolveServiceColors } from '@/features/services/colors'
 import { parseStreamSelection, type StreamSelection } from '@/features/traffic/streamSelection'
+import { objectLink } from '@/features/traffic/objectLinks'
+import { useRoute } from 'vue-router'
 
 type Filter = FilterRule
 type Filters = Omit<ListResponse, 'items'> & { items: Filter[] }
@@ -37,6 +39,34 @@ const after = ref('')
 const sort = ref('created_at')
 const selected = ref<string[]>([])
 const reconciliationError = ref('')
+const route = useRoute()
+const linkError = ref('')
+const linkNotice = ref('')
+async function copyEditingLink() {
+  if (!editing.value?.id) return
+  try { await navigator.clipboard.writeText(objectLink('filters', editing.value.id)); linkNotice.value = 'Filter link copied to the clipboard.' }
+  catch { linkNotice.value = 'Copying the filter link failed.' }
+}
+/**
+ * Deep link `#/filters/:id`: open that exact filter through the existing
+ * authenticated by-ID read (the loaded list first, then `GET /filters/{id}`).
+ * A missing, expired or unknown ID never opens another filter's data.
+ */
+async function openDeepLinkFilter() {
+  // Vue Router decodes path parameters, so the id is used as-is.
+  const id = route.params.id
+  if (typeof id !== 'string' || !id) { linkError.value = ''; return }
+  if (editing.value?.id === id) return
+  linkError.value = ''
+  try {
+    const local = (data.value?.items ?? []).find(item => item.id === id)
+    if (local) { edit(local); return }
+    const item = await api<Filter>(`/filters/${encodeURIComponent(id)}`)
+    if (typeof item?.id === 'string') edit(item)
+    else linkError.value = 'The linked filter is unavailable, expired or unknown.'
+  } catch { linkError.value = 'The linked filter is unavailable, expired or unknown.' }
+}
+watch(() => route.params.id, () => { void openDeepLinkFilter() })
 let loadedQuery = ''
 const reconciliation = createPendingReconciliation({
   pending: () => data.value?.apply_status === 'pending',
@@ -156,6 +186,7 @@ async function enforce(filter: Filter) {
 }
 onMounted(async () => {
   await load('')
+  await openDeepLinkFilter()
   if (new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('createFromTraffic') !== '1') return
   const serialized = sessionStorage.getItem('hydra.filter.stream-selection')
   sessionStorage.removeItem('hydra.filter.stream-selection')
@@ -177,7 +208,10 @@ onMounted(async () => {
       <Button variant="outline" :disabled="busy || !selected.length" @click="bulk(true)">Enable selected</Button><Button variant="outline" :disabled="busy || !selected.length" @click="bulk(false)">Disable selected</Button>
       <Button variant="outline" :disabled="busy || !data?.items.length" @click="selected = data?.items.map(item => item.id) ?? []">Select page</Button>
     </div>
-    <p v-if="error || reconciliationError || data?.apply_error" role="alert" class="text-sm text-destructive">{{ error || reconciliationError || data?.apply_error }}</p><p v-if="notice" role="status">{{ notice }}</p>
+    <p v-if="error || reconciliationError || data?.apply_error" role="alert" class="text-sm text-destructive">{{ error || reconciliationError || data?.apply_error }}</p>
+    <p v-if="linkError" role="alert" class="text-sm text-destructive">{{ linkError }}</p>
+    <p v-if="notice" role="status">{{ notice }}</p>
+    <p v-if="linkNotice" role="status" class="text-sm text-muted-foreground">{{ linkNotice }}</p>
     <p v-if="busy" role="status">Loading filters…</p>
     <div class="flex items-start gap-3">
       <aside v-if="services.length" aria-label="Services" class="w-56 shrink-0 overflow-hidden rounded-md border">
@@ -197,5 +231,6 @@ onMounted(async () => {
       </div>
     </div>
     <div class="flex gap-2"><Button v-if="after" variant="outline" :disabled="busy" @click="load('')">First page</Button><Button v-if="data?.next_cursor" variant="outline" :disabled="busy" @click="load(data.next_cursor)">Next page</Button></div>
+    <Teleport to="body"><div v-if="editorOpen && editing?.id" class="fixed bottom-4 right-4 z-[60]"><Button variant="outline" size="sm" @click="copyEditingLink">Copy link</Button></div></Teleport>
   </section>
 </template>

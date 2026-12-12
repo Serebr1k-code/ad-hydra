@@ -7,3 +7,10 @@ export function runDuration(run:FarmRun,nowSeconds:number):string {
  const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60),rest=seconds%60
  return `${hours?`${hours}h `:''}${hours||minutes?`${minutes}m `:''}${rest}s`
 }
+const RUN_STATUS_LABELS:Record<string,string>={
+ queued:'Queued',running:'Running',succeeded:'Finished',failed:'Failed',
+ cancelled:'Cancelled',timeout:'Timed out',interrupted:'Interrupted',
+}
+export function runStatusLabel(status:string):string {
+ return RUN_STATUS_LABELS[status]??status
+}

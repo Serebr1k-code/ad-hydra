@@ -8,6 +8,8 @@ export interface Condition {
   field: string
   op: string
   value: string
+  /** Preserved scalar type for numeric fields saved as finite doubles; absent = unsigned byte-count input. */
+  valueType?: 'double'
   negate?: boolean
   direction?: FilterDirection
 }
@@ -71,14 +73,21 @@ function bytesValue(input: string): number[] {
   if (!hex || hex.length > 2048 || hex.length % 2 || !/^[\da-f]+$/i.test(hex)) throw new Error('Enter an even-length hex byte pattern (up to 1024 bytes)')
   return hex.match(/.{2}/g)!.map(byte => Number.parseInt(byte, 16))
 }
+function doubleValue(input: string): number {
+  if (input.trim() === '') throw new Error('Enter a number')
+  const parsed = Number(input)
+  if (!Number.isFinite(parsed)) throw new Error('Enter a finite number')
+  return parsed
+}
 function conditionExpression(node: Condition, available: RuleField[]): Expression {
   let op = node.op
   if (op === 'not_regex') op = 'regex'
   const kind = fieldKind(node.field, available)
   let value: Record<string, unknown>
   if (kind === 'number') {
-    const converted = uintValue(node.value)
-    value = { type: 'uint', value: converted }
+    // Saved finite doubles keep their type and precision; fresh byte-count input stays an exact uint.
+    if (node.valueType === 'double') value = { type: 'double', value: doubleValue(node.value) }
+    else value = { type: 'uint', value: uintValue(node.value) }
   } else if (kind === 'boolean') {
     if (node.value !== 'true' && node.value !== 'false') throw new Error('Choose true or false')
     value = { type: 'bool', value: node.value === 'true' }
@@ -92,17 +101,29 @@ function conditionExpression(node: Condition, available: RuleField[]): Expressio
 export function toExpression(node: RuleNode, available: RuleField[] = fields): Expression {
   if (node.kind === 'condition') return conditionExpression(node, available)
   if (!node.children.length) throw new Error('A condition group must have at least one rule')
+  // A negated group over exactly one direction-scoped condition serializes as NOT
+  // over the scoped predicate, keeping the negation outside the direction scope.
+  if (node.negate && node.children.length === 1) {
+    const only = node.children[0]
+    if (only.kind === 'condition' && only.direction && only.direction !== 'both') return { not: conditionExpression(only, available) }
+  }
   const children = node.children.map(child => toExpression(child, available))
   const expression = node.join === 'all' ? { all: children } : { any: children }
   return node.negate ? { not: expression } : expression
 }
 
-function readValue(input: unknown, type?: string): string {
-  if (!input || typeof input !== 'object') return ''
+function readValue(input: unknown, type?: string): { text: string; valueType?: 'double' } {
+  if (!input || typeof input !== 'object') return { text: '' }
   const value = (input as { value?: unknown }).value
-  if (type === 'bytes' && Array.isArray(value) && value.every(item => Number.isInteger(item) && item >= 0 && item <= 255)) return value.map(item => Number(item).toString(16).padStart(2, '0')).join(' ')
-  if (type === 'bool' && typeof value === 'boolean') return String(value)
-  return typeof value === 'string' || typeof value === 'number' ? String(value) : ''
+  if (type === 'bytes' && Array.isArray(value) && value.every(item => Number.isInteger(item) && item >= 0 && item <= 255)) return { text: value.map(item => Number(item).toString(16).padStart(2, '0')).join(' ') }
+  if (type === 'bool' && typeof value === 'boolean') return { text: String(value) }
+  // Finite doubles survive the round trip; JSON cannot carry NaN/Infinity, so those fall through as invalid.
+  if (type === 'double') {
+    if (typeof value === 'number' && Number.isFinite(value)) return { text: String(value), valueType: 'double' }
+    if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return { text: value, valueType: 'double' }
+    return { text: '' }
+  }
+  return typeof value === 'string' || typeof value === 'number' ? { text: String(value) } : { text: '' }
 }
 function parseNode(input: unknown): RuleNode {
   if (!input || typeof input !== 'object') throw new Error('Unsupported saved filter expression')
@@ -118,14 +139,22 @@ function parseNode(input: unknown): RuleNode {
   }
   if (value.not && typeof value.not === 'object') {
     const child = parseNode(value.not)
-    if(child.kind==='condition'&&(child.op==='regex'||child.op==='not_regex'))return {...child,id:crypto.randomUUID(),op:child.op==='regex'?'not_regex':'regex'}
+    // NOT over a direction scope must stay OUTSIDE the scope: pushing the
+    // negation inside changes the meaning for packets outside the direction
+    // (NOT(dir ∧ p) ≠ dir ∧ NOT p). Keep it as a negated group wrapping the
+    // scoped condition; toExpression re-serializes exactly this shape.
+    if (child.kind === 'condition' && child.direction && child.direction !== 'both') {
+      return { id: crypto.randomUUID(), kind: 'group', join: 'all', negate: true, children: [{ ...child, id: crypto.randomUUID() }] }
+    }
+    if(child.kind==='condition'&&(child.op==='regex'||child.op==='not_regex')&&!child.negate)return {...child,id:crypto.randomUUID(),op:child.op==='regex'?'not_regex':'regex'}
     return { ...child, id: crypto.randomUUID(), negate: !child.negate }
   }
   if (typeof value.field === 'string' && typeof value.op === 'string') {
     const expected = value.value && typeof value.value === 'object' ? value.value as Record<string, unknown> : {}
+    const read = readValue(expected, typeof expected.type === 'string' ? expected.type : undefined)
     return {
       id: crypto.randomUUID(), kind: 'condition', field: value.field,
-      op: value.op, value: readValue(expected, typeof expected.type === 'string' ? expected.type : undefined),
+      op: value.op, value: read.text, ...(read.valueType ? { valueType: read.valueType } : {}),
     }
   }
   throw new Error('Unsupported saved filter expression')

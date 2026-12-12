@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {runDuration} from './runTime'
+import {runDuration,runStatusLabel} from './runTime'
 import type {FarmRun} from './types'
 const run:FarmRun={id:'r',exploit_id:'e',status:'running',created_at:100,started_at:110,initiated_by:'u',version:'1'}
 test('run duration excludes queue time, advances while running and stops at finish',()=>{
@@ -8,4 +8,14 @@ test('run duration excludes queue time, advances while running and stops at fini
  expect(runDuration({...run,started_at:null,status:'queued'},175)).toBe('Not started')
  expect(runDuration({...run,status:'interrupted'},175)).toBe('Duration unavailable')
  expect(runDuration({...run,finished_at:110+3661},1000)).toBe('1h 1m 1s')
+})
+test('run status labels are plain and keep unknown values visible',()=>{
+ expect(runStatusLabel('queued')).toBe('Queued')
+ expect(runStatusLabel('running')).toBe('Running')
+ expect(runStatusLabel('succeeded')).toBe('Finished')
+ expect(runStatusLabel('failed')).toBe('Failed')
+ expect(runStatusLabel('cancelled')).toBe('Cancelled')
+ expect(runStatusLabel('timeout')).toBe('Timed out')
+ expect(runStatusLabel('interrupted')).toBe('Interrupted')
+ expect(runStatusLabel('mystery')).toBe('mystery')
 })

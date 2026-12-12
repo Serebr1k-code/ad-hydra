@@ -24,7 +24,7 @@ export function coloredChunks(chunks:TerminalChunk[]):TerminalChunk[]{
 }
 /** Amber-500 wash matching the "Flag detected" badge, over the terminal background. */
 const FLAG_BACKGROUND='\x1b[48;2;61;46;18m',FLAG_RESET='\x1b[49m'
-const FLAG_SCAN_LIMIT=64*1024,FLAG_MATCH_LIMIT=256
+const FLAG_SCAN_LIMIT=1024*1024,FLAG_MATCH_LIMIT=256
 
 /**
  * Wash every flag match with the badge background without touching the text colour

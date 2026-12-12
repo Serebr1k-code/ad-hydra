@@ -15,15 +15,17 @@ import { flowRows,mergeFlows,messageRows,visibleFlows,text,serviceProtocol,type 
 import { loadedTrafficSummary,nextSelection,pinSelectedFlow } from './workspaceState'
 import { eventMessage,liveEvent,mergeMessages,receiveMessageUpdate,updateFlows } from './live'
 import { openLive,type LiveQuery,type LiveSocket,type LiveState,type SearchPage,type SearchItem,type SearchScope,type ServerFrame,type WorkspaceStreamSource } from './liveSocket'
-import { useRouter } from 'vue-router'
+import { useRouter,useRoute } from 'vue-router'
 import { toggleStream, type StreamSelection } from './streamSelection'
+import { objectLink } from './objectLinks'
 const rows=ref<Flow[]>([]),services=ref<{id:string;name:string;protocol_id:string;color?:string|null;tls?:boolean}[]>([]),service=ref('all'),selected=ref<Flow>()
 const cursor=ref<number|null>(null),query=ref(''),loading=ref(true),error=ref(''),serviceError=ref(''),advanced=ref(false)
 const flagPattern=ref(''),liveState=ref<LiveState>('connecting'),liveNotice=ref(''),counters=ref('')
-const router=useRouter(),filterSelection=ref<StreamSelection|null>(null)
+const router=useRouter(),filterSelection=ref<StreamSelection|null>(null),route=useRoute()
+const linkNotice=ref(''),deepLinkResolving=ref(false)
 const wsMessages=ref<Message[]>([]),wsMessageCursor=ref<number|null>(null),wsSelectionStatus=ref<WorkspaceStreamSource['status']>('idle')
 const searchOpen=ref(false),searchResult=ref<SearchPage>(),searchLoading=ref(false),searchError=ref('')
-const pendingSelect=ref<SearchItem>(),selectionError=ref('')
+const pendingSelect=ref<{flow_id:string}>(),selectionError=ref('')
 const selectedProtocol=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.protocol_id??'raw')
 const selectedServiceTls=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.tls===true)
 function configureTls(){const id=selected.value?.service_id;if(id)void router.push({path:'/services',query:{tls:id}})}
@@ -55,7 +57,7 @@ const statusScopeDescription=computed(()=>[
  selected.value?'The decoded-message count covers only the messages loaded for the selected session.':'No session is selected, so no decoded-message count is shown.',
 ].join(' '))
 let live:LiveSocket|undefined,disposed=false
-let searchRequest:{q:string;scope:SearchScope;service_id:string|null}|null=null,autoContinues=0
+let searchRequest:{q:string;mode:'text'|'regex'|'hex';scope:SearchScope;service_id:string|null}|null=null,autoContinues=0
 let selectionTimer:ReturnType<typeof setTimeout>|undefined
 const wsSource=computed<WorkspaceStreamSource|undefined>(()=>selected.value?{flow:selected.value,messages:wsMessages.value,status:wsSelectionStatus.value,messageCursor:wsMessageCursor.value,onMore:()=>loadMessages(true),onRefresh:()=>reopenSelected()}:undefined)
 function liveQuery():LiveQuery {
@@ -135,7 +137,9 @@ function reopenSelected(){const flow=selected.value;if(!flow)return;;wsMessages.
 function selectVisible() {
  // A replaced list window (snapshot/resync/page merge) must not drop a real
  // selection: keep its metadata and only adopt a fresher matching row.
- const next=nextSelection(visible.value,selected.value,pendingSelect.value!==undefined)
+ // While a deep link or search selection is pending, never auto-select a row:
+ // a missing link target must not surface another object's data or payload.
+ const next=nextSelection(visible.value,selected.value,pendingSelect.value!==undefined||deepLinkResolving.value)
  if(!next)return
  if(!selected.value){selectFlow(next);return}
  if(next!==selected.value&&next.flow_id===selected.value.flow_id)selected.value=next
@@ -232,22 +236,55 @@ function onState(state:LiveState){
  if(state==='live'){liveNotice.value='';if(!document.hidden&&selected.value&&wsMessages.value.length===0&&wsSelectionStatus.value!=='loading')loadMessages()}
 }
 async function coreHealth(){try{await api('/system/settings');return true}catch{return false}}
-function receiveSearch(value:{q:string;scope:SearchScope;service_id:string|null}){
+function receiveSearch(value:{q:string;mode:'text'|'regex'|'hex';scope:SearchScope;service_id:string|null}){
  searchRequest=value;autoContinues=0;searchLoading.value=true;searchError.value='';searchResult.value=undefined
  if(liveState.value!=='live'){searchLoading.value=false;searchError.value='The live search connection is not ready yet.';return}
  live?.search({...value,after:null,limit:50})
 }
 function clearSearch(){searchRequest=null;autoContinues=0;searchResult.value=undefined;searchLoading.value=false;searchError.value=''}
 function moreSearch(){if(!searchRequest)return;const next=searchResult.value?.next_cursor;if(!next)return;searchLoading.value=true;live?.search({...searchRequest,after:next,limit:50})}
+function startPendingSelection(flowId:string){
+ // Do not fabricate transport/endpoint/state for an out-of-page hit; wait for Core's `selected` metadata.
+ pendingSelect.value={flow_id:flowId};selectionError.value='';;selected.value=undefined;wsMessages.value=[];wsMessageCursor.value=null;wsSelectionStatus.value='loading'
+ live?.select(flowId);live?.messages(flowId)
+ startSelectionTimer(flowId)
+}
 function openSearchResult(item:SearchItem){
  const existing=rows.value.find(flow=>flow.flow_id===item.flow_id)
  if(existing){selectFlow(existing);return}
- // Do not fabricate transport/endpoint/state for an out-of-page hit; wait for Core's `selected` metadata.
- pendingSelect.value=item;selectionError.value='';;selected.value=undefined;wsMessages.value=[];wsMessageCursor.value=null;wsSelectionStatus.value='loading'
- live?.select(item.flow_id);live?.messages(item.flow_id)
- startSelectionTimer(item.flow_id)
+ startPendingSelection(item.flow_id)
 }
-function retryPending(){if(pendingSelect.value)openSearchResult(pendingSelect.value)}
+/**
+ * Deep link `#/traffic/:id`: resolve the exact flow through the existing
+ * authenticated by-ID read, then select it. A missing, expired or unknown ID
+ * leaves an explicit unavailable state and never selects another object.
+ */
+async function openDeepLink(){
+ const raw=route.params.id
+ if(typeof raw!=='string'||!raw){deepLinkResolving.value=false;return}
+ if(selected.value?.flow_id===raw||pendingSelect.value?.flow_id===raw)return
+ // Pending selection blocks the list's auto-selection while the link resolves.
+ deepLinkResolving.value=true
+ pendingSelect.value={flow_id:raw};selectionError.value='';selected.value=undefined;wsMessages.value=[];wsMessageCursor.value=null;wsSelectionStatus.value='loading'
+ try{
+  const item=await api<Record<string,unknown>>(`/traffic/flows/${encodeURIComponent(raw)}`)
+  const flow=flowRows({items:[item],next_cursor:null})[0]
+  if(!flow){selectionError.value='The linked traffic session is unavailable, expired or unknown.';return}
+  pendingSelect.value=undefined
+  rows.value=mergeFlows(rows.value,[flow])
+  selectFlow(flow)
+ }catch{
+  selectionError.value='The linked traffic session is unavailable, expired or unknown.'
+ }finally{
+  deepLinkResolving.value=false
+ }
+}
+async function copySelectedLink(){
+ if(!selected.value)return
+ try{await navigator.clipboard.writeText(objectLink('traffic',selected.value.flow_id));linkNotice.value='Session link copied to the clipboard.'}
+ catch{linkNotice.value='Copying the session link failed.'}
+}
+function retryPending(){if(pendingSelect.value)startPendingSelection(pendingSelect.value.flow_id)}
 function search(value:string){
  // Re-submitting the identical query is a refresh, not a scope change.
  if(value===query.value&&appliedScope.value===scopeKey()){refresh();return}
@@ -279,14 +316,17 @@ onMounted(async()=>{
  const initialQuery=liveQuery()
  appliedScope.value=scopeKey()
  live=openLive({query:initialQuery,onFrame,onState,health:coreHealth,onNotice:notice=>{liveNotice.value=notice}})
+ void openDeepLink()
 })
+watch(()=>route.params.id,()=>{void openDeepLink()})
 onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeEventListener('keydown',escapeExpanded);document.removeEventListener('visibilitychange',visibility);disposed=true;live?.close()})
 </script>
 <template>
  <section id="traffic-workspace" :class="expanded?'fixed inset-0 z-40 flex flex-col gap-3 bg-background p-3':'space-y-3'">
-  <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground" :title="countersScopeTitle" aria-describedby="traffic-live-scope">{{liveStateText}}<span id="traffic-loaded-count" :title="loadedScopeTitle"> · {{loadedLabel}}</span><span v-if="selected" id="traffic-selection-message-count" title="Decoded messages currently loaded for the selected session only."> · {{selectionMessageLabel}}</span><span id="traffic-live-scope" class="sr-only">{{statusScopeDescription}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
+  <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground" :title="countersScopeTitle" aria-describedby="traffic-live-scope">{{liveStateText}}<span id="traffic-loaded-count" :title="loadedScopeTitle"> · {{loadedLabel}}</span><span v-if="selected" id="traffic-selection-message-count" title="Decoded messages currently loaded for the selected session only."> · {{selectionMessageLabel}}</span><span id="traffic-live-scope" class="sr-only">{{statusScopeDescription}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="selected" variant="outline" size="sm" @click="copySelectedLink">Copy link</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
   <CaptureStatusBanner />
   <p v-if="liveNotice" role="status" class="text-xs text-muted-foreground">{{liveNotice}}</p>
+  <p v-if="linkNotice" role="status" class="text-xs text-muted-foreground">{{linkNotice}}</p>
   <TrafficQuery v-if="advanced" @search="search" />
   <GlobalSearch v-if="searchOpen" :result="searchResult" :loading="searchLoading" :error="searchError" :services="services" @search="receiveSearch" @more="moreSearch" @select="openSearchResult" @clear="clearSearch" />
   <Alert v-if="error||serviceError" variant="destructive"><AlertDescription>{{error||serviceError}}</AlertDescription></Alert>

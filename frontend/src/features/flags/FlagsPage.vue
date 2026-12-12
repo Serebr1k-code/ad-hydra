@@ -12,6 +12,7 @@ import { Select,SelectContent,SelectItem,SelectTrigger,SelectValue } from '@/com
 import CapturedFlagForm from './CapturedFlagForm.vue'
 import FlagRecords from './FlagRecords.vue'
 import SubmitterForm from './SubmitterForm.vue'
+import { flagStateOptions } from './flagStates'
 const pageData=ref<FlagPage>(),submissions=ref<SubmissionView[]>([]),services=ref<{id:string;name:string}[]>([])
 const offset=ref(0),pageSize=ref('50'),sort=ref('created_at'),order=ref('desc'),service=ref('all'),state=ref('all'),query=ref(''),search=ref(''),target=ref(''),submissionOffset=ref(0)
 const recordsOpen=ref(false),submissionsOpen=ref(false)
@@ -59,7 +60,7 @@ onUnmounted(()=>{mounted=false;request++;if(timer)clearInterval(timer)})
   <form class="flex flex-wrap items-end gap-3" @submit.prevent="find"><div class="min-w-64 flex-1"><Label for="flag-search">Search flag text, ID, category, service or target</Label><Input id="flag-search" v-model="query" maxlength="128" :disabled="busy" /></div><Button type="submit" :disabled="busy">Search</Button><Button type="button" variant="outline" :disabled="busy" @click="refresh">Refresh</Button></form>
   <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
    <div><Label>Service</Label><Select v-model="service" :disabled="busy"><SelectTrigger aria-label="Filter flags by service"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All services</SelectItem><SelectItem v-for="item in services" :key="item.id" :value="item.id">{{item.name}}</SelectItem></SelectContent></Select></div>
-   <div><Label>State</Label><Select v-model="state" :disabled="busy"><SelectTrigger aria-label="Filter flags by state"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All states</SelectItem><SelectItem v-for="value in ['queued','inflight','retry','accepted','failed','quarantined']" :key="value" :value="value">{{value}}</SelectItem></SelectContent></Select></div>
+   <div><Label>State</Label><Select v-model="state" :disabled="busy"><SelectTrigger aria-label="Filter flags by state"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All states</SelectItem><SelectItem v-for="item in flagStateOptions()" :key="item.value" :value="item.value">{{item.label}}</SelectItem></SelectContent></Select></div>
    <div><Label>Sort</Label><Select v-model="sort" :disabled="busy"><SelectTrigger aria-label="Sort flags"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="value in ['created_at','service','target','state','category','value']" :key="value" :value="value">{{value==='value'?'Flag text':value}}</SelectItem></SelectContent></Select></div>
    <div><Label>Order</Label><Select v-model="order" :disabled="busy"><SelectTrigger aria-label="Flag sort order"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="desc">Descending</SelectItem><SelectItem value="asc">Ascending</SelectItem></SelectContent></Select></div>
    <div><Label>Page size</Label><Select v-model="pageSize" :disabled="busy"><SelectTrigger aria-label="Flags per page"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="value in ['25','50','100','200']" :key="value" :value="value">{{value}}</SelectItem></SelectContent></Select></div>

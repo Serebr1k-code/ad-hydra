@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {onMounted,onUnmounted,ref,watch} from 'vue'
-import {api,errorMessage} from '@/shared/api/client'
+import {api} from '@/shared/api/client'
+import {friendlyError} from './errors'
 import {Button} from '@/components/ui/button'
 import type {FarmLogPage} from './types'
 const props=defineProps<{runId:string;stream:'stdout'|'stderr'}>()
@@ -16,7 +17,7 @@ async function load(){
   if(follow.value&&result.end_offset-result.start_offset>65536){requested=Math.max(result.start_offset,result.end_offset-65536);result=await api<FarmLogPage>(path+requested)}
   if(!mounted||request!==sequence)return
   page.value=result;offset.value=Math.max(result.start_offset,requested);error.value=''
- }catch(cause){if(mounted)error.value=errorMessage(cause)}finally{if(request===sequence)busy.value=false}
+ }catch(cause){if(mounted)error.value=friendlyError(cause,'load the run output')}finally{if(request===sequence)busy.value=false}
 }
 function move(next:number){follow.value=false;offset.value=Math.max(0,next);void load()}
 function tail(){follow.value=true;void load()}

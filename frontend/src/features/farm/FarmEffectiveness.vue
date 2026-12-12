@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {computed,onMounted,onUnmounted,ref,watch} from 'vue'
 import type {FarmService} from '@/generated/contracts'
-import {api,errorMessage} from '@/shared/api/client'
+import {api} from '@/shared/api/client'
+import {friendlyError} from './errors'
 import {date} from '@/shared/format'
 import {Button} from '@/components/ui/button'
 import {Label} from '@/components/ui/label'
@@ -21,7 +22,7 @@ async function load(){
  const query=new URLSearchParams({window:window.value,row_offset:String(rowOffset.value),team_offset:String(teamOffset.value)})
  if(service.value!=='all')query.set('service_id',service.value==='legacy'?'':service.value.slice(8))
  try{const result=await api<EffectivenessMatrix>(`/farm/effectiveness?${query}`);if(mounted&&serial===request)matrix.value=result}
- catch(e){if(mounted&&serial===request)error.value=errorMessage(e)}
+ catch(e){if(mounted&&serial===request)error.value=friendlyError(e,'load the effectiveness matrix')}
  finally{if(mounted&&serial===request)loading.value=false}
 }
 function reset(){rowOffset.value=0;teamOffset.value=0;matrix.value=null;void load()}

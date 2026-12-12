@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type { RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
 import { guardModeOptions, guardStatusDetail, guardStatusLabel, type GuardCapability } from '@/shared/guard'
@@ -9,8 +9,23 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { backendPayload, guardDraft, validateGuardScope } from './guardBackend'
+import {
+  DECODER_OPTIONS,
+  framingDefaults,
+  framingDraftFor,
+  framingPayload,
+  isFramingDecoder,
+  isTcpOnly,
+  validateFraming,
+  type DecoderId,
+  type FramingProfileInput,
+} from './decoders'
+import { RELAY_NOTICE, RELAY_SUBSTITUTION_OPTIONS, relayDraft, relayPayload, validateRelay, type RelayInput } from './relay'
+import { serviceErrorText, serviceRequest } from './serviceApi'
 
-const props = defineProps<{ service?: Omit<ServiceInput, 'expected_revision'> & { id: string;name?:string }; revision: number;guardStatus?:GuardCapability }>()
+/** Local wire fields until the generated contract types gain `framing`/`relay`. */
+type ServiceSaveInput = ServiceInput & { name?: string; framing?: FramingProfileInput; relay?: RelayInput }
+const props = defineProps<{ service?: Omit<ServiceInput, 'expected_revision'> & { id: string;name?:string; framing?: FramingProfileInput; relay?: RelayInput }; revision: number;guardStatus?:GuardCapability }>()
 const emit = defineEmits<{ saved: []; busy: [value: boolean] }>()
 const initial = props.service
 const form = reactive({
@@ -21,6 +36,25 @@ const form = reactive({
   retain_history: initial?.retain_history ?? true,
 })
 const guard = reactive(guardDraft(initial?.backend))
+// Capture decoder framing parameters; loaded from the saved service so editing
+// round-trips, otherwise the documented defaults of the selected decoder.
+const framing = reactive(
+  initial?.framing && isFramingDecoder(form.protocol_id)
+    ? framingDraftFor(form.protocol_id, initial.framing)
+    : framingDefaults(isFramingDecoder(form.protocol_id) ? form.protocol_id : 'delimiter'),
+)
+// Traffic handling: capture in place (default) or relay to another host.
+const relay = reactive(relayDraft(initial?.relay))
+// Switching to UDP must never leave a TCP-only decoder selected.
+watch(() => form.transport, transport => {
+  if (transport === 'udp' && isTcpOnly(form.protocol_id as DecoderId)) form.protocol_id = 'raw'
+})
+// A decoder change starts from that decoder's documented defaults.
+watch(() => form.protocol_id, id => {
+  Object.assign(framing, framingDefaults(isFramingDecoder(id) ? id : 'delimiter'))
+})
+const framingError = computed(() => validateFraming(form.transport, form.protocol_id, framing))
+const relayError = computed(() => validateRelay(relay))
 const guardModeChoices = computed(() => guardModeOptions(props.guardStatus, initial?.backend?.kind === 'guard' ? initial.backend.inspection_mode : undefined))
 const guardStatusText = computed(() => guardStatusLabel(props.guardStatus))
 const guardStatusHelp = computed(() => guardStatusDetail(props.guardStatus))
@@ -38,11 +72,12 @@ async function save() {
   if (saving.value) return
   const guardScope = validateGuardScope(guard, props.guardStatus, initial?.backend?.kind === 'guard' ? initial.backend.inspection_mode : undefined)
   error.value = !form.name.trim()||new TextEncoder().encode(form.name.trim()).length>256?'Enter a service name up to 256 UTF-8 bytes.':guardScope?.error ?? ''
+  if (!error.value) error.value = framingError.value || relayError.value
   if (error.value) return
   saving.value = true
   emit('busy', true)
   try {
-    const input: ServiceInput & {name?:string} = {
+    const input: ServiceSaveInput = {
       name:form.name.trim(),
       transport: form.transport,
       protocol_id: form.protocol_id.trim(),
@@ -51,18 +86,24 @@ async function save() {
       backend: backendPayload(guard, guardScope?.value),
       expected_revision: savedRevision.value,
     }
+    // Framing parameters are sent only for the framing decoder ids; relay only
+    // when the operator chose relay instead of capture in place.
+    const framingField = framingPayload(form.protocol_id, framing)
+    if (framingField) input.framing = framingField
+    const relayField = relayPayload(relay)
+    if (relayField) input.relay = relayField
     savedEnabled.value = input.enabled
     if (savedId.value) {
-      await api(`/services/${encodeURIComponent(savedId.value)}`, 'PATCH', input)
+      await serviceRequest(`/services/${encodeURIComponent(savedId.value)}`, 'PATCH', input)
       savedRevision.value = input.expected_revision + 1
     } else {
-      const created = await api<{id?:string}>('/services', 'POST', input)
+      const created = await serviceRequest<{id?:string}>('/services', 'POST', input)
       if (typeof created.id === 'string') { savedId.value = created.id; savedRevision.value = input.expected_revision + 1 }
     }
     showRetry.value = false
     emit('saved')
   } catch (cause) {
-    error.value = errorMessage(cause)
+    error.value = serviceErrorText(cause)
     showRetry.value = Boolean(savedId.value && savedEnabled.value && error.value.startsWith('Service saved;'))
   }
   finally { saving.value = false; emit('busy', false) }
@@ -153,10 +194,81 @@ async function retrySnapshot() {
     <div class="space-y-2">
       <Label for="service-profile">Capture decoder</Label>
       <Select v-model="form.protocol_id" :disabled="saving">
-        <SelectTrigger id="service-profile"><SelectValue /></SelectTrigger>
-        <SelectContent><SelectItem value="raw">raw · framed bytes</SelectItem><SelectItem value="utf8">utf8 · text</SelectItem><SelectItem value="http">http</SelectItem></SelectContent>
+        <SelectTrigger id="service-profile" data-decoder-select><SelectValue /></SelectTrigger>
+        <SelectContent><SelectItem v-for="option in DECODER_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
       </Select>
-      <p class="text-sm text-muted-foreground">Guard inspection uses the built-in raw, utf8 and http profiles.</p>
+      <p class="text-sm text-muted-foreground">Guard decodes with its built-in decoders. The framed decoders follow the stream of bytes on TCP only.</p>
+    </div>
+    <div v-if="isFramingDecoder(form.protocol_id)" class="space-y-3 rounded-md border p-3" data-framing-fields>
+      <div v-if="form.protocol_id === 'delimiter'" class="space-y-2">
+        <Label for="framing-delimiter">Delimiter</Label>
+        <Input id="framing-delimiter" v-model="framing.delimiter_text" :disabled="saving" placeholder="e.g. \r\n" aria-describedby="framing-delimiter-help" />
+        <p id="framing-delimiter-help" class="text-xs text-muted-foreground">Escape sequences work: \n, \r, \t, \0, \\ or \xHH, or a short literal text. 1–64 bytes.</p>
+      </div>
+      <div v-if="form.protocol_id === 'fixed_size'" class="space-y-2">
+        <Label for="framing-size">Frame size (bytes)</Label>
+        <Input id="framing-size" v-model="framing.frame_size" type="number" min="1" :disabled="saving" />
+      </div>
+      <div v-if="form.protocol_id === 'length_prefix'" class="grid gap-3 sm:grid-cols-2">
+        <div class="space-y-2">
+          <Label for="framing-offset">Length field offset (bytes)</Label>
+          <Input id="framing-offset" v-model="framing.offset" type="number" min="0" :disabled="saving" />
+        </div>
+        <div class="space-y-2">
+          <Label for="framing-width">Length field width</Label>
+          <Select v-model="framing.width" :disabled="saving">
+            <SelectTrigger id="framing-width"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="1">1 byte</SelectItem><SelectItem value="2">2 bytes</SelectItem><SelectItem value="4">4 bytes</SelectItem><SelectItem value="8">8 bytes</SelectItem></SelectContent>
+          </Select>
+        </div>
+        <div class="space-y-2">
+          <Label for="framing-endian">Byte order</Label>
+          <Select :model-value="framing.little_endian ? 'little' : 'big'" :disabled="saving" @update:model-value="value => framing.little_endian = value === 'little'">
+            <SelectTrigger id="framing-endian"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="little">Little-endian</SelectItem><SelectItem value="big">Big-endian</SelectItem></SelectContent>
+          </Select>
+        </div>
+        <div class="flex items-center gap-2">
+          <Checkbox id="framing-includes-header" v-model="framing.includes_header" :disabled="saving" />
+          <Label for="framing-includes-header">Length includes its own header</Label>
+        </div>
+      </div>
+      <div class="space-y-2">
+        <Label for="framing-max-frame">Max frame length (bytes)</Label>
+        <Input id="framing-max-frame" v-model="framing.max_frame" type="number" min="1" max="8192" :disabled="saving" />
+        <p class="text-xs text-muted-foreground">1 to 8192 bytes. A frame never buffers beyond this.</p>
+      </div>
+      <p v-if="framingError" role="alert" class="text-sm text-destructive" data-framing-error>{{ framingError }}</p>
+    </div>
+    <div class="space-y-3 rounded-md border p-3" data-traffic-handling>
+      <div class="space-y-2">
+        <Label for="service-relay-mode">Traffic handling</Label>
+        <Select v-model="relay.mode" :disabled="saving">
+          <SelectTrigger id="service-relay-mode"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="capture">Capture in place</SelectItem><SelectItem value="relay">Relay to another host</SelectItem></SelectContent>
+        </Select>
+      </div>
+      <div v-if="relay.mode === 'relay'" class="space-y-3" data-relay-fields>
+        <p class="text-xs text-muted-foreground">{{ RELAY_NOTICE }}</p>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="space-y-2">
+            <Label for="relay-host">Destination host</Label>
+            <Input id="relay-host" v-model="relay.host" :disabled="saving" placeholder="e.g. 10.0.0.5" />
+          </div>
+          <div class="space-y-2">
+            <Label for="relay-port">Destination port</Label>
+            <Input id="relay-port" v-model="relay.port" type="number" min="1" max="65535" :disabled="saving" placeholder="1–65535" />
+          </div>
+        </div>
+        <div class="space-y-2">
+          <Label for="relay-substitute">Replace flags with fakes</Label>
+          <Select v-model="relay.substitute" :disabled="saving">
+            <SelectTrigger id="relay-substitute"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem v-for="option in RELAY_SUBSTITUTION_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
+          </Select>
+        </div>
+        <p v-if="relayError" role="alert" class="text-sm text-destructive" data-relay-error>{{ relayError }}</p>
+      </div>
     </div>
     <div class="flex items-center gap-2">
       <Checkbox id="service-enabled" v-model="form.enabled" :disabled="saving" />

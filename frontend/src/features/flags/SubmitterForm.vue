@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import type { SubmitterConfig, SubmitterView } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
 import DisclosureSection from '@/components/DisclosureSection.vue'
@@ -15,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 
 const emit = defineEmits<{ saved: [] }>()
 const overview = ref<SubmitterView | null>(null), draft = ref<SubmitterConfig | null>(null)
+const sharedPattern = ref('')
 const packages = ref(''), sourceMode = ref('paste'), fileName = ref(''), fileKey = ref(0), teamToken = ref('')
 const manualCount = ref(100), manualBusy = ref(false)
 const busy = ref(false), loading = ref(true), error = ref(''), notice = ref('')
@@ -32,6 +34,10 @@ async function load(initial = false) {
     if (!mounted) return
     if (initial) adopt(result)
     else overview.value = result
+    if (initial || !sharedPattern.value) {
+      const settings = await api<{ flag_pattern?: string | null }>('/system/settings')
+      if (mounted) sharedPattern.value = settings.flag_pattern ?? ''
+    }
   } catch (e) { if (mounted) error.value = errorMessage(e) }
   finally { polling = false; loading.value = false }
 }
@@ -61,7 +67,9 @@ async function save() {
     value.python_packages = pythonPackages(packages.value)
     value.team_token = teamToken.value
     value.timeout_seconds = Number(value.timeout_seconds)
-    if (!value.flag_pattern.trim()) throw new Error('Enter the flag extraction regular expression.')
+    // The ONE flag regex lives in Settings. This form never changes it; send the
+    // value exactly as loaded so the saved configuration stays consistent.
+    value.flag_pattern = sharedPattern.value || draft.value.flag_pattern
     if (value.mode === 'forcad') {
       if (value.forcad_ip && !validIp(value.forcad_ip)) throw new Error('Enter the ForcAD server as an IPv4 or IPv6 address.')
       value.forcad_port = Number(value.forcad_port)
@@ -101,6 +109,7 @@ onUnmounted(() => { mounted = false; if (timer) clearInterval(timer) })
     <h2 class="text-lg font-semibold">Automatic flag submitter</h2>
     <p class="text-sm text-muted-foreground">Extract exact flag matches from Farm output and pasted text into the persistent queue. New installations use the ForcAD receiver preset, paused until its IP and team token are configured.</p>
     <p v-if="loading" role="status">Loading submitter…</p><Button v-if="!loading && !draft" variant="outline" @click="load(true)">Retry loading submitter</Button>
+    <p v-if="overview" class="rounded border px-3 py-2 text-sm font-medium" aria-live="polite">Automatic submission is {{ overview.config.enabled ? 'ON — queued flags are sent as they arrive.' : 'OFF — flags queue up and nothing is sent until you enable it below.' }}</p>
     <div v-if="overview" class="flex flex-wrap gap-x-6 gap-y-2 text-sm" aria-live="polite"><p>State: <strong>{{ overview.config.enabled ? 'Enabled' : 'Paused' }}</strong></p><p>Queued: <strong>{{ overview.queued_flags }}</strong></p><p>Dispatch: {{ overview.config.enabled ? 'as flags arrive' : 'manual only' }}</p></div>
     <p v-if="overview?.runtime_available === false" role="status" class="text-sm text-muted-foreground">Python execution is unavailable. Configure the host Python runtime and uv before enabling submission.</p>
     <form v-if="draft" class="space-y-3" @submit.prevent="save">
@@ -121,7 +130,7 @@ onUnmounted(() => { mounted = false; if (timer) clearInterval(timer) })
         <p class="text-sm text-muted-foreground">Exit 0 accepts the whole batch. A failure keeps flags queued for retry, up to 10 attempts. Custom calls can contain up to 240 flags; larger manual requests use multiple calls.</p>
       </template>
       <div v-if="draft.mode === 'forcad'" class="flex items-center gap-2"><Checkbox id="submitter-enabled" v-model="draft.enabled" :disabled="busy || !validIp(String(draft.forcad_ip ?? '')) || (!draft.team_token_configured && !teamToken)" /><Label for="submitter-enabled">Enable automatic submission</Label></div>
-      <div><Label for="submitter-pattern">Flag extraction regex (Farm and pasted text)</Label><Input id="submitter-pattern" v-model="draft.flag_pattern" required :disabled="busy" placeholder="[A-Z0-9]{31}=" /><p class="text-sm text-muted-foreground">Matches are queued verbatim. Use the exact flag format defined by your competition.</p></div>
+      <div><Label for="submitter-pattern">Flag regex (shared by all of Hydra)</Label><Input id="submitter-pattern" :model-value="sharedPattern || draft.flag_pattern" readonly :disabled="busy" placeholder="Not configured yet" class="font-mono" /><p class="text-sm text-muted-foreground">One regex for the whole installation — it decides which matches queue from Farm output and pasted text. Change it on the <RouterLink class="underline" to="/settings">Settings</RouterLink> page; this form cannot edit it.</p></div>
       <div class="max-w-xs"><Label for="submitter-timeout">Script timeout (seconds)</Label><Input id="submitter-timeout" :model-value="draft.timeout_seconds" @update:model-value="draft.timeout_seconds = Number($event)" type="number" min="1" max="120" required :disabled="busy" /></div>
       <Button type="submit" :disabled="busy">{{ busy ? 'Saving…' : 'Save submitter' }}</Button>
     </form>

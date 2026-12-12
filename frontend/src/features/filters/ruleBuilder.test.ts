@@ -96,3 +96,25 @@ test('old whole-filter direction migrates to each condition preserving negated g
  expect(node.direction).toBe('server_to_client')
  expect(toExpression(restored)).toEqual({not:{any:[{direction:'server_to_client',scoped:{field:'utf8.text',op:'contains',value:{type:'string',value:'one'}}},{direction:'server_to_client',scoped:{field:'utf8.text',op:'contains',value:{type:'string',value:'two'}}}]}})
 })
+
+// Task 9 (report finding 12): NOT(c2s ∧ p) must stay NOT over the direction scope.
+// Pushing the negation inside the scope changes the meaning for packets outside it.
+test('negated_direction_roundtrip preserves NOT over a direction scope and finite double values',()=>{
+ const negatedScope={not:{direction:'client_to_server',scoped:{field:'utf8.text',op:'contains',value:{type:'string',value:'secret'}}}}
+ expect(toExpression(fromExpression(negatedScope))).toEqual(negatedScope)
+ // A double negation under the scope keeps the outer NOT outside as well.
+ const doubleNegated={not:{direction:'server_to_client',scoped:{not:{field:'http.path',op:'regex',value:{type:'string',value:'^/admin'}}}}}
+ expect(toExpression(fromExpression(doubleNegated))).toEqual(doubleNegated)
+ // NOT over a scoped group is preserved without flipping each condition.
+ const negatedScopedGroup={not:{all:[{direction:'client_to_server',scoped:{field:'utf8.text',op:'contains',value:{type:'string',value:'one'}}},{direction:'server_to_client',scoped:{field:'utf8.text',op:'contains',value:{type:'string',value:'two'}}}]}}
+ expect(toExpression(fromExpression(negatedScopedGroup))).toEqual(negatedScopedGroup)
+})
+
+test('negated_direction_roundtrip opens and saves finite double values without unit conversion',()=>{
+ const saved={all:[{field:'http.body_length',op:'gt',value:{type:'double',value:1.5}}]}
+ expect(toExpression(fromExpression(saved))).toEqual(saved)
+ expect(toExpression(fromExpression({all:[{field:'packet.size',op:'gt',value:{type:'double',value:2}}]}))).toEqual({all:[{field:'packet.size',op:'gt',value:{type:'double',value:2}}]})
+ // Non-finite doubles cannot survive serialization and must be refused.
+ expect(() => toExpression({ id:'x', kind:'condition', field:'http.body_length', op:'gt', value:'1e309', valueType:'double' })).toThrow()
+ expect(() => toExpression({ id:'y', kind:'condition', field:'http.body_length', op:'gt', value:'NaN', valueType:'double' })).toThrow()
+})

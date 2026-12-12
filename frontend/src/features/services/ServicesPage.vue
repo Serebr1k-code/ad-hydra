@@ -7,7 +7,9 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import DataTable from '@/components/DataTable.vue'
 import ServiceForm from './ServiceForm.vue'
-import {backendLabel, unavailableLabel} from './backend'
+import { backendLabel, unavailableLabel } from './backend'
+import type { FramingProfileInput } from './decoders'
+import type { RelayInput } from './relay'
 import ServiceColorDialog from './ServiceColorDialog.vue'
 import { resolveServiceColors } from './colors'
 import { useRoute, useRouter } from 'vue-router'
@@ -41,7 +43,7 @@ async function loadGuardStatus(){
   }
 }
 
-type Service = Omit<ServiceInput, 'expected_revision'> & { id: string; name?:string; applied_enabled: boolean | null; color?: string | null }
+type Service = Omit<ServiceInput, 'expected_revision'> & { id: string; name?:string; applied_enabled: boolean | null; color?: string | null; framing?: FramingProfileInput; relay?: RelayInput }
 type Services = Omit<ListResponse, 'items'> & { items: Service[] }
 const data = ref<Services | null>(null)
 const busy = ref(false)

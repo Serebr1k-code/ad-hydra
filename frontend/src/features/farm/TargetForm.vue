@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import type { Target } from '@/generated/contracts'
-import { api, errorMessage } from '@/shared/api/client'
+import { api } from '@/shared/api/client'
+import { friendlyError } from './errors'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -19,7 +20,7 @@ async function save() {
     const value: Target = { ...draft.value, port: Number(draft.value.port) }
     await api('/farm/targets', 'PUT', value)
     emit('saved'); draft.value = fresh()
-  } catch (e) { error.value = errorMessage(e) }
+  } catch (e) { error.value = friendlyError(e, 'save the target') }
   finally { busy.value = false }
 }
 </script>

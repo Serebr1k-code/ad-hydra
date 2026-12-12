@@ -45,7 +45,30 @@ function guardPacketEnforced(message:Message):boolean{
  return provenance(message).source==='Source: Guard'&&hasInspectionHit(inspection(message))
 }
 function toggleCapture(messageId:string){openCapture.value={...openCapture.value,[messageId]:!openCapture.value[messageId]}}
-const terminalTranscript=computed(()=>terminalMessages(visible.value,side.value))
+/** Task 14: Core reports an evicted middle; label the gap, never join head and tail. */
+const flagContextGap=computed(()=>{
+ const flow=detail.value
+ if(!flow?.flag_context_evicted)return undefined
+ const bytes=Number(flow.flag_context_evicted_bytes)
+ return {text:`Middle evicted by quota (${Number.isFinite(bytes)?bytes:0} bytes)`,toSeq:flow.flag_context_evicted_to_seq}
+})
+const terminalTranscript=computed(()=>{const gap=flagContextGap.value;return terminalMessages(visible.value,side.value,gap?{text:gap.text,toSeq:gap.toSeq}:undefined)})
+/** Index of the first retained tail message in the decoded view; the gap label sits before it. */
+const flagGapIndex=computed(()=>{
+ const gap=flagContextGap.value
+ if(!gap||typeof gap.toSeq!=='number')return -1
+ return decodedMessages.value.findIndex(message=>Number(message.stream_sequence)>gap.toSeq!)
+})
+/** Retained payload bytes of the messages currently shown. */
+const retainedBytes=computed(()=>visible.value.reduce((sum,message)=>sum+(Number(message.original_size)||Number(message.wire_bytes)||0),0))
+/** Observed totals only exist once Core saw the connection close. */
+const observedBytes=computed(()=>{
+ const flow=detail.value
+ if(!flow?.closed)return undefined
+ const up=Number(flow.bytesUp)||0,down=Number(flow.bytesDown)||0
+ const total=up+down
+ return total>0?total:undefined
+})
 const path=`/traffic/flows/${encodeURIComponent(props.flowId)}`
 function applyWsSource(source:WorkspaceStreamSource|undefined) {
  if(!source)return
@@ -105,7 +128,7 @@ onUnmounted(()=>{disposed=true;request++})
    <div class="flex items-start justify-between gap-3"><div class="min-w-0"><h2 class="!m-0 text-base">{{udp?'Follow UDP conversation':'Follow TCP stream'}}</h2><p class="truncate font-mono text-xs text-muted-foreground">{{detail?.client}} ↔ {{detail?.destination}}</p></div><div class="flex flex-wrap justify-end gap-1"><Button variant="ghost" size="sm" :disabled="loading" @click="refresh">Refresh</Button></div></div>
    <p v-if="closureReason" role="status" class="text-xs text-muted-foreground">Connection ended: {{closureReason}}</p>
    <p v-if="decoderWarning" role="status" class="text-xs text-muted-foreground">{{decoderWarning}} <Button size="sm" variant="link" class="h-auto p-0" @click="mode='decoded'">Decoded conversation</Button></p>
-   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><span>{{detail?.service_id}}</span><span v-if="flow?.has_flag||detail?.has_flag" class="rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 font-medium text-amber-500">Flag detected</span><span v-if="flow?.blocked||detail?.blocked" class="text-destructive">Blocked</span><span>· {{detail?.state??'Loading'}}</span><span v-if="forwardedTotals">· {{forwardedTotals.bytesUp}} B sent / {{forwardedTotals.bytesDown}} B received</span><span>· {{streamCountLabel}}</span></div>
+   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"><span>{{detail?.service_id}}</span><span v-if="flow?.has_flag||detail?.has_flag" class="rounded border border-amber-500/60 bg-amber-500/10 px-2 py-1 font-medium text-amber-500">Flag detected</span><span v-if="flow?.blocked||detail?.blocked" class="text-destructive">Blocked</span><span>· {{detail?.state??'Loading'}}</span><span v-if="forwardedTotals">· {{forwardedTotals.bytesUp}} B sent / {{forwardedTotals.bytesDown}} B received</span><span>· {{streamCountLabel}}</span><span v-if="observedBytes!==undefined">· retained {{retainedBytes}} B of observed {{observedBytes}} B</span></div>
    <div class="flex flex-wrap gap-2"><Select v-model="mode"><SelectTrigger aria-label="Stream view" class="w-48"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="decoded">Decoded conversation</SelectItem><SelectItem value="terminal">Stream · terminal</SelectItem></SelectContent></Select><Select v-model="side"><SelectTrigger aria-label="Stream direction" class="w-48"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="both">Both directions</SelectItem><SelectItem value="1">Client → server</SelectItem><SelectItem value="2">Server → client</SelectItem></SelectContent></Select></div>
    <p class="truncate text-[10px] text-muted-foreground" :title="flowId">Session {{flowId}} · {{detail?.started}}</p>
   </header>
@@ -129,7 +152,8 @@ onUnmounted(()=>{disposed=true;request++})
      </article>
     </details>
     <p v-else-if="!loading&&!wsLoading&&!messages.length" class="py-8 text-sm text-muted-foreground">No captured messages were retained for this session. Unknown and encrypted protocols still have session metadata.</p>
-    <article v-for="message in decodedMessages" :key="message.message_id" :data-message-id="message.message_id" :data-direction="message.direction" class="rounded-sm border-l-2 p-3 @3xl:w-[78%]" :class="message.direction===1?'border-red-400/60 bg-red-500/5 @3xl:mr-auto':message.direction===2?'border-blue-400/60 bg-blue-500/5 @3xl:ml-auto':'border-border'">
+    <article v-for="(message,index) in decodedMessages" :key="message.message_id" :data-message-id="message.message_id" :data-direction="message.direction" class="rounded-sm border-l-2 p-3 @3xl:w-[78%]" :class="message.direction===1?'border-red-400/60 bg-red-500/5 @3xl:mr-auto':message.direction===2?'border-blue-400/60 bg-blue-500/5 @3xl:ml-auto':'border-border'">
+     <p v-if="index===flagGapIndex" data-flag-gap-marker role="note" class="my-2 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400">{{flagContextGap?.text}}</p>
      <div v-if="guardPacketEnforced(message)" data-packet-enforcement-banner role="note" class="mb-1 rounded-sm border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-400">{{PACKET_ENFORCEMENT_BANNER}}</div>
      <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span><span v-if="capture(message).showBytes" data-capture-state>{{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span><span v-if="provenance(message).source !== 'Source: not reported' || provenance(message).coverage !== 'Unknown'" data-capture-provenance class="flex flex-wrap items-center gap-1" :title="provenance(message).detail"><span>{{provenance(message).source}}</span><span aria-hidden="true">·</span><span>{{provenance(message).coverage}}</span><span v-if="provenance(message).coverage !== 'Complete for scope' && provenance(message).coverage !== 'Unknown'" class="text-amber-400">· not a full-payload verdict source</span></span><template v-if="inspection(message)"><span v-for="hitRecord in inspection(message)!.hits" :key="hitRecord.rule_id" data-inspection-hit class="rounded-sm px-1 font-medium" :class="hitRecord.outcome==='hit'?'bg-amber-500/25 text-amber-300':'bg-muted text-muted-foreground'" :title="hitRecord.reason||hitRecord.action">{{inspectionBadge(hitRecord)}}</span><span v-if="inspection(message)!.hitsTruncated" class="text-amber-400">· more inspection records were dropped</span></template></div>
      <HttpMessage v-if="isHttpMessage(message)" :message="message" @bytes="mode='decoded'" />
