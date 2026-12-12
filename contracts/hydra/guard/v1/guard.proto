@@ -128,6 +128,30 @@ message GuardCaptureStatus {
   // Loss counters by reason (admission, reserve, decode, truncation, gap...).
   map<string, uint64> loss = 14;
   uint64 dropped_events = 15;
+  // Additive (capture health, 2026-12-12): counter availability is explicit.
+  // False means the kernel per-CPU counter map could not be read (missing map,
+  // failed slot read, wrong shape) or there is no kernel backend at all — never
+  // "zero loss". A measured zero with `counters_available = true` is the only
+  // healthy reading. The failed read must degrade capture, because capture
+  // completeness cannot be proven without it.
+  bool counters_available = 16;
+  // Why counters are unavailable; empty when available. Names the typed kernel
+  // error code (for example `kernel_map_missing: COUNTERS`).
+  string counters_unavailable_reason = 17;
+  // Additive (capture health, 2026-12-12): activation facts, kept separate from
+  // the build-time capabilities above (`kernel_available`, `tcx_probe` are what
+  // this build can do; these fields say what is live right now).
+  // Whether the kernel scope maps are currently published (a scope is selected).
+  bool kernel_scope_published = 18;
+  // The capture length userspace published to the kernel `CONFIG` map, in
+  // bytes, already clamped to the ABI window. 0 means nothing was published
+  // (objectless build or no apply yet). Kernel and userspace agree on this
+  // value, so the preview length is honored instead of the ABI default.
+  uint32 kernel_capture_bytes = 19;
+  // How many re-apply transitions replaced the TCX links while capture was
+  // configured. Each is a window in which no observation was possible; it is
+  // reconfiguration, never kernel loss, and never folded into `loss`.
+  uint64 apply_gaps = 20;
 }
 
 message GuardStatus {
@@ -165,6 +189,10 @@ message GuardStatus {
   bool python_enabled = 20;
   // When true, the map is unknown, not an empty inventory. Retry next tick.
   bool python_inventory_unavailable = 21;
+  // Additive (relay with fake flags, 2026-12-13, DECISIONS065): measured
+  // listener state per relay service. Absent/empty when no relay service is
+  // configured.
+  repeated RelayListenerStatus relay = 22;
 }
 
 // Cumulative INLINE packet-decision counters since process start. Each accept
@@ -185,6 +213,9 @@ message InlineCounters {
   uint64 checker_fail_allow = 11;
   // Checker Unknown with the rule's on_error = deny: dropped fail-closed.
   uint64 checker_fail_deny = 12;
+  // No applied rules with a service's unavailable policy = deny: dropped
+  // fail-closed. The fail-open twin of `unavailable_allow`.
+  uint64 unavailable_deny = 13;
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +594,35 @@ enum InspectionFallback {
   INSPECTION_FALLBACK_DENY = 2;
 }
 
+// Additive (relay with fake flags, 2026-12-13, DECISIONS065). The operator's
+// bounded relay destination for a service: Guard listens on the service's
+// interface + port and forwards to this host. Not a proxy restoration: no
+// rewrite, no TLS, no response selection, no arbitrary-host execution — the
+// destination is exactly what the operator named for that service.
+message RelayConfig {
+  string host = 1;   // IP literal or hostname named by the operator
+  uint32 port = 2;   // 1..65535
+  FlagSubstitution substitute = 3;
+}
+enum FlagSubstitution {
+  FLAG_SUBSTITUTION_UNSPECIFIED = 0;   // behaves as RESPONSES
+  FLAG_SUBSTITUTION_NONE = 1;
+  FLAG_SUBSTITUTION_RESPONSES = 2;     // destination -> client
+  FLAG_SUBSTITUTION_BOTH = 3;
+}
+// One relay listener the Guard currently runs (or failed to run), per service.
+// Additive status (DECISIONS065): `running` and `failed` are measured listener
+// states, never an inferred apply outcome. No third-party hostname beyond what
+// the operator configured is published.
+message RelayListenerStatus {
+  string service_id = 1;
+  uint32 port = 2;
+  // "running" | "failed"
+  string state = 3;
+  // Bounded error code; empty when running.
+  string error_code = 4;
+}
+
 message ServiceConfig {
   string id = 1;
   Transport transport = 2;
@@ -571,6 +631,45 @@ message ServiceConfig {
   bool retain_history = 7;
   // Required since the proxy removal: every service names its (guard) backend.
   ServiceBackend backend = 11;
+  // Additive (decoder profiles, 2026-12-12, DECISIONS064). Optional framing
+  // parameters for the `delimiter`, `fixed_size` and `length_prefix` decoder
+  // ids named in `protocol_id`; absent for `raw`, `utf8` and `http`. Field
+  // numbers 3, 4 and 8..10 belonged to the removed proxy contract and are
+  // never reused.
+  optional FramingParams framing = 12;
+  // Additive (relay with fake flags, 2026-12-13, DECISIONS065). Absent for a
+  // capture-in-place service; present asks Guard to listen and forward.
+  optional RelayConfig relay = 13;
+}
+
+// Bounded framing parameters for the three stream-framing decoder profiles.
+// Every limit is validated by both ends; an over-limit or missing parameter is
+// refused, never silently downgraded.
+message FramingParams {
+  message Delimiter {
+    // 1..=64 bytes.
+    bytes delimiter = 1;
+  }
+  message FixedSize {
+    // 1..=max_frame bytes.
+    uint32 size = 1;
+  }
+  message LengthPrefix {
+    uint32 offset = 1;
+    // One of 1, 2, 4 or 8.
+    uint32 width = 2;
+    bool little_endian = 3;
+    // When true the declared length counts the header itself; when false the
+    // header is added on top.
+    bool includes_header = 4;
+  }
+  oneof kind {
+    Delimiter delimiter = 1;
+    FixedSize fixed_size = 2;
+    LengthPrefix length_prefix = 3;
+  }
+  // 1..=8192 bytes: the hard cap for one decoded frame.
+  uint32 max_frame = 4;
 }
 // Where a service's traffic is handled. Separate from the inspection mode.
 enum BackendKind {
@@ -612,6 +711,11 @@ message ApplyServiceSnapshotRequest {
   string request_id = 2;
   Actor actor = 3;
   repeated ServiceConfig services = 4;
+  // Additive (relay with fake flags, 2026-12-13, DECISIONS065): the one system
+  // flag pattern from Core's settings. Not service state: Guard accepts an
+  // updated pattern at an unchanged services revision, and an invalid pattern
+  // is rejected without touching the running plan.
+  string flag_pattern = 5;
 }
 message ApplyRuleSnapshotRequest {
   uint64 revision = 1;

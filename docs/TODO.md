@@ -74,10 +74,11 @@ Status legend: `[ ]` open · `[~]` in progress · `[x]` done
 - [ ] Build release binaries, deploy Core and Guard to team1 (never touch production containers)
 - [ ] Pair smoke and isolated fixtures: capture, inline blocking, relay redirect, Farm run, flags
 - [ ] Manual checks V1–V10 of the report where possible; record NOT RUN for the rest
-- [ ] Scripted browser walkthrough of every page: services, Streams, filters, Farm, Flags, Settings
+- [ ] GLM-5.3-flash agent drives a real browser (Playwright) through every page on team1: services, Streams, filters, Farm, Flags, Settings. Not a fixed script
+- [ ] In parallel: GLM-5.3-flash UX reviewer — the web UI must be usable by operators, not developers; it must not look like a generated API console
 - [ ] Write `docs/USAGE.md` (operator guide, no internals)
 
 ## 8. UI/UX review and release
 
-- [ ] Independent UI/UX reviewers; apply their advice; re-run checks
+- [ ] Apply the UX reviewer's advice (agent, not fixed script); re-run checks
 - [ ] Tag, GitHub release, push; deploy the final release to team1

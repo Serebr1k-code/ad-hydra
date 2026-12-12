@@ -48,6 +48,8 @@ paths:
                 $ref: '#/components/schemas/TokenResponse'
         '401':
           description: ''
+        '429':
+          description: ''
       security: []
   /api/v1/auth/logout:
     post:
@@ -1136,6 +1138,8 @@ paths:
           description: ''
         '401':
           description: ''
+        '403':
+          description: ''
   /api/v1/mirroring/destinations/{id}:
     put:
       tags:
@@ -1164,6 +1168,8 @@ paths:
           description: ''
         '401':
           description: ''
+        '403':
+          description: ''
         '404':
           description: ''
         '409':
@@ -1182,6 +1188,8 @@ paths:
         '204':
           description: ''
         '401':
+          description: ''
+        '403':
           description: ''
         '404':
           description: ''
@@ -1244,6 +1252,8 @@ paths:
           description: ''
         '401':
           description: ''
+        '403':
+          description: ''
   /api/v1/mirroring/policies/{id}:
     put:
       tags:
@@ -1272,6 +1282,8 @@ paths:
           description: ''
         '401':
           description: ''
+        '403':
+          description: ''
         '404':
           description: ''
         '409':
@@ -1290,6 +1302,8 @@ paths:
         '204':
           description: ''
         '401':
+          description: ''
+        '403':
           description: ''
         '404':
           description: ''
@@ -1320,6 +1334,8 @@ paths:
         '400':
           description: ''
         '401':
+          description: ''
+        '403':
           description: ''
         '404':
           description: ''
@@ -1352,6 +1368,8 @@ paths:
         '400':
           description: ''
         '401':
+          description: ''
+        '403':
           description: ''
         '404':
           description: ''
@@ -1902,6 +1920,24 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: min_packet_bytes
+        in: query
+        description: |-
+          Inclusive per-packet original payload bounds (bytes). A flow qualifies
+          when a single observed packet/datagram satisfies BOTH bounds; 0 is a
+          valid size and a missing size never matches. Bound by `u32::MAX`.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: max_packet_bytes
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
       responses:
         '200':
           description: ''
@@ -2042,6 +2078,24 @@ paths:
         required: false
         schema:
           type: boolean
+      - name: min_packet_bytes
+        in: query
+        description: |-
+          Inclusive per-packet original payload bounds (bytes). A flow qualifies
+          when a single observed packet/datagram satisfies BOTH bounds; 0 is a
+          valid size and a missing size never matches. Bound by `u32::MAX`.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: max_packet_bytes
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
       responses:
         '200':
           description: ''
@@ -3065,6 +3119,11 @@ components:
       - attachments
       - loss
       - dropped_events
+      - counters_available
+      - counters_unavailable_reason
+      - kernel_scope_published
+      - kernel_capture_bytes
+      - apply_gaps
       properties:
         abi_version:
           type: integer
@@ -3074,6 +3133,13 @@ components:
           type: integer
           format: int64
           minimum: 0
+        apply_gaps:
+          type: integer
+          format: int64
+          description: |-
+            Re-apply windows that replaced the TCX links while capture was
+            configured: reconfiguration, never kernel loss.
+          minimum: 0
         attachments:
           type: array
           items:
@@ -3081,6 +3147,15 @@ components:
         cleanup_verified:
           type: boolean
           description: Independently measured SIGKILL-detachment result; `false` until verified on the host.
+        counters_available:
+          type: boolean
+          description: |-
+            False means the Guard could not read its kernel counter map (or has no
+            kernel backend): an unavailable reading, never a measured zero. See
+            `counters_unavailable_reason`.
+        counters_unavailable_reason:
+          type: string
+          description: Why counters are unavailable; empty when available.
         degraded:
           type: boolean
         dropped_events:
@@ -3095,8 +3170,20 @@ components:
           minimum: 0
         halted:
           type: boolean
+        kernel_capture_bytes:
+          type: integer
+          format: int32
+          description: |-
+            Capture length the Guard published to the kernel `CONFIG` map (bytes,
+            clamped); 0 means nothing was published.
+          minimum: 0
         kernel_object_sha256:
           type: string
+        kernel_scope_published:
+          type: boolean
+          description: |-
+            Activation fact, separate from `kernel_available` (build-time): the
+            Guard's kernel scope maps are currently published.
         loss:
           type: array
           items:
@@ -3146,6 +3233,7 @@ components:
       - rejected_flows
       - dropped_telemetry_events
       - mirror_enabled
+      - relay
       properties:
         active_flows:
           type: integer
@@ -3213,6 +3301,14 @@ components:
           type: integer
           format: int64
           minimum: 0
+        relay:
+          type: array
+          items:
+            $ref: '#/components/schemas/RelayListenerView'
+          description: |-
+            Additive (relay with fake flags, DECISIONS065): measured relay listener
+            state per service, as reported by the Guard. Empty when no relay
+            service is configured.
         rule_hits:
           type: object
           additionalProperties:
@@ -3340,6 +3436,7 @@ components:
       - queue_overflow
       - checker_fail_allow
       - checker_fail_deny
+      - unavailable_deny
       properties:
         accepts:
           type: integer
@@ -3384,6 +3481,11 @@ components:
         unavailable_allow:
           type: integer
           format: int64
+          minimum: 0
+        unavailable_deny:
+          type: integer
+          format: int64
+          description: 'No applied rules with the service''s unavailable policy = deny: dropped fail-closed.'
           minimum: 0
         verdict_errors:
           type: integer
@@ -3833,6 +3935,29 @@ components:
           - 'null'
           format: int32
           minimum: 0
+    RelayListenerView:
+      type: object
+      description: |-
+        One relay listener as reported by the Guard (DECISIONS065). `running` and
+        `failed` are measured listener states, never an inferred apply outcome.
+      required:
+      - service_id
+      - port
+      - state
+      - error_code
+      properties:
+        error_code:
+          type: string
+          description: Bounded error code; empty when running.
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+        service_id:
+          type: string
+        state:
+          type: string
+          description: '`running` | `failed`.'
     RetryAccepted:
       type: object
       required:
@@ -4010,6 +4135,13 @@ components:
           type: integer
           format: int64
           minimum: 0
+        framing:
+          type: object
+          description: |-
+            Additive (DECISIONS064): framing parameters for the `delimiter`,
+            `fixed_size` and `length_prefix` decoder ids; absent for `raw`, `utf8`
+            and `http`. Validated by the domain snapshot validator on save, so an
+            inconsistent id/parameter pair or an over-limit value is a typed 400.
         name:
           type:
           - string
@@ -4017,6 +4149,12 @@ components:
           description: Optional display name; omitted on update preserves the current name.
         protocol_id:
           type: string
+        relay:
+          type: object
+          description: |-
+            Additive (DECISIONS065): optional relay destination. Absent keeps
+            capture-in-place; invalid values are a typed 400 through the domain
+            snapshot validator.
         retain_history:
           type: boolean
         transport:
