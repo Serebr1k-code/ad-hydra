@@ -180,6 +180,13 @@ pub struct KernelStatus {
     pub cleanup_verified: bool,
     pub attachment: Option<AttachmentInfo>,
     pub detail: String,
+    /// Activation fact, separate from the build-time capabilities above: the
+    /// scope maps are currently published (a scope is selected). The attachment
+    /// manager owns the truth; backends report what they published.
+    pub scope_published: bool,
+    /// The capture length this backend publishes to the kernel `CONFIG` map,
+    /// already clamped to the ABI window. `None` means nothing was published.
+    pub capture_bytes: Option<u32>,
 }
 
 /// Kernel operations used by the attachment manager. Implementations are the
@@ -206,10 +213,15 @@ pub trait KernelBackend: Send {
     ) -> Result<Option<crate::capture::kernel::CaptureSource>, KernelError> {
         Ok(None)
     }
-    /// Read the kernel per-CPU counters, summed. `None` means the backend has no
-    /// counters (the objectless build) — not "zero loss".
-    fn read_counters(&mut self) -> Option<crate::capture::KernelCounters> {
-        None
+    /// Read the kernel per-CPU counters, summed. An error means the counters
+    /// are **unavailable** — a missing map, a failed slot read or a wrong shape
+    /// is never collapsed into a healthy zero. The objectless build errors with
+    /// a stable reason that names the build.
+    fn read_counters(&mut self) -> Result<crate::capture::KernelCounters, KernelError> {
+        Err(KernelError::new(
+            "kernel_counters_unavailable",
+            "this kernel backend has no counters",
+        ))
     }
     /// Release the embedded object / map handles, if any.
     fn shutdown(&mut self);

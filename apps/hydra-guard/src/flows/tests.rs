@@ -1304,3 +1304,174 @@ fn stream_window_limits_are_validated() {
     limits.stream_window_bytes = crate::flows::table::MAX_STREAM_WINDOW_BYTES + 1;
     assert!(limits.validate().is_err());
 }
+
+/// R26 (tombstone dedup): one tuple closed repeatedly must exhaust the
+/// tombstone queue with *distinct* generations; a duplicate-key queue entry
+/// must never evict the current tombstone and reset generation to 0, which
+/// would repeat `flow_id`/`message_id` values.
+#[test]
+fn repeated_tuple_never_reuses_live_generation() {
+    let limits = Limits {
+        max_flows: 1,
+        ..Default::default()
+    };
+    let mut table = table(limits);
+    let k = key(Transport::Tcp);
+    let mut ids = std::collections::HashSet::new();
+    let mut last_generation = None;
+    // Exceed the tombstone capacity (max_flows * 4 = 4) with one tuple.
+    for cycle in 0..12u64 {
+        let events = table.observe(observation(
+            k.clone(),
+            Direction::ClientToServer,
+            TCP_FLAG_SYN,
+            1000,
+            b"",
+            0,
+            cycle * 10,
+        ));
+        let opened = opened(&events).expect("SYN opens a flow");
+        assert!(
+            ids.insert(opened.flow_id.clone()),
+            "flow_id repeated after cycle {cycle}: {}",
+            opened.flow_id
+        );
+        if let Some(prev) = last_generation {
+            assert!(
+                opened.generation > prev,
+                "generation did not advance: {prev} -> {}",
+                opened.generation
+            );
+        }
+        last_generation = Some(opened.generation);
+        table.observe(observation(
+            k.clone(),
+            Direction::ClientToServer,
+            TCP_FLAG_RST,
+            1001,
+            b"",
+            0,
+            cycle * 10 + 1,
+        ));
+        assert!(table.stats().active == 0, "flow must be closed by RST");
+    }
+    assert_eq!(ids.len(), 12, "every opening must use a unique flow id");
+}
+
+/// R25 (retransmission gap): a retransmission whose captured prefix is
+/// entirely duplicate but whose original length extends past the cursor
+/// advances over bytes that were never captured. That range is a proven gap:
+/// it must be reported, coverage must be gapped, and the stream window must be
+/// broken so no match can cross the seam between non-adjacent captures.
+#[test]
+fn duplicate_prefix_with_missing_tail_breaks_window() {
+    let limits = Limits {
+        stream_window_bytes: 4096,
+        ..Default::default()
+    };
+    let mut table = table(limits);
+    let k = key(Transport::Tcp);
+    table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        999,
+        b"",
+        0,
+        1,
+    ));
+    // First capture: 8 contiguous bytes at seq 1000.
+    let events = table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1000,
+        b"ABCDEFGH",
+        8,
+        2,
+    ));
+    assert!(losses(&events).is_empty());
+    // Retransmission of the same prefix with original length 20: the captured
+    // bytes duplicate the known prefix, the remaining 12 were never captured.
+    let events = table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1000,
+        b"ABCDEFGH",
+        20,
+        3,
+    ));
+    let reported = losses(&events);
+    assert_eq!(reported.len(), 1, "the uncaptured tail is a proven gap");
+    assert_eq!(reported[0].count, 12);
+    // The next segment lands exactly on the (advanced) cursor. The window was
+    // broken at the gap, so its content must not glue the two captures.
+    let events = table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1020,
+        b"XYZ",
+        3,
+        4,
+    ));
+    let window = messages(&events)
+        .into_iter()
+        .find(|m| m.reason == "stream_window")
+        .expect("window event emitted");
+    assert_eq!(
+        window.payload.to_vec(),
+        b"XYZ".to_vec(),
+        "window must restart after the gap, not glue the captures"
+    );
+    assert!(
+        messages(&events)
+            .iter()
+            .any(|m| m.coverage == Coverage::Gap),
+        "the post-gap message must carry gap coverage"
+    );
+}
+
+/// Late TCP packet after FIN/RST is accounted explicitly: a typed `Dropped`
+/// event plus the table drop counter, never a silent return.
+#[test]
+fn late_tcp_packet_after_close_is_accounted() {
+    let mut table = table(Limits::default());
+    let k = key(Transport::Tcp);
+    table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        b"",
+        0,
+        1,
+    ));
+    table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_RST,
+        1001,
+        b"",
+        0,
+        2,
+    ));
+    let before = table.stats().dropped;
+    let events = table.observe(observation(
+        k.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        b"late",
+        4,
+        3,
+    ));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, FlowEvent::Dropped(d) if d.reason == "late_packet_after_close")),
+        "a late packet after close must be reported"
+    );
+    assert_eq!(table.stats().dropped, before + 1);
+}

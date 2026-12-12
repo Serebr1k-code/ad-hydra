@@ -352,7 +352,11 @@ pub struct FlowTable {
     limits: Limits,
     flows: HashMap<FlowKey, Flow>,
     tombstones: HashMap<FlowKey, u32>,
-    tombstone_order: VecDeque<FlowKey>,
+    /// Rotation slots for tombstone retirement: `(key, generation)` pairs,
+    /// at most one entry per key. A stale duplicate entry may never retire
+    /// the current tombstone (that would reset the generation counter and
+    /// repeat `flow_id`/`message_id` values).
+    tombstone_order: VecDeque<(FlowKey, u32)>,
     stats: TableStats,
 }
 
@@ -487,6 +491,13 @@ impl FlowTable {
             // the next datagram after idle expiry reuses the tuple with a new
             // generation.
             if obs.is_tcp() {
+                // A late packet after FIN/RST is accounted, never silently
+                // discarded: a typed drop event plus the table counter.
+                self.stats.dropped = self.stats.dropped.saturating_add(1);
+                events.push(FlowEvent::Dropped(DroppedEvent {
+                    reason: "late_packet_after_close",
+                    key: Some(obs.key.clone()),
+                }));
                 return events;
             }
             self.remove_flow(&obs.key);
@@ -702,10 +713,20 @@ impl FlowTable {
                 .saturating_sub(flow.pending_bytes());
             self.tombstones
                 .insert(key.clone(), flow.generation.saturating_add(1));
-            self.tombstone_order.push_back(key.clone());
+            let generation = self.tombstones[key];
+            // Rotating slots: retire any older entry for this key first, so
+            // one tuple closed repeatedly cannot flood the queue with
+            // duplicates and evict its own current tombstone.
+            self.tombstone_order.retain(|(old, _)| old != key);
+            self.tombstone_order.push_back((key.clone(), generation));
             while self.tombstone_order.len() > self.limits.max_flows * 4 {
-                if let Some(old) = self.tombstone_order.pop_front() {
-                    self.tombstones.remove(&old);
+                let Some((old_key, old_generation)) = self.tombstone_order.pop_front() else {
+                    break;
+                };
+                // Only a still-current entry may retire the tombstone: a
+                // superseded entry must leave the newest generation intact.
+                if self.tombstones.get(&old_key) == Some(&old_generation) {
+                    self.tombstones.remove(&old_key);
                 }
             }
         }
@@ -880,7 +901,23 @@ fn process_segment(
         let skip_usize = skip as usize;
         if skip_usize >= payload.len() {
             // The captured prefix is entirely duplicate; the original tail was
-            // never captured, so there is no new byte to emit.
+            // never captured. Those bytes are a proven gap: report them, break
+            // the window so no match can cross the seam between non-adjacent
+            // captures, and only then advance the cursor.
+            let uncaptured = payload_len - skip;
+            d.coverage.note_gap();
+            d.loss_ordinal = d.loss_ordinal.saturating_add(1);
+            events.push(FlowEvent::Loss(LossEvent {
+                flow_id,
+                service_id,
+                direction,
+                loss_ordinal: d.loss_ordinal,
+                count: u64::from(uncaptured),
+                reason: "uncaptured_retransmission_tail",
+                occurred_at_ns: timestamp_ns,
+                coverage: Coverage::Gap,
+            }));
+            d.window.clear();
             d.next_seq = seq.wrapping_add(payload_len);
             return (events, delta);
         }

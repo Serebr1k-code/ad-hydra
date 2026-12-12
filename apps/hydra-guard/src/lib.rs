@@ -15,6 +15,7 @@ pub mod flows;
 pub mod grpc;
 pub mod history;
 pub mod inspection;
+pub mod relay;
 pub mod security;
 pub mod state;
 pub mod telemetry;

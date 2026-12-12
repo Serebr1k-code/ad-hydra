@@ -65,6 +65,10 @@ pub struct Rpc {
     /// Whether the compiled inline decision path is enabled by configuration.
     /// Snapshot validation refuses INLINE services otherwise.
     pub inline_enabled: bool,
+    /// Relay listeners (fake-flag substitution). `None` never happens in the
+    /// production wiring, but tests may omit it; a relay apply without a
+    /// manager is then a typed refusal, never a silent no-op.
+    pub relay: Option<Arc<crate::relay::RelayManager>>,
 }
 
 impl Rpc {
@@ -82,6 +86,7 @@ impl Rpc {
             rules: None,
             inline: None,
             inline_enabled: false,
+            relay: None,
         }
     }
 
@@ -115,6 +120,16 @@ impl Rpc {
         self.live = Some(supervisor.live());
         self.supervisor = Some(supervisor);
         self
+    }
+
+    /// Project the relay manager's measured listener rows onto the wire.
+    /// `running` and `failed` are measured listener states, never an inferred
+    /// apply outcome.
+    pub async fn relay_rows(&self) -> Vec<crate::relay::ListenerRow> {
+        match self.relay.as_ref() {
+            Some(relay) => relay.status_rows().await,
+            None => Vec::new(),
+        }
     }
 }
 

@@ -61,6 +61,9 @@ fn validated(port: u16, revision: u64) -> ValidatedSnapshot {
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![port],
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         },
     }
@@ -335,6 +338,59 @@ async fn concurrent_detach_and_apply_never_leave_a_dead_task() {
     );
     sup.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// R27/activation facts: a re-apply that replaces the TCX links opens a window
+/// in which no observation is possible. It is an activation fact, counted, and
+/// never folded into kernel loss counters.
+#[tokio::test]
+async fn a_reconfiguration_that_replaces_links_counts_a_gap() {
+    let dir = temp_dir("gap");
+    let pipeline = pipeline(&dir);
+    let counters = Arc::new(FakeCounters::default());
+    let (_state, sup) = supervisor_with(
+        pipeline.clone(),
+        counters.clone(),
+        FakeScript::ok(payload(b"PING")),
+        Vec::new(),
+    );
+    assert_eq!(sup.apply_gaps(), 0);
+    sup.apply(&validated(21080, 1)).await.unwrap();
+    assert_eq!(sup.apply_gaps(), 0, "the first attach is not a gap");
+    // A different plan forces a real link replacement.
+    sup.apply(&validated(21090, 2)).await.unwrap();
+    assert_eq!(sup.apply_gaps(), 1, "the re-attach window is a gap");
+    // Re-applying the identical plan is a no-op in the manager: no new window.
+    sup.apply(&validated(21090, 3)).await.unwrap();
+    assert_eq!(sup.apply_gaps(), 1, "an unchanged plan does not open a gap");
+    sup.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A drain task that misses the stop deadline must be **aborted**, not detached:
+/// dropping the `JoinHandle` on timeout would leave it draining a dead ring.
+#[tokio::test]
+async fn a_task_that_ignores_shutdown_is_aborted_after_the_deadline() {
+    let published = Arc::new(AtomicU64::new(0));
+    let published_task = published.clone();
+    let join = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        published_task.store(1, Ordering::Relaxed);
+    });
+    let handle = CaptureHandle {
+        shutdown: CancellationToken::new(),
+        published: Arc::new(AtomicU64::new(0)),
+        join: Some(join),
+    };
+    handle
+        .stop_within(std::time::Duration::from_millis(50))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        published.load(Ordering::Relaxed),
+        0,
+        "the timed-out task was aborted, not left running"
+    );
 }
 
 /// I4: a re-apply whose rollback also fails must invalidate the applied

@@ -46,6 +46,32 @@ pub struct ScopeService {
     /// Rules compile against this mode, so capability checks see INLINE
     /// services as INLINE, never as a downgraded OBSERVE.
     pub inspection_mode: hydra_domain::InspectionMode,
+    /// The operator-selected fail policy for this service's Guard backend,
+    /// carried unchanged from the snapshot so rule compilation and packet
+    /// decisions see the same policy the operator chose. `Allow` (the wire's
+    /// `UNSPECIFIED` decodes to `Allow` upstream) is today's fail-open
+    /// behaviour; `Deny` is accepted only for INLINE, where a synchronous
+    /// verdict can honour it.
+    pub on_unavailable: hydra_domain::UnavailablePolicy,
+    /// The decoder profile this service declares. `None` is the `raw`
+    /// pass-through profile: bytes are published exactly as observed. A spec
+    /// reaches the capture pipeline unchanged so decoding never silently
+    /// differs from what the operator configured.
+    pub decoder: Option<hydra_domain::DecoderSpec>,
+    /// Additive (relay with fake flags, 2026-12-13): the operator-named relay
+    /// destination. `Some` means Guard listens on the service's interface +
+    /// port for this service and forwards; the service contributes no kernel
+    /// capture scope (its traffic appears in Streams through the relay's own
+    /// bounded telemetry hand-off).
+    pub relay: Option<hydra_domain::RelayConfig>,
+}
+
+impl ScopeService {
+    /// Whether this service contributes a kernel observation scope. A relay
+    /// service's traffic is observed by the relay listeners themselves.
+    pub fn is_relay(&self) -> bool {
+        self.relay.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -114,6 +140,21 @@ impl ScopePlan {
                     "persisted service ports must be non-empty and non-zero",
                 ));
             }
+            // Relay services are observed by the relay listeners themselves and
+            // contribute no kernel scope, so the kernel-capture address gates
+            // (loopback, IPv4-only observation, INLINE fail policy) do not
+            // apply to them; only the shared relay limits below do.
+            if service.is_relay() {
+                if let Some(relay) = &service.relay
+                    && let Err(error) = relay.validate()
+                {
+                    return Err(ScopeRejection::new(
+                        "invalid_relay",
+                        format!("persisted service {}: {error}", service.service_id),
+                    ));
+                }
+                continue;
+            }
             if service.local_address.is_loopback()
                 || service.local_address.is_unspecified()
                 || service.local_address.is_multicast()
@@ -143,6 +184,42 @@ impl ScopePlan {
                         "persisted service {} uses IPv6 with OBSERVE; Guard kernel capture is IPv4-only",
                         service.service_id
                     ),
+                ));
+            }
+            // The same fail-policy gate as a live apply: a persisted `deny`
+            // service outside INLINE can never honour its policy, so the
+            // restore is refused rather than silently failing open.
+            if service.on_unavailable == hydra_domain::UnavailablePolicy::Deny
+                && service.inspection_mode != hydra_domain::InspectionMode::Inline
+            {
+                return Err(ScopeRejection::new(
+                    "unavailable_policy_unsupported",
+                    format!(
+                        "persisted service {} requests on_unavailable=deny, which only the \
+                         inline packet verdict path can honour",
+                        service.service_id
+                    ),
+                ));
+            }
+            // A persisted decoder spec must still satisfy the domain contract:
+            // a tampered or stale state file is refused instead of decoding
+            // traffic under parameters nobody validated.
+            if let Some(decoder) = &service.decoder
+                && let Err(error) = decoder.validate()
+            {
+                return Err(ScopeRejection::new(
+                    "invalid_decoder",
+                    format!("persisted service {}: {error}", service.service_id),
+                ));
+            }
+            // A persisted relay destination must satisfy the same shared limits
+            // as a live apply: a tampered state file is refused, never bound.
+            if let Some(relay) = &service.relay
+                && let Err(error) = relay.validate()
+            {
+                return Err(ScopeRejection::new(
+                    "invalid_relay",
+                    format!("persisted service {}: {error}", service.service_id),
                 ));
             }
         }
@@ -271,6 +348,37 @@ pub fn validate_scope(
             // contribute a kernel scope.
             continue;
         }
+        // Relay services are handled by the relay listeners, not the kernel
+        // capture path: the kernel mode/address gates do not apply to them.
+        // The declared guard scope still names the listener endpoint.
+        if service.relay.is_some() {
+            if guard.interfaces.len() != 1 || guard.local_addresses.len() != 1 {
+                return Err(ScopeRejection::new(
+                    "unsupported_topology_interfaces",
+                    format!(
+                        "service {} declares multiple interfaces or addresses; a relay service \
+                         listens on exactly one endpoint",
+                        service.id
+                    ),
+                ));
+            }
+            let transport = match service.transport {
+                hydra_domain::Transport::Tcp => Transport::Tcp,
+                hydra_domain::Transport::Udp => Transport::Udp,
+            };
+            services.push(ScopeService {
+                service_id: service.id.clone(),
+                transport,
+                interface: guard.interfaces[0].clone(),
+                local_address: guard.local_addresses[0],
+                ports: guard.service_ports.clone(),
+                inspection_mode: InspectionMode::Observe,
+                on_unavailable: guard.on_unavailable,
+                decoder: None,
+                relay: service.relay.clone(),
+            });
+            continue;
+        }
         match guard.inspection_mode {
             Some(InspectionMode::Observe) => {}
             Some(InspectionMode::Inline) if inline_available => {}
@@ -314,6 +422,23 @@ pub fn validate_scope(
                     ),
                 ));
             }
+        }
+        // The operator's fail policy must be honourable where it is declared:
+        // `deny` promises "refuse rather than run without the requested
+        // inspection", which only the INLINE packet verdict path can do. The
+        // combination is refused with a typed code, never silently weakened
+        // to fail-open.
+        if guard.on_unavailable == hydra_domain::UnavailablePolicy::Deny
+            && guard.inspection_mode != Some(InspectionMode::Inline)
+        {
+            return Err(ScopeRejection::new(
+                "unavailable_policy_unsupported",
+                format!(
+                    "service {} requests on_unavailable=deny, which only the inline packet \
+                     verdict path can honour",
+                    service.id
+                ),
+            ));
         }
         if guard.interfaces.len() != 1 {
             return Err(ScopeRejection::new(
@@ -389,6 +514,13 @@ pub fn validate_scope(
             local_address: address,
             ports: guard.service_ports.clone(),
             inspection_mode: guard.inspection_mode.unwrap_or(InspectionMode::Observe),
+            on_unavailable: guard.on_unavailable,
+            // A validated snapshot always produced a valid spec; the copy
+            // carries it into the plan (and from there into persistence and
+            // the telemetry pipeline) unchanged.
+            decoder: (!matches!(service.protocol_id.as_str(), "raw"))
+                .then(|| hydra_domain::DecoderSpec::from_service(service)),
+            relay: service.relay.clone(),
         });
     }
     // The domain rejects duplicate interface+port scopes. Guard additionally
@@ -505,6 +637,8 @@ mod tests {
             protocol_id: "raw".into(),
             enabled: true,
             retain_history: true,
+            framing: None,
+            relay: None,
         }
     }
 
@@ -598,6 +732,9 @@ mod tests {
                 local_address: "fd00::10".parse().unwrap(),
                 ports: vec![21080],
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         };
         assert_eq!(
@@ -616,6 +753,9 @@ mod tests {
                 local_address: "fd00::10".parse().unwrap(),
                 ports: vec![49422],
                 inspection_mode: hydra_domain::InspectionMode::Inline,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         };
         assert!(plan.revalidate().is_ok());
@@ -795,6 +935,85 @@ mod tests {
         // refusal lives at the deserializer (pinned in the domain tests).
     }
 
+    /// The operator-selected unavailable policy survives the snapshot→plan
+    /// conversion unchanged: the plan is the only carrier Guard keeps, so a
+    /// `deny` service must still be `deny` when rules compile and packets
+    /// decide.
+    #[test]
+    fn unavailable_policy_threads_into_the_scope_plan_unchanged() {
+        for (policy, mode) in [
+            (
+                hydra_domain::UnavailablePolicy::Allow,
+                InspectionMode::Inline,
+            ),
+            (
+                hydra_domain::UnavailablePolicy::Deny,
+                InspectionMode::Inline,
+            ),
+        ] {
+            let mut service = guard_service();
+            service.backend = Backend::Guard(GuardBackend {
+                interfaces: vec!["lab0".into()],
+                local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                service_ports: vec![21080],
+                inspection_mode: Some(mode),
+                on_unavailable: policy,
+            });
+            let plan = validate_scope(&snapshot(service), true).unwrap();
+            assert_eq!(plan.services[0].on_unavailable, policy);
+            // The persisted-plan revalidation keeps the same policy.
+            let persisted = ScopePlan {
+                services: plan.services.clone(),
+            };
+            persisted.revalidate().expect("deny inline revalidates");
+        }
+    }
+
+    /// `deny` outside INLINE is refused with a typed code: only the inline
+    /// packet verdict path can honour "refuse rather than run without
+    /// inspection". The combination is never silently weakened to allow.
+    #[test]
+    fn deny_unavailable_policy_outside_inline_is_refused_with_a_typed_code() {
+        let mut service = guard_service();
+        service.backend = Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Observe),
+            on_unavailable: hydra_domain::UnavailablePolicy::Deny,
+        });
+        let error = validate_scope(&snapshot(service.clone()), false).unwrap_err();
+        assert_eq!(error.code, "unavailable_policy_unsupported", "{error:?}");
+        // The persisted-restore path refuses the same combination.
+        let persisted = ScopePlan {
+            services: vec![ScopeService {
+                service_id: "svc".into(),
+                transport: Transport::Tcp,
+                interface: "lab0".into(),
+                local_address: "10.213.77.1".parse().unwrap(),
+                ports: vec![21080],
+                inspection_mode: InspectionMode::Observe,
+                on_unavailable: hydra_domain::UnavailablePolicy::Deny,
+                decoder: None,
+                relay: None,
+            }],
+        };
+        assert_eq!(
+            persisted.revalidate().unwrap_err().code,
+            "unavailable_policy_unsupported"
+        );
+        // Allow (and the wire's Unspecified, decoded to Allow upstream) keeps
+        // today's behaviour for every mode.
+        service.backend = Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Observe),
+            on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+        });
+        assert!(validate_scope(&snapshot(service), false).is_ok());
+    }
+
     #[test]
     fn inline_mode_is_refused_when_unavailable_and_kept_when_available() {
         let mut service = guard_service();
@@ -810,5 +1029,43 @@ mod tests {
         let plan = validate_scope(&snapshot(service), true).unwrap();
         assert_eq!(plan.services.len(), 1);
         assert_eq!(plan.services[0].inspection_mode, InspectionMode::Inline);
+    }
+
+    /// RED (task 12): the decoder a service declares is threaded unchanged into
+    /// the plan, and a persisted plan revalidates it — a tampered state file is
+    /// refused with a typed code.
+    #[test]
+    fn decoder_threads_into_the_plan_and_persisted_revalidation_checks_it() {
+        let mut service = guard_service();
+        service.protocol_id = "delimiter".into();
+        service.framing = Some(hydra_domain::FramingProfile {
+            framing: hydra_domain::Framing::Delimiter {
+                delimiter: b"\r\n".to_vec(),
+            },
+            max_frame: 8192,
+        });
+        let plan = validate_scope(&snapshot(service.clone()), false).unwrap();
+        assert_eq!(
+            plan.services[0].decoder,
+            Some(hydra_domain::DecoderSpec {
+                id: "delimiter".into(),
+                framing: service.framing.clone(),
+            })
+        );
+        // The persisted restore path revalidates the same spec.
+        let persisted = ScopePlan {
+            services: plan.services.clone(),
+        };
+        persisted.revalidate().expect("valid spec revalidates");
+        let mut tampered = persisted.clone();
+        tampered.services[0].decoder = Some(hydra_domain::DecoderSpec {
+            id: "fixed_size".into(),
+            framing: tampered.services[0].decoder.clone().unwrap().framing,
+        });
+        assert_eq!(tampered.revalidate().unwrap_err().code, "invalid_decoder");
+        // `raw` services carry no spec at all — byte-for-byte the previous
+        // behaviour.
+        let plan = validate_scope(&snapshot(guard_service()), false).unwrap();
+        assert_eq!(plan.services[0].decoder, None);
     }
 }

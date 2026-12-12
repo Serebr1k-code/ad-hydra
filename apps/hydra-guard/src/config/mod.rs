@@ -255,13 +255,26 @@ impl MirrorConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KernelConfig {
     /// Optional pinned artifact identity. The build embeds the object and its
     /// sha256; an operator may require an exact match so a binary built from a
     /// different kernel source is refused instead of loaded.
     pub expected_object_sha256: Option<String>,
+    /// Capture length published to the kernel `CONFIG` map at every apply, in
+    /// bytes. Clamped to the ABI window (64..=512), same range as
+    /// `capture.preview_bytes`; the default is the ABI default.
+    pub capture_bytes: u32,
+}
+
+impl Default for KernelConfig {
+    fn default() -> Self {
+        Self {
+            expected_object_sha256: None,
+            capture_bytes: hydra_ebpf_common::DEFAULT_CAPTURE_BYTES as u32,
+        }
+    }
 }
 
 impl KernelConfig {
@@ -272,6 +285,10 @@ impl KernelConfig {
                 "expected_object_sha256 must be 64 hex characters"
             );
         }
+        ensure!(
+            (64..=crate::capture::MAX_PREVIEW_BYTES as u32).contains(&self.capture_bytes),
+            "kernel capture_bytes must be 64..=512"
+        );
         Ok(())
     }
 }

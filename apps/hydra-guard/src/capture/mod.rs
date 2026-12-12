@@ -260,9 +260,14 @@ impl KernelCounters {
     /// `ambient_non_ip` is deliberately excluded: an out-of-scope non-IP frame
     /// was never capturable, so counting it as loss would make a live link
     /// permanently degraded. It stays observable in the status loss map.
+    ///
+    /// `scope_miss` is excluded too: it counts well-formed packets that matched
+    /// no configured scope, which on a live interface is ambient traffic (or a
+    /// window in which no scope was published — no capture was in progress).
+    /// It is never *provable* in-scope loss and must not permanently degrade
+    /// capture; it stays observable in the status loss map.
     pub fn indicates_loss(self) -> bool {
-        self.scope_miss > 0
-            || self.unsupported_shape > 0
+        self.unsupported_shape > 0
             || self.config_invalid > 0
             || self.reserve_failures > 0
             || self.payload_read_failures > 0

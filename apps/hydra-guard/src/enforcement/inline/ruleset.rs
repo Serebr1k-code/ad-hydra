@@ -66,6 +66,10 @@ pub struct ScopeSelectors {
     pub local: IpAddr,
     pub transport: Transport,
     pub ports: Vec<u16>,
+    /// The service's operator-selected fail policy, carried so a rollback
+    /// (which rebuilds the engine from this plan) keeps the same policy the
+    /// validated snapshot declared — never silently back to fail-open.
+    pub on_unavailable: hydra_domain::UnavailablePolicy,
 }
 
 /// A whole activation: table name, both queue numbers and every selector.
@@ -100,6 +104,7 @@ impl SelectorPlan {
                     local: scope.local,
                     transport: scope.transport,
                     ports: scope.ports.clone(),
+                    on_unavailable: scope.on_unavailable,
                 })
                 .collect(),
         }
@@ -421,19 +426,61 @@ pub fn lease_expiry(instance: &str) -> Result<Option<u64>, InlineError> {
 
 /// Refresh the lease: set the counter's packets value to the expiry instant
 /// and its bytes value to a refresh sequence number.
+///
+/// The write is an **atomic delete + add of the counter in one batch**.
+/// Manual check V1 (nftables 1.0.9, unshare --net on team1) confirmed that
+/// `add counter` against an existing counter exits 0 but leaves the stored
+/// `packets`/`bytes` values untouched (observed twice), while a delete + add
+/// inside the same batch updates them correctly (observed twice). A plain
+/// `add` therefore never publishes a new expiry and the lease would never
+/// appear held.
 pub fn write_lease_expiry(
     instance: &str,
     expiry_epoch_s: u64,
     refresh: u64,
 ) -> Result<(), InlineError> {
-    let batch = json!({"nftables": [
+    run_batch(&lease_write_batch(instance, expiry_epoch_s, refresh))
+}
+
+/// The single-batch document that rewrites the lease counter: delete then add,
+/// atomically. Unit-tested without nft.
+pub fn lease_write_batch(instance: &str, expiry_epoch_s: u64, refresh: u64) -> Value {
+    let table = table_name(instance);
+    json!({"nftables": [
+        {"delete": {"counter": {
+            "family": "inet",
+            "table": table,
+            "name": LEASE_COUNTER,
+        }}},
         {"add": {"counter": {
             "family": "inet",
-            "table": table_name(instance),
+            "table": table,
             "name": LEASE_COUNTER,
             "packets": expiry_epoch_s,
             "bytes": refresh,
-        }}}
-    ]});
-    run_batch(&batch)
+        }}},
+    ]})
+}
+
+#[cfg(test)]
+mod lease_write_tests {
+    use super::*;
+
+    /// V1 regression: the lease rewrite must be one atomic delete + add of the
+    /// lease counter, because a plain `add counter` on the existing counter is
+    /// silently ignored by nftables 1.0.9 and the expiry would never change.
+    #[test]
+    fn lease_write_batch_is_atomic_delete_then_add() {
+        let batch = lease_write_batch("inst1", 1_700_000_100, 7);
+        let ops = batch.get("nftables").and_then(Value::as_array).unwrap();
+        assert_eq!(ops.len(), 2, "delete and add must share one atomic batch");
+        let deleted = &ops[0]["delete"]["counter"];
+        assert_eq!(deleted["table"], json!(table_name("inst1")));
+        assert_eq!(deleted["name"], json!(LEASE_COUNTER));
+        let added = &ops[1]["add"]["counter"];
+        assert_eq!(added["table"], json!(table_name("inst1")));
+        assert_eq!(added["name"], json!(LEASE_COUNTER));
+        assert_eq!(added["packets"], json!(1_700_000_100u64));
+        assert_eq!(added["bytes"], json!(7u64));
+    }
 }

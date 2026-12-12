@@ -105,6 +105,8 @@ pub struct FakeScript {
     /// 1-based apply_scope-call indices that must fail.
     pub apply_fail_at: Vec<usize>,
     pub counters_value: KernelCounters,
+    /// Every `read_counters` call fails with a typed kernel error.
+    pub counters_fail: bool,
 }
 
 impl FakeScript {
@@ -115,11 +117,17 @@ impl FakeScript {
             attach_fail_at: Vec::new(),
             apply_fail_at: Vec::new(),
             counters_value: KernelCounters::default(),
+            counters_fail: false,
         }
     }
 
     pub fn with_counters(mut self, counters: KernelCounters) -> Self {
         self.counters_value = counters;
+        self
+    }
+
+    pub fn failing_counters(mut self) -> Self {
+        self.counters_fail = true;
         self
     }
 
@@ -172,6 +180,8 @@ impl KernelBackend for FakeKernel {
             tcx_probe: self.script.probe_ok,
             cleanup_verified: false,
             attachment: None,
+            scope_published: false,
+            capture_bytes: Some(hydra_ebpf_common::DEFAULT_CAPTURE_BYTES as u32),
             detail: "fake".into(),
         }
     }
@@ -220,8 +230,15 @@ impl KernelBackend for FakeKernel {
         )))
     }
 
-    fn read_counters(&mut self) -> Option<KernelCounters> {
-        Some(self.script.counters_value)
+    fn read_counters(&mut self) -> Result<KernelCounters, KernelError> {
+        if self.script.counters_fail {
+            Err(KernelError::new(
+                "kernel_counter_read",
+                "scripted counter failure",
+            ))
+        } else {
+            Ok(self.script.counters_value)
+        }
     }
 
     fn shutdown(&mut self) {

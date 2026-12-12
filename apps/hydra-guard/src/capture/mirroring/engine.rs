@@ -145,6 +145,8 @@ struct EngineState {
     health_detail: Option<String>,
     workers_running: usize,
     workers_done: usize,
+    /// Last policy a worker served a record from (round-robin fairness in `pop_next`).
+    last_served_policy: Option<String>,
 }
 
 struct PolicyRuntime {
@@ -202,6 +204,7 @@ impl MirrorEngine {
                 health_detail: None,
                 workers_running: config.max_workers,
                 workers_done: 0,
+                last_served_policy: None,
             }),
             config,
             factory,
@@ -313,7 +316,14 @@ impl MirrorEngine {
                 .min(self.inner.config.max_record_bytes as usize);
             let estimated =
                 emitted as u64 + (RECORD_HEADER_BYTES + RECORD_RETAINED_OVERHEAD) as u64;
-            if state.global_queue_bytes.saturating_add(estimated)
+            // The byte budget charges queued **and** in-flight weight: a record popped by a worker
+            // is no longer in any queue but still occupies engine memory until its sink write
+            // completes. Charging only the queues would admit up to `max_workers × max_record_bytes`
+            // extra per active worker (plan 2026-12-12 `mirror_inflight_is_charged`).
+            if state
+                .global_queue_bytes
+                .saturating_add(state.in_flight_bytes)
+                .saturating_add(estimated)
                 > self.inner.config.global_queue_bytes
             {
                 // Admission drop: no record was serialized, so report the payload bytes we
@@ -349,7 +359,10 @@ impl MirrorEngine {
                 dropped.get_or_insert(DropReason::QueueFull);
                 continue;
             }
-            if state.global_queue_bytes.saturating_add(record_bytes)
+            if state
+                .global_queue_bytes
+                .saturating_add(state.in_flight_bytes)
+                .saturating_add(record_bytes)
                 > self.inner.config.global_queue_bytes
             {
                 runtime.counters.record_dropped(1, wire_bytes);
@@ -828,7 +841,21 @@ fn recompute_health(state: &EngineState) -> MirrorHealth {
 }
 
 fn pop_next(state: &mut EngineState) -> Option<(Arc<PolicyRuntime>, Arc<MirrorRecord>, u64)> {
-    for runtime in state.policies.values() {
+    // Fair progress across policies: a plain BTreeMap in-order scan lets the first non-empty
+    // policy starve every other one (losses count as drops on the starved queues). Round-robin
+    // starting *after* the policy served last keeps every queue's drain bounded by the number of
+    // active policies; per-policy order stays FIFO.
+    let ids: Vec<&String> = state.policies.keys().collect();
+    let start = match &state.last_served_policy {
+        Some(last) => match ids.iter().position(|id| *id == last) {
+            Some(position) => (position + 1) % ids.len(),
+            None => 0,
+        },
+        None => 0,
+    };
+    for offset in 0..ids.len() {
+        let id = ids[(start + offset) % ids.len()];
+        let runtime = &state.policies[id];
         if !runtime.enabled {
             continue;
         }
@@ -838,6 +865,7 @@ fn pop_next(state: &mut EngineState) -> Option<(Arc<PolicyRuntime>, Arc<MirrorRe
             state.global_queue_bytes = state.global_queue_bytes.saturating_sub(bytes);
             state.in_flight_records = state.in_flight_records.saturating_add(1);
             state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
+            state.last_served_policy = Some((*id).clone());
             return Some((Arc::clone(runtime), record, bytes));
         }
     }
@@ -1654,5 +1682,160 @@ mod tests {
         assert_eq!(status.desired_revision, 0);
         assert_eq!(status.health, MirrorHealth::Degraded);
         assert!(status.last_error.is_some());
+    }
+
+    /// The global byte budget charges in-flight weight too: a record popped by a (blocked) worker
+    /// still occupies engine memory, so the budget must not silently allow up to
+    /// `max_workers × max_record_bytes` extra admission (plan 2026-12-12 `mirror_inflight_is_charged`).
+    #[test]
+    fn mirror_inflight_is_charged() {
+        let temp = TempDir::new();
+        let factory = FakeSinkFactory::default();
+        let clock = Arc::new(ManualClock::new(1_000));
+        let mut config = engine_config(temp.path());
+        config.max_workers = 1;
+        config.global_queue_bytes = 65_536;
+        let engine = MirrorEngine::new(config, Arc::new(factory.clone()), clock.clone()).unwrap();
+        let mut policy = test_policy_with(
+            "p1",
+            "d1",
+            true,
+            MirrorCaptureLevel::FullFrame,
+            MirrorRedaction::CapturedPrefix { max_bytes: 65_535 },
+        );
+        // A >preview captured prefix requires the Core-audited raw approval; this is a Guard-side
+        // test fixture, so set the flag directly.
+        policy.raw_content_approved = true;
+        // The policy's own queue budget must fit the (deliberately tiny) global Guard budget.
+        policy.spec.limits.queue_bytes = 65_536;
+        let outcome = apply_archive(&engine, 1, policy);
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { .. }),
+            "policy must apply, got {outcome:?}"
+        );
+        let sink = factory.sink("p1");
+        sink.block();
+
+        // A large payload so one record approaches the whole 64 KiB budget.
+        let payload = vec![0x41u8; 60_000];
+        let first = engine.try_enqueue(test_observation("svc", 1, &payload));
+        let EnqueueOutcome::Queued {
+            record_bytes: first_bytes,
+            ..
+        } = first
+        else {
+            panic!("the first record must be admitted, got {first:?}");
+        };
+        // Two such records cannot fit the 64 KiB budget: admitting a second while the first is
+        // in flight would exceed the budget by nearly one whole record.
+        assert!(
+            2 * first_bytes > 65_536,
+            "fixture must overshoot (got {first_bytes})"
+        );
+
+        // Wait until the worker has popped the record out of the queue (blocked in its sink
+        // write): the queue gauge drops to zero while the weight is still in flight.
+        assert!(
+            wait_for_status(&engine, |status| status.queued_bytes == 0
+                && status.queued_records == 0),
+            "worker never popped the record"
+        );
+
+        // Without in-flight charging this second record is admitted (queue gauge is 0), overshooting
+        // the budget by nearly one whole record.
+        let second = engine.try_enqueue(test_observation("svc", 2, &payload));
+        assert_eq!(
+            second,
+            EnqueueOutcome::Dropped(DropReason::ByteBudget),
+            "in-flight bytes must be charged against the global byte budget"
+        );
+
+        sink.unblock();
+        assert!(engine.shutdown(Duration::from_secs(1)).drained);
+    }
+
+    /// Round-robin drain across policies: with several enabled policies holding queued records,
+    /// `pop_next` must not let the first (lexicographically smallest) policy starve the others.
+    #[test]
+    fn pop_next_is_fair_across_policies() {
+        use crate::capture::mirroring::record::tests_support::test_record;
+        let mut state = EngineState {
+            desired_revision: 1,
+            applied_revision: 1,
+            policies: BTreeMap::new(),
+            global_queue_records: 0,
+            global_queue_bytes: 0,
+            in_flight_records: 0,
+            in_flight_bytes: 0,
+            shutting_down: false,
+            shutdown_started: false,
+            health: MirrorHealth::Healthy,
+            health_detail: None,
+            workers_running: 0,
+            workers_done: 0,
+            last_served_policy: None,
+        };
+        let policy_a = test_policy("pa", "d1", true);
+        let policy_b = test_policy("pb", "d1", true);
+        let runtime_a = Arc::new(PolicyRuntime::new(policy_a, None, 64, 1_000));
+        let runtime_b = Arc::new(PolicyRuntime::new(policy_b, None, 64, 1_000));
+        state.policies.insert("pa".into(), Arc::clone(&runtime_a));
+        state.policies.insert("pb".into(), Arc::clone(&runtime_b));
+        for id in 0..4 {
+            runtime_a
+                .queue
+                .try_push(Arc::new(test_record(id, b"x")))
+                .unwrap();
+            runtime_b
+                .queue
+                .try_push(Arc::new(test_record(id, b"x")))
+                .unwrap();
+        }
+        let mut served = Vec::new();
+        while let Some((runtime, _record, _bytes)) = pop_next(&mut state) {
+            served.push(runtime.policy.id.clone());
+        }
+        // Strict round-robin: each of the 8 pops alternates between the two policies.
+        assert_eq!(served.len(), 8);
+        for pair in served.chunks(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "pops must alternate between policies: {served:?}"
+            );
+        }
+        assert_eq!(state.global_queue_records, 0);
+        assert_eq!(state.global_queue_bytes, 0);
+        assert_eq!(state.in_flight_records, 8);
+    }
+
+    /// A stale (or equal) revision must be rejected before any sink construction: applying an old
+    /// snapshot has no disk effect (no new sinks, no archive files created) and no state change
+    /// (plan 2026-12-12 `stale_apply_has_no_disk_effect`).
+    #[test]
+    fn stale_apply_has_no_disk_effect() {
+        let temp = TempDir::new();
+        let (engine, factory, _clock) = make_engine(&temp);
+        let policy = test_policy("p1", "d1", true);
+        assert!(matches!(
+            apply_archive(&engine, 2, policy.clone()),
+            ApplyOutcome::Applied { revision: 2, .. }
+        ));
+        let sinks_created = |factory: &FakeSinkFactory| factory.sink("p1").record_count();
+        let created_before = sinks_created(&factory);
+        // A lower revision is stale; an equal revision with different content is a no-op.
+        assert!(matches!(
+            apply_archive(&engine, 1, policy.clone()),
+            ApplyOutcome::Stale { revision: 1, .. }
+        ));
+        assert!(matches!(
+            apply_archive(&engine, 2, policy),
+            ApplyOutcome::Unchanged { revision: 2 }
+        ));
+        // No disk effect: no additional sinks were built for the stale snapshots.
+        assert_eq!(sinks_created(&factory), created_before);
+        let status = engine.status();
+        assert_eq!(status.applied_revision, 2);
+        assert_eq!(status.forwarded_records, 0);
+        assert!(engine.shutdown(Duration::from_millis(500)).drained);
     }
 }

@@ -24,6 +24,7 @@ fn inline_scope() -> InlineScope {
         transport: Transport::Tcp,
         local: "10.213.77.1".parse().unwrap(),
         ports: vec![21080],
+        on_unavailable: Default::default(),
     }
 }
 
@@ -42,6 +43,9 @@ fn scope_service(mode: InspectionMode) -> ScopeService {
         local_address: "10.213.77.1".parse().unwrap(),
         ports: vec![21080],
         inspection_mode: mode,
+        on_unavailable: Default::default(),
+        decoder: None,
+        relay: None,
     }
 }
 
@@ -92,6 +96,8 @@ fn compile_rules(rules: Vec<Rule>) -> Arc<hydra_filter_engine::CompiledSnapshot>
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     };
     Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
@@ -479,6 +485,8 @@ fn h_inline_service_refuses_drop_connection_rule() {
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     };
     let compiled = hydra_filter_engine::CompiledSnapshot::compile(
         RuleSnapshot {
@@ -685,6 +693,8 @@ fn udp_engine_with(
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     };
     let compiled = Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
@@ -700,6 +710,7 @@ fn udp_engine_with(
             transport: Transport::Udp,
             local: "10.58.57.1".parse().unwrap(),
             ports: vec![49422, 49423],
+            on_unavailable: Default::default(),
         }],
         InlineEngineConfig::from_config(&inline_config()),
     );
@@ -846,6 +857,8 @@ fn udp6_engine(local: &str) -> InlineEngine {
         protocol_id: "raw".into(),
         enabled: true,
         retain_history: true,
+        framing: None,
+        relay: None,
     };
     let compiled = Arc::new(
         hydra_filter_engine::CompiledSnapshot::compile(snapshot, &[service])
@@ -861,6 +874,7 @@ fn udp6_engine(local: &str) -> InlineEngine {
             transport: Transport::Udp,
             local: local.parse().unwrap(),
             ports: vec![49422, 49423],
+            on_unavailable: Default::default(),
         }],
         InlineEngineConfig::from_config(&inline_config()),
     )
@@ -873,6 +887,7 @@ fn ipv6_scope_renders_ip6_payload_selectors_in_both_chains() {
         transport: Transport::Udp,
         local: "fd00::10".parse().unwrap(),
         ports: vec![49422, 49423],
+        on_unavailable: Default::default(),
     }];
     let plan = SelectorPlan::build(&scopes, 100, "inst6");
     let batch = plan_batch(&plan);
@@ -1549,4 +1564,326 @@ fn stream_window_python_rule_is_not_packet_decided() {
         coordinator.stats().to_maps().1.get("py-stream:no_pool"),
         None
     );
+}
+
+// --- Task 2 remediation regressions (report findings 1, 13/116, 117; R22–24) ---
+
+/// A UDP drop rule carrying the datagram action (the finding-1 shape: the
+/// rule compiles and Core acknowledges it, but the packet path must honour
+/// it instead of folding it into an accept).
+fn datagram_rule() -> Rule {
+    let mut rule = udp_rule();
+    rule.id = "drop-datagram".into();
+    rule.action = hydra_domain::Action::DropDatagram;
+    rule
+}
+
+#[test]
+fn udp_drop_datagram_is_terminal() {
+    let mut engine = udp_engine_with(vec![datagram_rule()]).0;
+    let payload = b"py DROPMARKER555\n";
+    let packet = QueuedPacket {
+        ticket: 1,
+        queue_num: 100,
+        skb: udp_skb("10.58.57.1", 34567, 49422, payload),
+        original_len: (20 + 8 + payload.len()) as u32,
+        gso: false,
+    };
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["accepted"], 0);
+}
+
+#[test]
+fn drop_datagram_never_compiles_for_a_tcp_service() {
+    // No TCP downgrade: a datagram drop cannot be enforced on TCP, so the
+    // compile refuses the rule instead of the packet path silently
+    // downgrading it to an accept.
+    let mut rule = datagram_rule();
+    rule.inspection = None;
+    let compiled = hydra_filter_engine::CompiledSnapshot::compile(
+        RuleSnapshot {
+            revision: 1,
+            rules: vec![rule],
+        },
+        &[tcp_inline_service()],
+    );
+    let error = compiled.expect_err("drop_datagram must be refused for TCP");
+    assert!(
+        error.0.contains("drop_datagram requires UDP"),
+        "{}",
+        error.0
+    );
+}
+
+/// A TCP inline service for compile-refusal tests.
+fn tcp_inline_service() -> hydra_domain::Service {
+    hydra_domain::Service {
+        backend: Backend::Guard(GuardBackend {
+            interfaces: vec!["lab0".into()],
+            local_addresses: vec!["10.213.77.1".parse().unwrap()],
+            service_ports: vec![21080],
+            inspection_mode: Some(InspectionMode::Inline),
+            on_unavailable: Default::default(),
+        }),
+        id: "svc".into(),
+        transport: hydra_domain::Transport::Tcp,
+        protocol_id: "raw".into(),
+        enabled: true,
+        retain_history: true,
+        framing: None,
+        relay: None,
+    }
+}
+
+#[test]
+fn incomplete_python_respects_direction() {
+    // A client-to-server-only python rule with on_incomplete=deny decides
+    // truncated datagrams in its own direction (finding: the incomplete
+    // fallback ignored python rules entirely) and never a reply-direction
+    // datagram.
+    let mut rule = python_rule_variant(
+        "py-c2s",
+        Mode::Enforce,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Allow, // on_error: keep the incomplete path isolated
+        None,
+        InspectionScope::PacketPayload,
+        InspectionDirection::ClientToServer,
+    );
+    rule.inspection.as_mut().unwrap().on_incomplete = InspectionFallback::Deny;
+    let (mut engine, coordinator) = udp_engine_with(vec![rule]);
+    let payload = b"truncated datagram";
+    let truncated = |ticket: u32, queue_num: u16| QueuedPacket {
+        ticket,
+        queue_num,
+        skb: udp_skb("10.58.57.1", 34567, 49422, payload),
+        original_len: (20 + 8 + payload.len()) as u32 + 512,
+        gso: false,
+    };
+    // Client-to-server on the primary queue: the rule's incomplete deny holds.
+    assert_eq!(
+        engine.process_packet(truncated(1, 100)),
+        InlineVerdict::Drop
+    );
+    // Server-to-client on the reply queue: the rule's direction excludes it.
+    assert_eq!(
+        engine.process_packet(truncated(2, 101)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["incomplete_deny"], 1);
+    assert_eq!(counters["incomplete_allow"], 1);
+    assert_eq!(counters["dropped"], 1);
+    // The incomplete path decided: no checker was consulted.
+    assert_eq!(coordinator.stats().to_maps().1.len(), 0);
+}
+
+#[test]
+fn unknown_allow_does_not_shadow_a_lower_priority_rule() {
+    // Report finding: the first Unknown with an allow disposition was
+    // terminal, so a higher-priority broken rule shadowed every lower rule.
+    // Unknown(allow) must record and continue; the lower rule's deny then
+    // decides the packet.
+    let high = python_rule(
+        "py-high",
+        100,
+        hydra_domain::Action::Alert,
+        InspectionFallback::Allow,
+    );
+    let low = python_rule(
+        "py-low",
+        50,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Deny,
+    );
+    let (mut engine, coordinator) = py_engine_no_pool(vec![high, low]);
+    assert_eq!(engine.process_packet(marker_packet(1)), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_allow"], 1);
+    assert_eq!(counters["checker_fail_deny"], 1);
+    let (_, unknown) = coordinator.stats().to_maps();
+    assert_eq!(unknown.get("py-high:no_pool"), Some(&1));
+    assert_eq!(unknown.get("py-low:no_pool"), Some(&1));
+}
+
+#[test]
+fn unknown_still_yields_the_first_real_match() {
+    // Continuation must not lose the lower rule's own decision: with the
+    // higher rule unknown-allow and the lower rule matching (its program is
+    // provisioned), the lower match is terminal.
+    if !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        eprintln!("Skipping: sandbox unavailable.");
+        return;
+    }
+    let high = python_rule(
+        "py-absent",
+        100,
+        hydra_domain::Action::Alert,
+        InspectionFallback::Allow,
+    );
+    let low = python_rule(
+        "py-present",
+        50,
+        hydra_domain::Action::DropPacket,
+        InspectionFallback::Allow,
+    );
+    // Only the lower rule's program is provisioned; the higher rule's file is
+    // deliberately absent, so its check is a counted unknown.
+    let root = std::env::temp_dir().join(format!("hydra-inline-py-{}", uuid::Uuid::new_v4()));
+    crate::inspection::python::prepare_program_root(&root).unwrap();
+    std::fs::write(root.join("py-present.py"), flag_program()).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let coordinator = Arc::new(crate::inspection::rules::RuleCoordinator::new());
+    let pool = Arc::new(
+        crate::inspection::python::PythonPool::new(crate::inspection::python::PythonPoolConfig {
+            program_root: root.clone(),
+            deadline_ms: 500,
+        })
+        .unwrap(),
+    );
+    runtime.block_on(async {
+        coordinator.set_python_pool(pool);
+    });
+    coordinator.apply_for_test(compile_rules(vec![high, low]));
+    let mut engine = InlineEngine::new(
+        Box::new(FakeBackend::new()),
+        Some(Arc::clone(&coordinator)),
+        vec![inline_scope()],
+        InlineEngineConfig::from_config(&inline_config()),
+    );
+    let (release, keeper) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = keeper.recv();
+            })
+            .await;
+        });
+    });
+    assert_eq!(engine.process_packet(marker_packet(1)), InlineVerdict::Drop);
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["checker_fail_allow"], 1);
+    assert_eq!(coordinator.stats().to_maps().0.get("py-present"), Some(&1));
+    drop(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// --- packet.size rule evaluation (Task 11, rule-evaluation scope) ---
+
+#[test]
+fn original_packet_size_survives_truncation() {
+    // packet.size is the pre-truncation wire length from the kernel, not the
+    // copied window: a rule over it decides on the true size, and a packet on
+    // the other side of the bound in the same flow does not match.
+    let size_rule = Rule {
+        id: "size-small".into(),
+        service_id: "svc".into(),
+        additional_service_ids: vec![],
+        name: "size".into(),
+        description: String::new(),
+        enabled: true,
+        mode: Mode::Enforce,
+        priority: 1,
+        expression: Expression::Predicate {
+            field: "packet.size".into(),
+            op: Comparison::Lt,
+            value: FieldValue::Uint(100),
+        },
+        action: hydra_domain::Action::DropPacket,
+        backend: "userspace".into(),
+        expires_at_ms: None,
+        filter_type: Default::default(),
+        inspection: None, // legacy packet-local field semantics
+    };
+    let mut engine = udp_engine_with(vec![size_rule]).0;
+    let payload = b"datagram payload";
+    let skb = udp_skb("10.58.57.1", 34567, 49422, payload);
+    let full_len = skb.len() as u32;
+    let packet = |ticket: u32, original_len: u32, skb: &[u8]| QueuedPacket {
+        ticket,
+        queue_num: 100,
+        skb: skb.to_vec(),
+        original_len,
+        gso: false,
+    };
+    // Complete datagram of 44 wire bytes: the bound fires on the true size.
+    assert_eq!(
+        engine.process_packet(packet(1, full_len, &skb)),
+        InlineVerdict::Drop
+    );
+    // A larger datagram on the other side of the bound must not match.
+    let big = udp_skb("10.58.57.1", 34567, 49422, &[b'x'; 200]);
+    assert_eq!(
+        engine.process_packet(packet(2, big.len() as u32, &big)),
+        InlineVerdict::Accept
+    );
+    // A truncated copy of a small datagram: the size field stays the true
+    // wire length, but bytes were never fully inspected, so the completeness
+    // contract decides (allow here), never a size verdict over missing bytes.
+    let cut = &skb[..skb.len() - 4];
+    assert_eq!(
+        engine.process_packet(packet(3, full_len, cut)),
+        InlineVerdict::Accept
+    );
+    let counters = engine.counters().snapshot();
+    assert_eq!(counters["dropped"], 1);
+    assert_eq!(counters["accepted"], 2);
+    assert_eq!(counters["incomplete_allow"], 1);
+}
+
+// --- packet bound regressions (report: padded IP data in raw.bytes) ---
+
+#[test]
+fn queue_parser_ignores_ip_padding() {
+    // Ethernet padding trailers beyond the IP total length never belong to
+    // raw.bytes: a literal or size rule over the payload must not see them.
+    let packet = tcp_packet(b"payload!", false, true);
+    let mut skb = packet.skb.clone();
+    skb.extend_from_slice(b"PADDINGPADDING");
+    let envelope = parse_envelope(&skb).unwrap();
+    assert_eq!(envelope.payload_bytes(), b"payload!");
+    assert!(!envelope.incomplete);
+}
+
+#[test]
+fn queue_parser_ignores_udp_padding() {
+    let mut skb = udp_skb("10.58.57.1", 34567, 49422, b"datagram");
+    skb.extend_from_slice(b"PADPAD");
+    let envelope = parse_envelope(&skb).unwrap();
+    assert_eq!(envelope.payload_bytes(), b"datagram");
+}
+
+#[test]
+fn queue_parser_marks_ip_length_truncation_incomplete() {
+    // skb shorter than the IP header's claimed total length: bytes were
+    // never inspected, so the envelope must be typed incomplete instead of
+    // presenting a clean payload.
+    let packet = tcp_packet(b"payload!", false, true);
+    let skb = &packet.skb[..packet.skb.len() - 3];
+    let envelope = parse_envelope(skb).unwrap();
+    assert!(envelope.incomplete);
+}
+
+#[test]
+fn queue_parser_marks_udp_length_truncation_incomplete() {
+    let skb = {
+        let mut skb = udp_skb("10.58.57.1", 34567, 49422, b"datagram");
+        // UDP header starts after the 20-byte IP header; its length field
+        // (bytes 24..26) claims 72 bytes: 8 header + 64 payload.
+        let claimed = 8 + 64;
+        skb[24] = (claimed >> 8) as u8;
+        skb[25] = (claimed & 0xff) as u8;
+        skb
+    };
+    let envelope = parse_envelope(&skb).unwrap();
+    assert!(envelope.incomplete);
 }

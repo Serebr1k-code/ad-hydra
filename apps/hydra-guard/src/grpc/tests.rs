@@ -41,6 +41,7 @@ fn rpc() -> Rpc {
         )),
         shutdown: CancellationToken::new(),
         telemetry: Arc::new(Semaphore::new(1)),
+        relay: None,
         spool: None,
         spool_path: None,
         pipeline: None,
@@ -141,6 +142,7 @@ fn guard_service(revision: u64) -> v1::ApplyServiceSnapshotRequest {
         revision,
         actor: Some(actor()),
         request_id: "apply-1".into(),
+        flag_pattern: String::new(),
         services: vec![v1::ServiceConfig {
             id: "svc".into(),
             transport: v1::Transport::Tcp as i32,
@@ -593,6 +595,7 @@ async fn apply_snapshot_starts_capture_and_a_record_reaches_the_spool() {
         actor: Some(actor()),
         request_id: "apply-empty".into(),
         services: Vec::new(),
+        flag_pattern: String::new(),
     };
     let result = rpc
         .apply_service_snapshot(tonic::Request::new(empty))
@@ -625,7 +628,10 @@ async fn userspace_drain_loss_is_surfaced_in_status() {
             interface: "lab0".into(),
             local_address: "10.213.77.1".parse().unwrap(),
             ports: vec![21080],
+            on_unavailable: Default::default(),
             inspection_mode: hydra_domain::InspectionMode::Observe,
+            decoder: None,
+            relay: None,
         }],
     }
     .index(&std::collections::HashMap::from([(
@@ -717,6 +723,7 @@ async fn apply_captures_again_after_a_detach() {
         actor: Some(actor()),
         request_id: "detach".into(),
         services: Vec::new(),
+        flag_pattern: String::new(),
     };
     let detached = rpc
         .apply_service_snapshot(tonic::Request::new(empty))

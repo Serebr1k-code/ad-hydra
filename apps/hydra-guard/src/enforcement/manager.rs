@@ -14,6 +14,9 @@ pub struct ApplyOutcome {
     pub error: Option<KernelError>,
     pub rolled_back: bool,
     pub degraded: bool,
+    /// True when a live attachment was dropped for a new/failed plan: the TCX
+    /// links went down, so observation had a gap regardless of the outcome.
+    pub replaced: bool,
 }
 
 impl ApplyOutcome {
@@ -24,6 +27,7 @@ impl ApplyOutcome {
             error: None,
             rolled_back: false,
             degraded: false,
+            replaced: false,
         }
     }
 
@@ -34,6 +38,7 @@ impl ApplyOutcome {
             error: Some(error),
             rolled_back,
             degraded: false,
+            replaced: false,
         }
     }
 }
@@ -79,7 +84,12 @@ impl AttachmentManager {
     pub fn kernel_status(&self) -> KernelStatus {
         let mut status = self.kernel.status();
         status.attachment = self.attachment.as_ref().map(|attachment| attachment.info());
-        status.cleanup_verified = false;
+        // The backend stays the source of truth for `cleanup_verified`: a
+        // measured SIGKILL result must never be overwritten here (a failed
+        // cleanup can never be reported verified by manager bookkeeping).
+        // `scope_published` is the manager's activation fact: a plan is
+        // applied and the attachment owning the links is live.
+        status.scope_published = self.applied.is_some() && self.attachment.is_some();
         status
     }
 
@@ -118,9 +128,11 @@ impl AttachmentManager {
         let previous = self.applied.clone();
         // TCX links are per hook; replacing a scope means replacing the links so
         // the old scope cannot keep observing. Dropping is the only detach path.
+        let replaced = self.attachment.is_some();
         self.attachment.take();
         if let Err(error) = self.kernel.apply_scope(&plan) {
-            return self.rollback(previous, error);
+            let outcome = self.rollback(previous, error);
+            return Self::with_replaced(outcome, replaced);
         }
         match self.kernel.attach(&plan) {
             Ok(attachment) => {
@@ -129,10 +141,16 @@ impl AttachmentManager {
                 self.last_good = Some(plan.clone());
                 self.degraded = false;
                 self.last_error = None;
-                ApplyOutcome::success(plan)
+                Self::with_replaced(ApplyOutcome::success(plan), replaced)
             }
-            Err(error) => self.rollback(previous, error),
+            Err(error) => Self::with_replaced(self.rollback(previous, error), replaced),
         }
+    }
+
+    /// Preserve the link-replacement fact through rollback bookkeeping.
+    fn with_replaced(mut outcome: ApplyOutcome, replaced: bool) -> ApplyOutcome {
+        outcome.replaced = outcome.replaced || replaced;
+        outcome
     }
 
     /// Restore a last-known-good plan at startup. This is a normal apply with no
@@ -171,6 +189,7 @@ impl AttachmentManager {
                 )),
                 rolled_back: false,
                 degraded: true,
+                replaced: false,
             };
         }
         match self.kernel.attach(&previous) {
@@ -199,6 +218,7 @@ impl AttachmentManager {
                     )),
                     rolled_back: false,
                     degraded: true,
+                    replaced: false,
                 }
             }
         }
@@ -280,6 +300,8 @@ mod tests {
                 tcx_probe: true,
                 cleanup_verified: false,
                 attachment: None,
+                scope_published: false,
+                capture_bytes: None,
                 detail: "fake".into(),
             }
         }

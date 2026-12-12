@@ -31,6 +31,61 @@ pub struct PersistedScopeService {
     /// Absent in pre-inline state files; those were all observe.
     #[serde(default)]
     pub inspection_mode: String,
+    /// The operator-selected fail policy ("allow"/"deny"), so a restored
+    /// deny-inline service keeps its policy after a restart. Absent in
+    /// pre-policy state files; those were all allow.
+    #[serde(default)]
+    pub on_unavailable: String,
+    /// The decoder profile this service declares. Absent in pre-decoder state
+    /// files; those were all `raw`, and `raw` carries no spec at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<hydra_domain::DecoderSpec>,
+    /// Additive (relay, 2026-12-13): the operator-named relay destination for
+    /// this service. Absent in pre-relay state files; those were all
+    /// capture-in-place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<PersistedRelayTarget>,
+}
+
+/// Last-known-good relay destination for one service. Guard persists only what
+/// it needs to restore its listeners on restart; Core remains the source of the
+/// configuration.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedRelayTarget {
+    pub host: String,
+    pub port: u16,
+    /// "none" | "responses" | "both".
+    pub substitute: String,
+}
+
+impl PersistedRelayTarget {
+    fn from_relay(relay: &hydra_domain::RelayConfig) -> Self {
+        Self {
+            host: relay.host.clone(),
+            port: relay.port,
+            substitute: match relay.substitute {
+                hydra_domain::RelaySubstitution::None => "none",
+                hydra_domain::RelaySubstitution::Responses => "responses",
+                hydra_domain::RelaySubstitution::Both => "both",
+            }
+            .into(),
+        }
+    }
+
+    fn to_relay(&self) -> Result<hydra_domain::RelayConfig, String> {
+        let substitute = match self.substitute.as_str() {
+            "none" => hydra_domain::RelaySubstitution::None,
+            "responses" => hydra_domain::RelaySubstitution::Responses,
+            "both" => hydra_domain::RelaySubstitution::Both,
+            other => return Err(format!("unknown persisted relay substitution {other:?}")),
+        };
+        Ok(hydra_domain::RelayConfig {
+            host: self.host.clone(),
+            port: self.port,
+            substitute,
+        })
+    }
 }
 
 /// Snapshot of what Guard believes it last applied. `applied_revision = 0`
@@ -49,6 +104,12 @@ pub struct Persisted {
     /// mirror snapshot has been applied on this Guard yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<PersistedMirror>,
+    /// Additive (relay, 2026-12-13): the flag pattern Guard last applied for
+    /// its relay substitution. Empty in pre-relay state files (no pattern);
+    /// relay listeners then restore without substitution until Core sends the
+    /// next snapshot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flag_pattern: String,
 }
 
 /// Last-known-good mirror state. Guard persists only what it needs to report the
@@ -84,6 +145,10 @@ impl Persisted {
             self.last_good.len() <= 128,
             "persisted scope exceeds 128 services"
         );
+        ensure!(
+            self.flag_pattern.len() <= 4096,
+            "persisted flag pattern too large"
+        );
         for service in &self.last_good {
             ensure!(
                 !service.service_id.is_empty()
@@ -93,6 +158,17 @@ impl Persisted {
                     && !service.local_address.is_empty(),
                 "invalid persisted scope service"
             );
+            if let Some(relay) = &service.relay {
+                relay
+                    .to_relay()
+                    .and_then(|relay| relay.validate())
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "invalid persisted relay target for {}: {error}",
+                            service.service_id
+                        )
+                    })?;
+            }
         }
         Ok(())
     }
@@ -113,11 +189,19 @@ impl Persisted {
                     local_address: service.local_address.to_string(),
                     ports: service.ports.clone(),
                     inspection_mode: service.inspection_mode.as_str().into(),
+                    on_unavailable: match service.on_unavailable {
+                        hydra_domain::UnavailablePolicy::Allow => "allow",
+                        hydra_domain::UnavailablePolicy::Deny => "deny",
+                    }
+                    .into(),
+                    decoder: service.decoder.clone(),
+                    relay: service.relay.as_ref().map(PersistedRelayTarget::from_relay),
                 })
                 .collect(),
             kernel_available: false,
             cleanup_verified: false,
             mirror: None,
+            flag_pattern: String::new(),
         }
     }
 
@@ -142,6 +226,26 @@ impl Persisted {
                 local_address: address,
                 ports: service.ports.clone(),
                 inspection_mode: parse_persisted_mode(&service.inspection_mode)?,
+                on_unavailable: match service.on_unavailable.as_str() {
+                    "" | "allow" => hydra_domain::UnavailablePolicy::Allow,
+                    "deny" => hydra_domain::UnavailablePolicy::Deny,
+                    other => return Err(format!("unknown persisted unavailable policy {other:?}")),
+                },
+                decoder: service.decoder.clone(),
+                relay: match &service.relay {
+                    Some(target) => Some(
+                        target
+                            .to_relay()
+                            .and_then(|relay| relay.validate().map(|_| relay))
+                            .map_err(|error| {
+                                format!(
+                                    "invalid persisted relay target for {}: {error}",
+                                    service.service_id
+                                )
+                            })?,
+                    ),
+                    None => None,
+                },
             });
         }
         Ok(ScopePlan { services })
@@ -257,7 +361,10 @@ mod tests {
                 interface: "lab0".into(),
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![21080],
+                on_unavailable: Default::default(),
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                decoder: None,
+                relay: None,
             }],
         }
     }
@@ -268,6 +375,50 @@ mod tests {
         assert_eq!(persisted.applied_revision, 7);
         assert_eq!(persisted.to_plan().unwrap(), plan());
         assert!(!persisted.cleanup_verified);
+    }
+
+    /// RED (task 12): a decoder spec survives persistence, and a pre-decoder
+    /// state file (no `decoder` field) still loads as the raw pass-through.
+    #[test]
+    fn decoder_specs_persist_and_legacy_state_files_still_load() {
+        let mut plan = plan();
+        plan.services[0].decoder = Some(hydra_domain::DecoderSpec {
+            id: "length_prefix".into(),
+            framing: Some(hydra_domain::FramingProfile {
+                framing: hydra_domain::Framing::LengthPrefix {
+                    offset: 0,
+                    width: 2,
+                    little_endian: true,
+                    includes_header: false,
+                },
+                max_frame: 4096,
+            }),
+        });
+        let persisted = Persisted::from_plan("instance-a", &plan, 7);
+        let decoded: Persisted =
+            serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+        assert_eq!(decoded.to_plan().unwrap(), plan);
+        // Legacy file shape: no `decoder` field anywhere, still loads.
+        let legacy: Persisted = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "instance_id": "instance-a",
+            "desired_revision": 2,
+            "applied_revision": 2,
+            "last_good": [{
+                "service_id": "svc",
+                "transport": "tcp",
+                "interface": "lab0",
+                "local_address": "10.213.77.1",
+                "ports": [21080],
+                "inspection_mode": "observe",
+                "on_unavailable": "allow"
+            }],
+            "kernel_available": true,
+            "cleanup_verified": true
+        }))
+        .unwrap();
+        let restored = legacy.to_plan().unwrap();
+        assert_eq!(restored.services[0].decoder, None);
     }
 
     #[test]
@@ -285,6 +436,9 @@ mod tests {
             local_address: "10.213.77.1".into(),
             ports: vec![1],
             inspection_mode: String::new(),
+            on_unavailable: String::new(),
+            decoder: None,
+            relay: None,
         }];
         assert!(persisted.validate().is_ok());
         assert!(persisted.to_plan().is_err());

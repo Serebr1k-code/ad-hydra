@@ -356,6 +356,10 @@ pub(crate) mod fake {
         pub removed: usize,
         pub unavailable: bool,
         pub queued: std::collections::VecDeque<QueuedPacket>,
+        /// Fail the next N `install_selectors` calls (then succeed again).
+        pub fail_installs: usize,
+        /// Fail the next N `verdict` calls (then succeed again).
+        pub fail_verdicts: usize,
     }
 
     /// Shared handle so tests can drive the fake while the engine owns it.
@@ -400,13 +404,18 @@ pub(crate) mod fake {
 
         fn install_selectors(&mut self, plan: &SelectorPlan) -> Result<QueueFacts, InlineError> {
             self.gate()?;
-            let facts = self.probe()?;
-            self.state
-                .lock()
-                .unwrap()
-                .installed_plans
-                .push(plan.clone());
-            Ok(facts)
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.fail_installs > 0 {
+                    state.fail_installs -= 1;
+                    return Err(InlineError::new(
+                        "install_failed",
+                        "fake install failure (injected)",
+                    ));
+                }
+                state.installed_plans.push(plan.clone());
+            }
+            self.probe()
         }
 
         fn recv(&mut self) -> Result<Option<QueuedPacket>, InlineError> {
@@ -417,7 +426,15 @@ pub(crate) mod fake {
 
         fn verdict(&mut self, ticket: u32, verdict: InlineVerdict) -> Result<(), InlineError> {
             self.gate()?;
-            self.state.lock().unwrap().verdicts.push((ticket, verdict));
+            let mut state = self.state.lock().unwrap();
+            if state.fail_verdicts > 0 {
+                state.fail_verdicts -= 1;
+                return Err(InlineError::new(
+                    "verdict_failed",
+                    "fake verdict failure (injected)",
+                ));
+            }
+            state.verdicts.push((ticket, verdict));
             Ok(())
         }
 

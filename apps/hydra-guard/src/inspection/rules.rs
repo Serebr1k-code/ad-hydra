@@ -40,6 +40,10 @@ impl HitRecord {
 /// The compiled snapshot Guard is currently evaluating, with its revision.
 pub struct RuleCoordinator {
     current: Mutex<Option<(u64, Arc<CompiledSnapshot>)>>,
+    /// Canonical rules content of the applied snapshot. A same-revision
+    /// request is an idempotent retry only when this matches; anything else
+    /// is a stale snapshot and is refused, never silently accepted.
+    fingerprint: Mutex<Option<Vec<u8>>>,
     stats: Arc<RuleStats>,
     /// Bumped on every applied snapshot; python check tasks compare against
     /// it before recording so a replaced snapshot never receives stale counts.
@@ -54,6 +58,7 @@ impl RuleCoordinator {
     pub fn new() -> Self {
         Self {
             current: Mutex::new(None),
+            fingerprint: Mutex::new(None),
             stats: Arc::new(RuleStats::default()),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             python: std::sync::Mutex::new(None),
@@ -87,8 +92,11 @@ impl RuleCoordinator {
         *current = Some((1, snapshot));
     }
 
-    /// Compile and atomically publish a new snapshot. Idempotent: the same
-    /// revision applied twice is accepted without recompiling.
+    /// Compile and atomically publish a new snapshot. A retry of the exact
+    /// applied revision (identical rules) is accepted without recompiling;
+    /// an older revision, or a different ruleset under the applied revision,
+    /// is refused as stale — the applied state is never silently replaced or
+    /// rolled back (report finding on rules.rs:101, recommendation R22).
     pub fn apply(
         &self,
         request: &v1::ApplyRuleSnapshotRequest,
@@ -100,14 +108,6 @@ impl RuleCoordinator {
                 "rule snapshot revision must be at least 1",
             ));
         }
-        {
-            let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((revision, _)) = current.as_ref()
-                && *revision == request.revision
-            {
-                return Ok(request.revision);
-            }
-        }
         let snapshot =
             RuleSnapshot::try_from(request).map_err(|e| Rejection::new("invalid_rule", e))?;
         if snapshot.revision != request.revision {
@@ -115,6 +115,31 @@ impl RuleCoordinator {
                 "invalid_revision",
                 "rule snapshot revision must match the request",
             ));
+        }
+        let fingerprint = serde_json::to_vec(&snapshot.rules)
+            .map_err(|e| Rejection::new("invalid_rule", e.to_string()))?;
+        {
+            let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((revision, _)) = current.as_ref() {
+                if *revision == request.revision {
+                    if self.applied_fingerprint().as_deref() == Some(fingerprint.as_slice()) {
+                        return Ok(request.revision);
+                    }
+                    return Err(Rejection::new(
+                        "stale_revision",
+                        "rule snapshot revision is already applied with different rules",
+                    ));
+                }
+                return Err(Rejection::new(
+                    "stale_revision",
+                    format!(
+                        "rule snapshot revision {request_revision} is older than the applied \
+                         revision {applied}",
+                        request_revision = request.revision,
+                        applied = *revision,
+                    ),
+                ));
+            }
         }
         let services = services_for(plan);
         let compiled = CompiledSnapshot::compile(snapshot, &services)
@@ -124,6 +149,7 @@ impl RuleCoordinator {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         *current = Some((request.revision, Arc::new(compiled)));
+        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint);
         Ok(request.revision)
     }
 
@@ -134,6 +160,16 @@ impl RuleCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |(revision, _)| *revision)
+    }
+
+    /// Exact rules content of the applied snapshot (canonical JSON of the
+    /// compiled rule set), used to distinguish an idempotent retry from a
+    /// different snapshot reusing the applied revision.
+    fn applied_fingerprint(&self) -> Option<Vec<u8>> {
+        self.fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The compiled snapshot for packet-level evaluation, if one is applied.
@@ -343,16 +379,30 @@ fn services_for(plan: &ScopePlan) -> Vec<Service> {
                 local_addresses: vec![scope.local_address],
                 service_ports: scope.ports.clone(),
                 inspection_mode: Some(scope.inspection_mode),
-                on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+                // The operator's fail policy reaches rule compilation and
+                // evaluation unchanged: this is the same field the engine's
+                // capability validation reads, so a `deny` service is compiled
+                // and judged as `deny`, never silently as `allow`.
+                on_unavailable: scope.on_unavailable,
             }),
             id: scope.service_id.clone(),
             transport: match scope.transport {
                 crate::flows::Transport::Tcp => Transport::Tcp,
                 crate::flows::Transport::Udp => Transport::Udp,
             },
-            protocol_id: "raw".into(),
+            // The decoder id/parameters ride with the service view so rule
+            // capability validation sees the same profile the pipeline uses
+            // (forced companion edit of the task-12 domain `Service.framing`
+            // field; rules.rs itself is otherwise untouched).
+            protocol_id: scope
+                .decoder
+                .as_ref()
+                .map(|decoder| decoder.id.clone())
+                .unwrap_or_else(|| "raw".into()),
+            framing: scope.decoder.as_ref().and_then(|d| d.framing.clone()),
             enabled: true,
             retain_history: false,
+            relay: scope.relay.clone(),
         })
         .collect()
 }
@@ -371,6 +421,9 @@ mod tests {
                 local_address: "172.19.0.2".parse().unwrap(),
                 ports: vec![8080],
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         }
     }
@@ -415,6 +468,29 @@ mod tests {
                 inspection: None,
             }],
         }
+    }
+
+    /// The plan's unavailable policy reaches the domain `Service` view the
+    /// rules compile against unchanged — an operator's `deny` must never be
+    /// silently rewritten to `allow` between scope validation and evaluation.
+    #[test]
+    fn services_for_carries_the_unavailable_policy_unchanged() {
+        let mut plan = scope_plan();
+        plan.services[0].inspection_mode = hydra_domain::InspectionMode::Inline;
+        plan.services[0].on_unavailable = hydra_domain::UnavailablePolicy::Deny;
+        let services = services_for(&plan);
+        assert_eq!(services.len(), 1);
+        assert_eq!(
+            services[0].backend.guard().unwrap().on_unavailable,
+            hydra_domain::UnavailablePolicy::Deny
+        );
+        // Unspecified/allow keeps today's default.
+        plan.services[0].on_unavailable = hydra_domain::UnavailablePolicy::Allow;
+        let services = services_for(&plan);
+        assert_eq!(
+            services[0].backend.guard().unwrap().on_unavailable,
+            hydra_domain::UnavailablePolicy::Allow
+        );
     }
 
     /// Python rules are never evaluated by the pure engine: outside a runtime
@@ -604,6 +680,36 @@ mod tests {
             .apply(&rule_request(0, "svc", 2), &scope_plan())
             .expect_err("revision 0 is invalid");
         assert_eq!(error.code, "invalid_revision");
+    }
+
+    /// A snapshot with an older revision is stale, and a same-revision request
+    /// whose rules differ from the applied ones is not an idempotent retry:
+    /// only identical retries are accepted (report finding on rules.rs:101).
+    #[test]
+    fn stale_snapshot_is_rejected() {
+        let coordinator = RuleCoordinator::new();
+        let plan = scope_plan();
+        coordinator
+            .apply(&rule_request(5, "svc", 2), &plan)
+            .expect("first apply");
+        // Older revision: refused, applied state preserved.
+        let error = coordinator
+            .apply(&rule_request(4, "svc", 2), &plan)
+            .expect_err("older revision must be refused");
+        assert_eq!(error.code, "stale_revision");
+        assert_eq!(coordinator.applied_revision(), 5);
+        // Same revision, different rules: not a retry.
+        let mut request = rule_request(5, "svc", 2);
+        request.rules[0].id = "different-rule".into();
+        let error = coordinator
+            .apply(&request, &plan)
+            .expect_err("same revision with different rules must be refused");
+        assert_eq!(error.code, "stale_revision");
+        assert_eq!(coordinator.applied_revision(), 5);
+        // Identical retry: accepted without recompiling.
+        coordinator
+            .apply(&rule_request(5, "svc", 2), &plan)
+            .expect("identical retry accepted");
     }
 
     #[test]

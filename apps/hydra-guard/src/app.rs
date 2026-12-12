@@ -43,6 +43,9 @@ pub struct Runtime {
     pub rpc: Rpc,
     pub pipeline: Option<Arc<CapturePipeline>>,
     pub supervisor: Option<Arc<CaptureSupervisor>>,
+    /// Relay listeners (fake-flag substitution). Restored at startup from the
+    /// last-known-good plan and shut down with the process.
+    pub relay: Option<Arc<crate::relay::RelayManager>>,
     /// The snapshot to apply at startup (config `[snapshot]` or last-known-good).
     pub startup: Option<ValidatedSnapshot>,
 }
@@ -78,7 +81,12 @@ pub async fn build_with_kernel_factory(
         (None, Some(persisted)) => persisted.instance_id.clone(),
         (None, None) => new_instance_id(),
     };
-    let kernel_config = config.kernel.clone();
+    let kernel_config = crate::config::KernelConfig {
+        // The kernel must honor the operator's preview setting: this value is
+        // published to the kernel `CONFIG` map at every apply.
+        capture_bytes: config.capture.preview_bytes,
+        ..config.kernel.clone()
+    };
     let factory: KernelFactory = match kernel_override {
         Some(factory) => factory,
         None => Arc::new(move || crate::capture::kernel::backend(kernel_config.clone())),
@@ -97,6 +105,11 @@ pub async fn build_with_kernel_factory(
                 .map_or(0, |mirror| mirror.desired_revision),
         );
         state.set_desired_services_revision(persisted.desired_revision);
+        // The relay flag pattern is restored so startup relay listeners come up
+        // substituting with the same pattern Core last applied.
+        if !persisted.flag_pattern.is_empty() {
+            state.set_relay(Vec::new(), persisted.flag_pattern.clone());
+        }
     }
 
     // The startup scope: a configured `[snapshot]` wins, else the persisted
@@ -170,6 +183,7 @@ pub async fn build_with_kernel_factory(
 
     let mut pipeline = None;
     let mut supervisor = None;
+    let mut relay_telemetry = None;
     let mut rpc = Rpc::new(state.clone(), CancellationToken::new());
     if let Some(engine) = mirror.as_ref() {
         rpc = rpc.with_mirror(engine.clone());
@@ -244,8 +258,25 @@ pub async fn build_with_kernel_factory(
         );
         rpc = rpc.with_supervisor(sup.clone());
         supervisor = Some(sup);
-        pipeline = Some(capture);
+        pipeline = Some(capture.clone());
+        // Relay telemetry uses the same pipeline and identity so relayed
+        // traffic appears in Streams exactly like captured traffic (bounded,
+        // loss-counted copies; the relay never awaits them).
+        relay_telemetry = Some(crate::telemetry::relay::RelayTelemetry::new(
+            Some(capture.clone()),
+            Some(capture.identity()),
+            config.capture.preview_bytes as usize,
+        ));
     }
+    // Relay listeners (fake-flag substitution). The manager owns no sockets
+    // until an apply; it is cheap to always construct.
+    let relay = crate::relay::RelayManager::new(
+        relay_telemetry.unwrap_or_default(),
+        CancellationToken::new(),
+        state.clone(),
+        Some(StateStore::new(config.state_file.clone())),
+    );
+    rpc.relay = Some(relay.clone());
     // INLINE packet enforcement: constructed only when the build has the
     // feature and the operator enabled it. The worker runs for the process
     // lifetime; it idles while no activation exists.
@@ -270,6 +301,7 @@ pub async fn build_with_kernel_factory(
         rpc,
         pipeline,
         supervisor,
+        relay: Some(relay),
         startup,
     })
 }
@@ -355,6 +387,30 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
         }
     }
 
+    // Restore the relay listeners from the same last-known-good plan (the
+    // relay plan is part of last-known-good configuration). A relay-only
+    // restore does not need the kernel supervisor.
+    if let (Some(relay), Some(startup)) = (runtime.relay.as_ref(), runtime.startup.clone()) {
+        let specs = crate::relay::RelaySpec::from_plan(&startup.plan);
+        if !specs.is_empty() {
+            let pattern = runtime.state.relay().1;
+            match relay
+                .apply(
+                    specs,
+                    Some(pattern.as_str()).filter(|p| !p.is_empty()),
+                    startup.revision,
+                )
+                .await
+            {
+                Ok(()) => tracing::info!("relay listeners restored from last-good plan"),
+                Err(error) => {
+                    tracing::warn!(%error, "relay restore failed; Guard serves control only");
+                    runtime.state.set_error(Some(error.to_string()));
+                }
+            }
+        }
+    }
+
     // Control-path history eviction timer. It never runs on the packet path and
     // is cancelled with the process.
     if let Some(pipeline) = runtime.pipeline.as_ref() {
@@ -394,6 +450,9 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
 
     if let Some(supervisor) = runtime.supervisor.as_ref() {
         supervisor.shutdown().await;
+    }
+    if let Some(relay) = runtime.relay.as_ref() {
+        relay.shutdown().await;
     }
     if let Some(engine) = runtime.rpc.mirror.as_ref() {
         let report = engine.shutdown(std::time::Duration::from_millis(2_000));
@@ -550,7 +609,10 @@ mod tests {
                     interface: "lab0".into(),
                     local_address: "10.213.77.1".parse().unwrap(),
                     ports: vec![21080],
+                    on_unavailable: Default::default(),
                     inspection_mode: hydra_domain::InspectionMode::Observe,
+                    decoder: None,
+                    relay: None,
                 }],
             },
         };
@@ -593,6 +655,8 @@ mod tests {
                 protocol_id: "raw".into(),
                 enabled: true,
                 retain_history: true,
+                framing: None,
+                relay: None,
             }],
         };
         let runtime = build(config).await.unwrap();

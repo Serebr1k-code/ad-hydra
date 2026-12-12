@@ -13,6 +13,7 @@ use crate::flows::{
     ClosedEvent, Coverage, Direction, FlowEvent, LossEvent, MessageEvent, MessageState,
     OpenedEvent, Transport,
 };
+use crate::inspection::decoding::Decoded;
 use hydra_domain::capture::{
     CaptureBodyRef, CaptureCounters, CaptureCoverage, CaptureCoverageState, CaptureDirection,
     CaptureMessage, CapturePlacement, CaptureState, PreviewMode,
@@ -93,11 +94,37 @@ pub fn event_for(
     preview_cap: usize,
     message_hits: &std::collections::HashMap<String, Vec<crate::inspection::rules::HitRecord>>,
 ) -> Option<v1::Event> {
+    event_for_decoded(
+        flow_event,
+        anchor,
+        event_id,
+        epoch,
+        sequence,
+        preview_cap,
+        message_hits,
+        None,
+    )
+}
+
+/// Like [`event_for`], with the service decoder's output for a message event.
+/// `decoded` is produced by the inspection decoding runtime and only fills the
+/// display/typed-field surface; it never changes coverage, state or counters.
+#[allow(clippy::too_many_arguments)]
+pub fn event_for_decoded(
+    flow_event: &FlowEvent,
+    anchor: &ClockAnchor,
+    event_id: &str,
+    epoch: &str,
+    sequence: u64,
+    preview_cap: usize,
+    message_hits: &std::collections::HashMap<String, Vec<crate::inspection::rules::HitRecord>>,
+    decoded: Option<&Decoded>,
+) -> Option<v1::Event> {
     let payload = match flow_event {
         FlowEvent::Opened(opened) => v1::event::Payload::FlowOpened(flow_opened(opened)),
         FlowEvent::Closed(closed) => v1::event::Payload::FlowClosed(flow_closed(closed)),
         FlowEvent::Message(message) => {
-            let mut wire = message_to_proto(message, anchor, preview_cap);
+            let mut wire = message_to_proto_decoded(message, anchor, preview_cap, decoded);
             if let Some(records) = message_hits.get(&message.message_id) {
                 wire.inspection_hits = records
                     .iter()
@@ -254,11 +281,48 @@ pub fn message_to_proto(
     anchor: &ClockAnchor,
     preview_cap: usize,
 ) -> v1::CaptureMessage {
+    message_to_proto_decoded(message, anchor, preview_cap, None)
+}
+
+/// Convert one message event into the wire capture shape, optionally decorated
+/// with the service decoder's output. Without a decoder (`raw` and all
+/// undecoded cases) this is exactly the historical raw pass-through.
+pub fn message_to_proto_decoded(
+    message: &MessageEvent,
+    anchor: &ClockAnchor,
+    preview_cap: usize,
+    decoded: Option<&Decoded>,
+) -> v1::CaptureMessage {
     // Bytes Guard actually retains and can serve. The original transport length
     // is a separate counter; the servable generation is the retained prefix.
     let retained: &[u8] = &message.payload[..message.payload.len().min(preview_cap.max(1))];
     let retained_len = retained.len() as u64;
     let original_len = u64::from(message.payload_len);
+    // Decoder facts and raw capture facts stay separate: a decoded frame never
+    // claims more coverage than the capture observed, and a frame is only ever
+    // emitted from bytes that were actually observed (the decoding runtime
+    // resets on gaps), so the capture coverage below stays authoritative.
+    let (protocol_id, message_type, headers, fields, fields_truncated) = match decoded {
+        Some(decoded) => (
+            decoded.protocol_id.clone(),
+            decoded.message_type.clone(),
+            decoded.headers.clone(),
+            decoded.fields.clone(),
+            decoded.fields_truncated,
+        ),
+        None => (
+            // Guard does not decode an application protocol. `raw` is the additive
+            // "no decoder" profile, never a claim that an HTTP message was framed.
+            "raw".into(),
+            match message.key.transport {
+                Transport::Tcp => "tcp_segment".into(),
+                Transport::Udp => "udp_datagram".into(),
+            },
+            Vec::new(),
+            Default::default(),
+            false,
+        ),
+    };
     let domain = CaptureMessage {
         message_id: message.message_id.clone(),
         flow_id: message.flow_id.clone(),
@@ -269,11 +333,8 @@ pub fn message_to_proto(
         },
         // Guard does not decode an application protocol. `raw` is the additive
         // "no decoder" profile, never a claim that an HTTP message was framed.
-        protocol_id: "raw".into(),
-        message_type: match message.key.transport {
-            Transport::Tcp => "tcp_segment".into(),
-            Transport::Udp => "udp_datagram".into(),
-        },
+        protocol_id,
+        message_type,
         state: capture_state(message.state),
         revision: u64::from(message.generation),
         generation: retained_len,
@@ -281,7 +342,7 @@ pub fn message_to_proto(
         ordinal: message.ordinal,
         entire_parse: false,
         entire_parse_supported: false,
-        headers: Vec::new(),
+        headers,
         trailers: Vec::new(),
         headers_truncated: false,
         trailers_truncated: false,
@@ -289,8 +350,8 @@ pub fn message_to_proto(
         preview: retained.to_vec(),
         preview_offset: 0,
         preview_truncated: message.truncated_bytes > 0 || retained.len() < message.payload.len(),
-        fields: Default::default(),
-        fields_truncated: false,
+        fields,
+        fields_truncated,
         reason: message.reason.into(),
         opaque_offset: None,
         counters: CaptureCounters {
@@ -399,6 +460,63 @@ mod tests {
         assert_eq!(anchor.wall_ms_at(0), anchor.wall_ms);
         let stamp = anchor.timestamp_at(anchor.mono_ns + 1_500_000);
         assert_eq!(stamp.seconds, (anchor.wall_ms + 1) / 1000);
+    }
+
+    /// RED (task 12): a decoded message carries the decoder's protocol id,
+    /// message type, headers and typed fields on the wire, while `raw`
+    /// messages stay exactly as before (empty fields, `raw` id).
+    #[test]
+    fn decoded_output_reaches_the_wire_and_raw_is_unchanged() {
+        let mut table = crate::flows::FlowTable::new(
+            Arc::new(crate::flows::key::CountingIdentity::new()),
+            crate::flows::Limits::default(),
+        )
+        .unwrap();
+        table.observe(observation(
+            Transport::Tcp,
+            Direction::ClientToServer,
+            crate::flows::TCP_FLAG_SYN,
+            1000,
+            &[],
+            0,
+            1_000_000_000,
+        ));
+        let events = table.observe(observation(
+            Transport::Tcp,
+            Direction::ClientToServer,
+            crate::flows::TCP_FLAG_ACK,
+            1001,
+            b"hi\r\n",
+            4,
+            1_001_000_000,
+        ));
+        let message = messages(events).remove(0);
+        // Without a decoder: unchanged raw pass-through.
+        let raw = message_to_proto(&message, &anchor(), 128);
+        assert_eq!(raw.protocol_id, "raw");
+        assert!(raw.fields.is_none());
+        // With the utf8 decoder: terminal fields ride the wire envelope.
+        let decoded = crate::inspection::decoding::Decoded {
+            protocol_id: "utf8".into(),
+            message_type: "text".into(),
+            headers: Vec::new(),
+            fields: std::collections::BTreeMap::from([(
+                "utf8.text".into(),
+                hydra_domain::FieldValue::String("hi\r\n".into()),
+            )]),
+            fields_truncated: false,
+        };
+        let wire = message_to_proto_decoded(&message, &anchor(), 128, Some(&decoded));
+        assert_eq!(wire.protocol_id, "utf8");
+        assert_eq!(wire.message_type, "text");
+        let fields = wire.fields.expect("typed fields present");
+        assert!(fields.fields.contains_key("utf8.text"));
+        // Coverage/state/counters stay capture facts, untouched by decoding.
+        assert_eq!(
+            wire.coverage.unwrap().state,
+            v1::CaptureCoverageState::CompleteForScope as i32
+        );
+        assert_eq!(wire.state, v1::CaptureState::Partial as i32);
     }
 
     #[test]

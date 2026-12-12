@@ -8,12 +8,14 @@
 //! the service response.
 
 pub mod encode;
+pub mod relay;
 pub mod spool;
 
 use crate::flows::{Coverage, Direction, FlowEvent, MessageEvent, Observation};
 use crate::history::{HistoryStore, ReadOutcome, StoredPreview};
+use crate::inspection::decoding::{Decoded, DecoderRuntime};
 use crate::state::ids::DeterministicIdentity;
-use crate::telemetry::encode::{ClockAnchor, event_for};
+use crate::telemetry::encode::{ClockAnchor, event_for_decoded};
 use hydra_capture::{AdmissionOutcome, CaptureSpool};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +60,9 @@ pub struct PipelineStats {
     /// A distinct reason: it is a lost event, not a queue overflow.
     pub admission_busy: u64,
     pub quota_full: u64,
+    /// Refusals caused by a poisoned writer (`AdmissionOutcome::Poisoned`):
+    /// durability is uncertain, never merely a full queue or quota.
+    pub spool_poisoned: u64,
     pub history_stored: u64,
     pub history_rejected: u64,
     pub mirror_queued: u64,
@@ -89,6 +94,10 @@ pub struct CapturePipeline {
     /// absent, publishing behaves exactly as before. Evaluation never blocks
     /// or drops publishing: it is diagnostic under OBSERVE.
     inspector: std::sync::Mutex<Option<Arc<crate::inspection::rules::RuleCoordinator>>>,
+    /// The applied per-service decoder specs and their bounded per-flow
+    /// sessions. Empty by default: with no specs, publishing is byte-for-byte
+    /// the historical raw pass-through.
+    decoders: std::sync::Mutex<DecoderRuntime>,
 }
 
 impl CapturePipeline {
@@ -110,7 +119,29 @@ impl CapturePipeline {
             stats: Mutex::new(PipelineStats::default()),
             preview_cap: preview_cap.clamp(1, crate::capture::MAX_PREVIEW_BYTES),
             inspector: std::sync::Mutex::new(None),
+            decoders: std::sync::Mutex::new(DecoderRuntime::default()),
         }
+    }
+
+    /// Attach the applied decoder specs (from the scope plan) and clear every
+    /// session: a profile change never leaks parser state from the previous
+    /// configuration. Idempotent and cheap; called by the capture supervisor
+    /// on every successful apply and on detach (with an empty plan).
+    pub fn set_decoders(&self, plan: &crate::config::scope::ScopePlan) {
+        let specs = plan
+            .services
+            .iter()
+            .filter_map(|service| {
+                service
+                    .decoder
+                    .clone()
+                    .map(|spec| (service.service_id.clone(), spec))
+            })
+            .collect();
+        self.decoders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_specs(specs);
     }
 
     /// Attach the rule coordinator once a rule snapshot is applied. Idempotent.
@@ -189,9 +220,12 @@ impl CapturePipeline {
             ..PublishReport::default()
         };
         // Per-message diagnostic records from evaluation, keyed by message id
-        // and consumed by the encoder in the same pass.
+        // and consumed by the encoder in the same pass. Decoder output is
+        // collected in the same first pass; both are consumed by the encoder
+        // below.
         let mut message_hits: HashMap<String, Vec<crate::inspection::rules::HitRecord>> =
             HashMap::new();
+        let mut message_decoded: HashMap<String, Decoded> = HashMap::new();
         for event in events {
             let records = self.inspect(event, now_ms);
             if let FlowEvent::Message(message) = event
@@ -200,12 +234,34 @@ impl CapturePipeline {
                 message_hits.insert(message.message_id.clone(), records);
             }
         }
+        {
+            let mut decoders = self.decoders.lock().unwrap_or_else(|e| e.into_inner());
+            for event in events {
+                match event {
+                    FlowEvent::Message(message) => {
+                        if let Some(decoded) = decoders.feed(message) {
+                            message_decoded.insert(message.message_id.clone(), decoded);
+                        }
+                    }
+                    // A flow close or loss ends the stream: every directional
+                    // session of that flow resets so nothing ever matches
+                    // across a lifecycle boundary or a reused flow.
+                    FlowEvent::Closed(closed) => decoders.reset_flow(&closed.flow_id),
+                    FlowEvent::Loss(loss) => decoders.reset_flow(&loss.flow_id),
+                    FlowEvent::Opened(_) | FlowEvent::Dropped(_) => {}
+                }
+            }
+        }
         for event in events {
             let ordinal = self.producer_ordinal.fetch_add(1, Ordering::Relaxed);
             let event_id = self.identity.source().event_id("flow", ordinal);
             let sequence = 0;
             let epoch = self.spool.epoch();
-            let Some(wire) = event_for(
+            let decoded_ref = match event {
+                FlowEvent::Message(message) => message_decoded.get(&message.message_id),
+                _ => None,
+            };
+            let Some(wire) = event_for_decoded(
                 event,
                 &self.anchor,
                 &event_id,
@@ -213,6 +269,7 @@ impl CapturePipeline {
                 sequence,
                 self.preview_cap,
                 &message_hits,
+                decoded_ref,
             ) else {
                 let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.dropped_flow_events = stats.dropped_flow_events.saturating_add(1);
@@ -250,6 +307,15 @@ impl CapturePipeline {
                 AdmissionOutcome::QuotaFull => {
                     let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     stats.quota_full = stats.quota_full.saturating_add(1);
+                    stats.dropped_admission = stats.dropped_admission.saturating_add(1);
+                    false
+                }
+                AdmissionOutcome::Poisoned => {
+                    // The writer is poisoned: durability is uncertain and the
+                    // spool needs a restart. A distinct counter, never merged
+                    // into quota or queue overflow.
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                    stats.spool_poisoned = stats.spool_poisoned.saturating_add(1);
                     stats.dropped_admission = stats.dropped_admission.saturating_add(1);
                     false
                 }

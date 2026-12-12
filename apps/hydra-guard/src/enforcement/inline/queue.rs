@@ -102,10 +102,20 @@ fn parse_ipv4(skb: &[u8]) -> Result<PacketEnvelope, ParseError> {
     let protocol = skb[9];
     let src = IpAddr::V4(Ipv4Addr::new(skb[12], skb[13], skb[14], skb[15]));
     let dst = IpAddr::V4(Ipv4Addr::new(skb[16], skb[17], skb[18], skb[19]));
+    // The IP total length bounds the packet on the wire: padding trailers
+    // beyond it (Ethernet minimum-frame padding) are never payload data, and
+    // a copy shorter than the claimed length is a truncation the expression
+    // evaluator must treat as incomplete.
+    let total_len = usize::from(u16::from_be_bytes([skb[2], skb[3]]));
+    if total_len < header_len {
+        return Err(ParseError::MalformedHeader);
+    }
+    let truncated = total_len > skb.len();
+    let end = total_len.min(skb.len());
     // Header-claimed total length is only trusted as an upper bound; the
     // payload window always ends at the real buffer end.
-    let tail = &skb[header_len..];
-    parse_transport(src, dst, protocol, tail, more_fragments)
+    let tail = &skb[header_len..end];
+    parse_transport(src, dst, protocol, tail, more_fragments || truncated)
 }
 
 fn parse_ipv6(skb: &[u8]) -> Result<PacketEnvelope, ParseError> {
@@ -171,8 +181,18 @@ fn parse_ipv6(skb: &[u8]) -> Result<PacketEnvelope, ParseError> {
     if offset > skb.len() {
         return Err(ParseError::MalformedHeader);
     }
-    let tail = &skb[offset..];
-    parse_transport(src, dst, next_header, tail, fragmented)
+    // The IPv6 payload length bounds the packet on the wire, exactly like the
+    // IPv4 total length: padding is never payload, a short copy is truncated.
+    // A zero payload length (jumbogram option) leaves the buffer unbounded.
+    let payload_len = usize::from(u16::from_be_bytes([skb[4], skb[5]]));
+    let truncated = payload_len > 0 && 40 + payload_len > skb.len();
+    let end = if payload_len == 0 {
+        skb.len()
+    } else {
+        (40 + payload_len).min(skb.len())
+    };
+    let tail = &skb[offset..end.max(offset)];
+    parse_transport(src, dst, next_header, tail, fragmented || truncated)
 }
 
 fn parse_transport(
@@ -210,14 +230,27 @@ fn parse_transport(
             if tail.len() < 8 {
                 return Err(ParseError::MalformedHeader);
             }
+            // The UDP length field covers header plus data on the wire:
+            // bytes beyond it are padding, a copy shorter than it is a
+            // truncation. A zero length (jumbogram) leaves the buffer
+            // unbounded; a length under 8 is malformed.
+            let udp_len = usize::from(u16::from_be_bytes([tail[4], tail[5]]));
+            if udp_len != 0 && udp_len < 8 {
+                return Err(ParseError::MalformedHeader);
+            }
+            let (payload_end, udp_truncated) = if udp_len == 0 {
+                (tail.len(), false)
+            } else {
+                (udp_len.min(tail.len()), udp_len > tail.len())
+            };
             Ok(PacketEnvelope {
                 src,
                 src_port: u16::from_be_bytes([tail[0], tail[1]]),
                 dst,
                 dst_port: u16::from_be_bytes([tail[2], tail[3]]),
                 transport_kind: "udp",
-                payload: tail[8..].to_vec(),
-                incomplete: already_incomplete,
+                payload: tail[8..payload_end].to_vec(),
+                incomplete: already_incomplete || udp_truncated,
             })
         }
         _ => Err(ParseError::UnsupportedTransport),

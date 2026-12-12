@@ -30,7 +30,7 @@ use crate::state::StateStore;
 use crate::telemetry::CapturePipeline;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -47,16 +47,23 @@ pub struct CaptureHandle {
 }
 
 impl CaptureHandle {
-    /// Cancel this task's child token and wait for it with a bounded timeout. The
-    /// task only awaits ring readiness between bounded batches, so this is prompt.
-    pub async fn stop(mut self) {
+    /// Cancel this task's child token and wait for it with a bounded deadline.
+    /// The task only awaits ring readiness between bounded batches, so this is
+    /// prompt.
+    pub async fn stop(self) {
+        self.stop_within(std::time::Duration::from_secs(5)).await;
+    }
+
+    /// Stop with an explicit deadline. A task that misses the deadline is
+    /// **aborted**, never detached: dropping the `JoinHandle` on timeout would
+    /// leave it draining a dead ring without a way to stop it.
+    pub async fn stop_within(mut self, deadline: std::time::Duration) {
         self.shutdown.cancel();
-        if let Some(join) = self.join.take()
-            && tokio::time::timeout(std::time::Duration::from_secs(5), join)
-                .await
-                .is_err()
+        if let Some(mut join) = self.join.take()
+            && tokio::time::timeout(deadline, &mut join).await.is_err()
         {
-            tracing::warn!("capture task did not stop within 5 s");
+            tracing::warn!(?deadline, "capture task did not stop in time; aborted");
+            join.abort();
         }
     }
 }
@@ -123,6 +130,10 @@ pub struct CaptureSupervisor {
     factory: KernelFactory,
     resolve: InterfaceResolver,
     store: Option<StateStore>,
+    /// Re-apply transitions that replaced the TCX links while capture was
+    /// configured: windows in which no observation was possible. Reported as an
+    /// activation fact, never folded into kernel loss counters.
+    apply_gaps: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -146,12 +157,19 @@ impl CaptureSupervisor {
             factory,
             resolve,
             store,
+            apply_gaps: AtomicU64::new(0),
             inner: Mutex::new(Inner { task: None }),
         })
     }
 
     pub fn scope(&self) -> Arc<ScopeHandle> {
         self.scope.clone()
+    }
+
+    /// The number of re-apply windows that replaced the TCX links while capture
+    /// was configured.
+    pub fn apply_gaps(&self) -> u64 {
+        self.apply_gaps.load(Ordering::Relaxed)
     }
 
     /// The currently applied scope plan. Rules compile against exactly this
@@ -164,8 +182,10 @@ impl CaptureSupervisor {
         self.live.clone()
     }
 
-    pub fn kernel_counters(&self) -> Option<KernelCounters> {
-        self.state.read_counters()
+    pub fn kernel_counters(
+        &self,
+    ) -> Option<Result<KernelCounters, crate::enforcement::KernelError>> {
+        Some(self.state.read_counters())
     }
 
     /// Apply a validated snapshot. An empty plan is a real detach.
@@ -233,6 +253,12 @@ impl CaptureSupervisor {
         }
 
         let outcome = self.state.apply_plan(attach);
+        // A replaced attachment means the TCX links went down for this
+        // transition: an observation gap regardless of the outcome, counted as
+        // an activation fact (never as kernel loss).
+        if !starting && outcome.replaced {
+            self.apply_gaps.fetch_add(1, Ordering::Relaxed);
+        }
         if !outcome.applied {
             let error = outcome
                 .error
@@ -304,6 +330,10 @@ impl CaptureSupervisor {
             .index(&ifindices)
             .map_err(SupervisorError::from_scope_rejection)?;
         self.scope.replace(index, cutover);
+        // The applied plan carries the per-service decoder specs: publish them
+        // to the pipeline and clear stale sessions so decoding always reflects
+        // exactly what was applied, never a previous configuration.
+        self.pipeline.set_decoders(&validated.plan);
         self.state.set_plan(Some(validated.plan.clone()));
         // Applied revision moves only now: kernel and userspace both live.
         self.state.set_applied_services_revision(validated.revision);
@@ -324,6 +354,10 @@ impl CaptureSupervisor {
 
     async fn detach_locked(&self, inner: &mut Inner, revision: u64) -> Result<(), SupervisorError> {
         self.teardown_locked(inner).await;
+        // No plan applied: no decoder is active. Clearing the specs here means
+        // a detached Guard never decodes with a stale profile.
+        self.pipeline
+            .set_decoders(&crate::config::scope::ScopePlan::default());
         self.state.set_plan(None);
         self.state.set_applied_services_revision(revision);
         self.state.set_error(None);

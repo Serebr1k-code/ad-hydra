@@ -107,6 +107,12 @@ impl GuardDiagnostics for Rpc {
         request: Request<GetFlowHistoryRequest>,
     ) -> Result<Response<GetFlowHistoryReply>, Status> {
         let request = request.into_inner();
+        // Diagnostic reads require actor provenance. The current wire
+        // contract does not yet carry actor/request_id fields on
+        // `GetFlowHistoryRequest`, so every read is provenance-free and
+        // refused here — ahead of flow-id validation and any data access —
+        // until the contract gains those fields (integrator-owned change).
+        require_provenance(&request)?;
         if request.flow_id.is_empty() || request.flow_id.len() > 256 {
             return Err(Status::invalid_argument("invalid flow id"));
         }
@@ -129,6 +135,18 @@ impl GuardDiagnostics for Rpc {
     }
 }
 
+/// Provenance gate for `GetFlowHistory`. Every current request is
+/// provenance-free because the wire message has no actor/request_id fields
+/// yet; the refusal is typed and identical to the missing-actor refusal of
+/// `check_provenance` so the contract change maps straight onto it.
+#[allow(clippy::result_large_err)] // the status is the entire refusal path
+fn require_provenance(request: &GetFlowHistoryRequest) -> Result<(), Status> {
+    let _ = request;
+    Err(Status::failed_precondition(
+        "actor provenance is required for diagnostic reads",
+    ))
+}
+
 fn unavailable(reason: UnavailableReason) -> Status {
     match reason {
         UnavailableReason::NotFound => Status::not_found(reason.as_str()),
@@ -148,6 +166,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn unavailable_reasons_map_to_truthful_statuses() {
@@ -164,5 +183,43 @@ mod tests {
                 .message()
                 .contains("expired")
         );
+    }
+
+    /// A diagnostic read without actor provenance is refused before anything
+    /// else is evaluated — even before the "capture unavailable"
+    /// precondition. The capture-body handler has this gate; `GetFlowHistory`
+    /// must have it too.
+    #[tokio::test]
+    async fn flow_history_requires_actor_provenance() {
+        let rpc = Rpc {
+            state: Arc::new(crate::state::State::new(
+                "guard-instance",
+                Box::new(crate::capture::kernel::UnavailableKernel::new()),
+            )),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            telemetry: Arc::new(tokio::sync::Semaphore::new(1)),
+            relay: None,
+            spool: None,
+            spool_path: None,
+            pipeline: None,
+            mirror: None,
+            live: None,
+            supervisor: None,
+            rules: None,
+            inline: None,
+            inline_enabled: false,
+        };
+        let request = Request::new(GetFlowHistoryRequest {
+            flow_id: "flow".into(),
+        });
+        let error = GuardDiagnostics::get_flow_history(&rpc, request)
+            .await
+            .expect_err("an unauthenticated read must be refused");
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "missing provenance must be the first refusal, got {error:?}"
+        );
+        assert!(error.message().contains("provenance"));
     }
 }

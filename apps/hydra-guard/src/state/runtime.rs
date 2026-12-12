@@ -6,8 +6,11 @@
 
 use crate::capture::KernelCounters;
 use crate::capture::kernel::UnavailableKernel;
+#[cfg(test)]
+use crate::capture::testing::{FakeCounters, FakeKernel, FakeScript};
 use crate::config::scope::ScopePlan;
 use crate::enforcement::{AttachmentManager, KernelBackend, KernelStatus, Mode};
+use crate::relay::RelaySpec;
 use crate::state::Persisted;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +50,10 @@ pub struct State {
     attachment: Mutex<AttachmentManager>,
     plan: Mutex<Option<ScopePlan>>,
     last_error: Mutex<Option<String>>,
+    /// Additive (relay, 2026-12-13): the applied relay plan and the flag
+    /// pattern it substitutes with. Recorded on a successful relay apply so the
+    /// last-known-good file restores the listeners on restart.
+    relay: Mutex<(Vec<RelaySpec>, String)>,
 }
 
 impl State {
@@ -62,6 +69,7 @@ impl State {
             attachment: Mutex::new(AttachmentManager::new(backend)),
             plan: Mutex::new(None),
             last_error: Mutex::new(None),
+            relay: Mutex::new((Vec::new(), String::new())),
         }
     }
 
@@ -126,6 +134,49 @@ impl State {
         self.plan.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Record the applied relay plan and its flag pattern (relay apply commit).
+    pub fn set_relay(&self, specs: Vec<RelaySpec>, flag_pattern: String) {
+        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = (specs, flag_pattern);
+    }
+
+    /// The applied relay plan and flag pattern.
+    pub fn relay(&self) -> (Vec<RelaySpec>, String) {
+        self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The full applied plan: kernel capture services plus relay services
+    /// reconstructed from the relay specs. Relay-only plans have no kernel
+    /// scope, so the relay specs are the only record of those services.
+    fn full_plan(&self) -> ScopePlan {
+        let mut plan = self.plan().unwrap_or_default();
+        let (relay_specs, _) = self.relay();
+        for spec in &relay_specs {
+            if plan
+                .services
+                .iter()
+                .any(|service| service.service_id == spec.service_id)
+            {
+                continue;
+            }
+            plan.services.push(crate::config::scope::ScopeService {
+                service_id: spec.service_id.clone(),
+                transport: spec.transport,
+                interface: spec.interface.clone(),
+                local_address: spec.listen.ip(),
+                ports: vec![spec.listen.port()],
+                inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: hydra_domain::UnavailablePolicy::Allow,
+                decoder: None,
+                relay: Some(hydra_domain::RelayConfig {
+                    host: spec.destination_host.clone(),
+                    port: spec.destination_port,
+                    substitute: spec.substitute,
+                }),
+            });
+        }
+        plan
+    }
+
     /// Store a bounded diagnostic error. Kernel attach failures can embed a
     /// full BPF verifier log (hundreds of KiB); the status wire reply has a
     /// fixed encode budget, so the stored error is truncated and the full
@@ -183,9 +234,10 @@ impl State {
         manager.restore(plan)
     }
 
-    /// Read the kernel per-CPU counters, summed. `None` when the backend has no
-    /// counters (objectless build) — never a fabricated zero-loss reading.
-    pub fn read_counters(&self) -> Option<KernelCounters> {
+    /// Read the kernel per-CPU counters, summed. An error means the counters
+    /// are **unavailable** (missing map, failed slot read, wrong shape, or the
+    /// objectless build) — never a fabricated zero-loss reading.
+    pub fn read_counters(&self) -> Result<KernelCounters, crate::enforcement::KernelError> {
         self.with_kernel_mut(|kernel| kernel.read_counters())
     }
 
@@ -219,8 +271,14 @@ impl State {
     }
 
     pub fn persisted(&self, applied_revision: u64) -> Persisted {
-        let plan = self.plan().unwrap_or_default();
+        // The full applied plan: kernel capture services plus the relay
+        // services reconstructed from the relay specs, so a relay-only plan
+        // restores its listeners too (the relay plan is part of
+        // last-known-good configuration).
+        let plan = self.full_plan();
         let mut persisted = Persisted::from_plan(&self.instance_id, &plan, applied_revision);
+        let (_, flag_pattern) = self.relay();
+        persisted.flag_pattern = flag_pattern;
         persisted.desired_revision = self.desired_services_revision();
         persisted.kernel_available = self.kernel_status().available;
         persisted.cleanup_verified = false;
@@ -269,6 +327,35 @@ mod tests {
         assert_eq!(state.applied_mirror_revision(), 7);
         assert!(state.mirror_enabled());
         assert_eq!(state.applied_services_revision(), 0);
+    }
+
+    #[test]
+    /// R9: a failed counter read must surface as a typed error, never collapse
+    /// into `None` (which would read as "no kernel" and stay healthy).
+    fn a_failed_counter_read_is_propagated_not_collapsed() {
+        let state = State::new(
+            "inst",
+            Box::new(FakeKernel::new(
+                std::sync::Arc::new(FakeCounters::default()),
+                FakeScript::ok(Vec::new()).failing_counters(),
+            )),
+        );
+        let error = state.read_counters().unwrap_err();
+        assert_eq!(error.code, "kernel_counter_read");
+        assert!(error.message.contains("scripted counter failure"));
+        // A healthy backend still returns the counters.
+        let state = State::new(
+            "inst",
+            Box::new(FakeKernel::new(
+                std::sync::Arc::new(FakeCounters::default()),
+                FakeScript::ok(Vec::new()).with_counters(KernelCounters {
+                    packets: 3,
+                    ..KernelCounters::default()
+                }),
+            )),
+        );
+        let counters = state.read_counters().unwrap();
+        assert_eq!(counters.packets, 3);
     }
 
     #[test]

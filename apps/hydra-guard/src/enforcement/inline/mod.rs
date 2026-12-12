@@ -12,9 +12,13 @@
 //!   termination (`DropPacket` is never `DropConnection`).
 //! * **Fragments/GSO-truncated payloads are typed incomplete** and follow the
 //!   rule's `on_incomplete` disposition instead of the expression outcome.
-//! * **Fail-open.** Backend unavailability or admission overflow releases
-//!   packets with an honest counter, never silently; the nft rules use the
-//!   `bypass` flag so an unbound queue accepts traffic.
+//! * **Fail-open by default, fail-closed on policy.** Backend unavailability
+//!   or admission overflow releases packets with an honest counter, never
+//!   silently; the nft rules use the `bypass` flag so an unbound queue accepts
+//!   traffic. A service whose operator selected `on_unavailable=deny` is
+//!   instead failed closed on the no-rules path (`unavailable_deny`); the
+//!   wire's `UNSPECIFIED` decodes to `Allow` upstream, so existing
+//!   deployments keep today's behaviour.
 //!
 //! Capture TCX programs are untouched by this module; it never rewrites a
 //! packet and never modifies qdiscs, routes or foreign firewall state. The
@@ -26,6 +30,8 @@ pub mod lifecycle;
 pub mod queue;
 pub mod ruleset;
 
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +56,11 @@ pub struct InlineScope {
     pub transport: crate::flows::Transport,
     pub local: IpAddr,
     pub ports: Vec<u16>,
+    /// The service's operator-selected fail policy, carried from the validated
+    /// scope plan. `Allow` keeps today's fail-open behaviour on every
+    /// unavailable path; `Deny` fails closed where a service could be
+    /// attributed but its rules could not be evaluated.
+    pub on_unavailable: hydra_domain::UnavailablePolicy,
 }
 
 impl InlineScope {
@@ -64,6 +75,7 @@ impl InlineScope {
                 transport: service.transport,
                 local: service.local_address,
                 ports: service.ports.clone(),
+                on_unavailable: service.on_unavailable,
             })
             .collect()
     }
@@ -104,6 +116,9 @@ pub struct InlineCounters {
     pub parse_failed_allow: AtomicU64,
     pub admission_full: AtomicU64,
     pub unavailable_allow: AtomicU64,
+    /// Packets dropped fail-closed because no applied rules could evaluate
+    /// them and the service's `on_unavailable` policy is `deny`.
+    pub unavailable_deny: AtomicU64,
     pub incomplete_deny: AtomicU64,
     pub incomplete_allow: AtomicU64,
     /// Packets released fail-open because a governing python rule's checker
@@ -137,6 +152,10 @@ impl InlineCounters {
             (
                 "unavailable_allow",
                 self.unavailable_allow.load(Ordering::Relaxed),
+            ),
+            (
+                "unavailable_deny",
+                self.unavailable_deny.load(Ordering::Relaxed),
             ),
             (
                 "incomplete_deny",
@@ -276,16 +295,25 @@ impl InlineEngine {
         let incomplete =
             packet.gso || (packet.skb.len() as u32) < packet.original_len || envelope.incomplete;
         let Some(snapshot) = self.rules.as_ref().and_then(|rules| rules.compiled()) else {
-            // No applied snapshot: fail-open with an honest counter. The
-            // coordinator is shared with the capture path, so this also covers
-            // the window before Core's first rule apply.
+            // No applied snapshot: the declared fail policy decides. `Allow`
+            // (and the wire's `UNSPECIFIED`, decoded to `Allow` upstream)
+            // keeps the fail-open release with an honest counter — the
+            // coordinator is shared with the capture path, so this also
+            // covers the window before Core's first rule apply. A `deny`
+            // service never silently fails open: the packet is refused.
+            if scope.on_unavailable == hydra_domain::UnavailablePolicy::Deny {
+                self.counters
+                    .unavailable_deny
+                    .fetch_add(1, Ordering::Relaxed);
+                return InlineVerdict::Drop;
+            }
             self.counters
                 .unavailable_allow
                 .fetch_add(1, Ordering::Relaxed);
             return InlineVerdict::Accept;
         };
 
-        let fields = evaluation_fields(&envelope, incomplete, direction);
+        let fields = evaluation_fields(&envelope, packet.original_len, incomplete, direction);
         let context = hydra_domain::EvaluationContext {
             service_id: &scope.service_id,
             transport: match scope.transport {
@@ -321,9 +349,13 @@ impl InlineEngine {
                 stats.hit(&hit.rule_id);
             }
         }
-        if let Some(hydra_domain::Action::DropPacket) = evaluation.action
+        if let Some(hydra_domain::Action::DropPacket | hydra_domain::Action::DropDatagram) =
+            evaluation.action
             && evaluation.hits.iter().any(|h| h.blocked)
         {
+            // A datagram drop is terminal on a UDP scope exactly like a
+            // packet drop: the compile refuses `drop_datagram` for TCP
+            // services, so this never downgrades a TCP packet.
             return InlineVerdict::Drop;
         }
         if evaluation.action.is_some() {
@@ -342,10 +374,11 @@ impl InlineEngine {
     /// is counted (`kernel_overflow`).
     ///
     /// A checker Match maps onto the rule's action exactly like a regex hit;
-    /// NoMatch continues to the next rule; any Unknown (timeout, missing
-    /// program, pool unavailable, spawn failure) applies that rule's
-    /// `inspection.on_error` disposition and is always counted — a fail-open
-    /// release is never silent.
+    /// NoMatch continues to the next rule. An Unknown (timeout, missing
+    /// program, pool unavailable, spawn failure) always counts: a deny
+    /// disposition fails closed immediately, an allow disposition records
+    /// and continues so a broken higher-priority rule can never shadow a
+    /// lower one — a fail-open release is never silent.
     fn decide_python(
         &self,
         snapshot: &hydra_filter_engine::CompiledSnapshot,
@@ -380,7 +413,9 @@ impl InlineEngine {
                     }
                     // First match decides, identical to the regex mapping.
                     return match snapshot.rule_action(rule_id) {
-                        Some(hydra_domain::Action::DropPacket) => InlineVerdict::Drop,
+                        Some(
+                            hydra_domain::Action::DropPacket | hydra_domain::Action::DropDatagram,
+                        ) => InlineVerdict::Drop,
                         _ => InlineVerdict::Accept,
                     };
                 }
@@ -393,15 +428,20 @@ impl InlineEngine {
                         spec.on_error == hydra_domain::InspectionFallback::Deny
                     });
                     if deny {
+                        // Fail closed immediately: an unknown from a deny
+                        // rule never gets a second chance to leak bytes.
                         self.counters
                             .checker_fail_deny
                             .fetch_add(1, Ordering::Relaxed);
                         return InlineVerdict::Drop;
                     }
+                    // An allow disposition records the unknown and
+                    // *continues*: a higher-priority rule whose checker
+                    // answered unknown must never shadow a lower rule that
+                    // still governs this packet.
                     self.counters
                         .checker_fail_allow
                         .fetch_add(1, Ordering::Relaxed);
-                    return InlineVerdict::Accept;
                 }
             }
         }
@@ -473,9 +513,13 @@ impl InlineEngine {
 }
 
 /// Evaluation fields for one queued packet. `raw.bytes` is the captured
-/// transport payload; packet-local metadata fields mirror the shared contract.
+/// transport payload; packet-local metadata fields mirror the shared
+/// contract. `packet.size` is the pre-truncation wire length the kernel
+/// reported (`original_len`), so a rule bound over it survives capture
+/// truncation instead of shrinking to the copied window.
 fn evaluation_fields(
     envelope: &queue::PacketEnvelope,
+    original_len: u32,
     incomplete: bool,
     direction: crate::flows::Direction,
 ) -> BTreeMap<String, FieldValue> {
@@ -485,6 +529,10 @@ fn evaluation_fields(
         FieldValue::Bytes(envelope.payload_bytes().to_vec()),
     );
     fields.insert("raw.truncated".to_owned(), FieldValue::Bool(incomplete));
+    fields.insert(
+        "packet.size".to_owned(),
+        FieldValue::Uint(u64::from(original_len)),
+    );
     fields.insert(
         "direction".to_owned(),
         FieldValue::String(direction.as_str().to_owned()),

@@ -143,6 +143,24 @@ impl PythonPool {
         self.config.program_root.join(format!("{rule_id}.py"))
     }
 
+    /// Safe program identity: the resolved script must be a regular file
+    /// (never a symlink), owned by Guard and not group/world-writable. A
+    /// symlinked or externally-writable path is not a program, so the rule
+    /// is `Unknown("no_program")` rather than executing arbitrary linked
+    /// content. Read bits are acceptable: the program root itself is a
+    /// private 0700 directory validated by `prepare_program_root`.
+    fn program_identity_ok(&self, rule_id: &str) -> bool {
+        use nix::unistd::Uid;
+        use std::os::unix::fs::MetadataExt;
+        self.program_path(rule_id)
+            .symlink_metadata()
+            .is_ok_and(|meta| {
+                meta.is_file()
+                    && meta.uid() == Uid::effective().as_raw()
+                    && meta.mode() & 0o022 == 0
+            })
+    }
+
     /// Check one rule's payload. `payload` is the captured bytes of the
     /// message/packet the rule governs.
     pub async fn check(&self, request: &CheckRequest) -> PythonOutcome {
@@ -150,8 +168,7 @@ impl PythonPool {
         if !valid_id(rule_id) {
             return PythonOutcome::Unknown("invalid_rule_id");
         }
-        let script = self.program_path(rule_id);
-        if !script.is_file() {
+        if !self.program_identity_ok(rule_id) {
             return PythonOutcome::Unknown("no_program");
         }
         let options = SpawnOptions {
@@ -182,7 +199,16 @@ impl PythonPool {
                 Err(SupervisorError::Oversize) => return PythonOutcome::Unknown("oversize"),
                 Err(SupervisorError::Restarting) => continue,
                 Err(SupervisorError::SpawnFailed) => return PythonOutcome::Unknown("spawn_failed"),
+                Err(SupervisorError::SpawnBudgetExhausted) => {
+                    return PythonOutcome::Unknown("spawn_budget");
+                }
                 Err(SupervisorError::WorkerExited) => return PythonOutcome::Unknown("worker_exit"),
+                Err(SupervisorError::IpcWriteFailed) => {
+                    return PythonOutcome::Unknown("ipc_write_failed");
+                }
+                Err(SupervisorError::IpcReadFailed) => {
+                    return PythonOutcome::Unknown("ipc_read_failed");
+                }
                 Err(SupervisorError::TimedOut) => return PythonOutcome::Unknown("timeout"),
             }
         }
@@ -191,7 +217,7 @@ impl PythonPool {
 
     /// Whether the pool has a provisioned program for a rule.
     pub fn has_program(&self, rule_id: &str) -> bool {
-        self.program_path(rule_id).is_file()
+        self.program_identity_ok(rule_id)
     }
 }
 
@@ -394,6 +420,46 @@ mod tests {
         assert!(base(0).validate().is_err());
         assert!(base(1001).validate().is_err());
         assert!(base(20).validate().is_ok());
+    }
+
+    /// A program reached through a symlink is refused: the script the rule
+    /// resolves to must be a regular private file, never a link into
+    /// arbitrary filesystem content.
+    #[tokio::test]
+    async fn program_symlink_is_not_a_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hydra-py-sym-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("target-{}.py", uuid::Uuid::new_v4()));
+        std::fs::write(&outside, "def raw_filter(p): return 'drop'").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("rule.py")).unwrap();
+        let pool = pool(&root);
+        assert!(!pool.has_program("rule"));
+        assert_eq!(
+            pool.check(&raw("rule", b"x")).await,
+            PythonOutcome::Unknown("no_program")
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(outside);
+    }
+
+    /// A program that is group/world-writable is refused: only Guard may
+    /// write the scripts it executes.
+    #[test]
+    fn program_with_loose_mode_is_not_a_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("hydra-py-mod-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("rule.py");
+        std::fs::write(&script, "def raw_filter(p): return 'drop'").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let pool = pool(&root);
+        assert!(!pool.has_program("rule"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

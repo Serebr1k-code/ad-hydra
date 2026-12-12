@@ -419,6 +419,9 @@ mod tests {
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![21080],
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         }
         .index(&std::collections::HashMap::from([(
@@ -729,6 +732,9 @@ mod tests {
                 local_address: "10.213.77.1".parse().unwrap(),
                 ports: vec![port],
                 inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: None,
+                relay: None,
             }],
         }
         .index(&std::collections::HashMap::from([(

@@ -91,7 +91,10 @@ fn scope() -> ScopeIndex {
             interface: "lab0".into(),
             local_address: "10.213.77.1".parse().unwrap(),
             ports: vec![21080],
+            on_unavailable: Default::default(),
             inspection_mode: hydra_domain::InspectionMode::Observe,
+            decoder: None,
+            relay: None,
         }],
     };
     plan.index(&std::collections::HashMap::from([(
@@ -343,6 +346,30 @@ fn counters_from_an_older_object_read_eight_slots_and_zero_the_ambient_one() {
     .expect("a current object is readable");
     assert_eq!(counters.ambient_non_ip, 9);
     assert!(!counters.indicates_loss(), "ambient alone is not loss");
+}
+
+/// A well-formed packet that matched no configured scope is either ambient
+/// traffic on the interface or a window in which no scope was published: it is
+/// never **provable** in-scope loss, so it must not degrade capture by itself.
+/// It stays observable in the status loss map. (Report R27: an interface with
+/// post-apply foreign traffic must not be permanently degraded.)
+#[test]
+fn scope_miss_alone_is_not_in_scope_loss() {
+    let counters = KernelCounters {
+        scope_miss: 4096,
+        ..KernelCounters::default()
+    };
+    assert!(
+        !counters.indicates_loss(),
+        "scope_miss is not provable in-scope loss"
+    );
+    // Genuine in-scope loss slots still degrade.
+    let real = KernelCounters {
+        scope_miss: 4096,
+        reserve_failures: 1,
+        ..KernelCounters::default()
+    };
+    assert!(real.indicates_loss());
 }
 
 #[test]

@@ -79,13 +79,20 @@ impl GuardControl for Rpc {
             .map(|p| p.stats())
             .unwrap_or_default();
         let live = self.live.as_ref().map(|l| l.snapshot()).unwrap_or_default();
-        let counters = self.supervisor.as_ref().and_then(|s| s.kernel_counters());
+        let counters_reading = self.supervisor.as_ref().and_then(|s| s.kernel_counters());
         let spool_degraded = spool.is_some_and(|spool| spool.status().degraded);
         // A userspace drain loss or an **in-scope** kernel loss counter means
         // capture is not complete for its scope; surface it as a degraded
-        // capture health. Ambient out-of-scope frames (`ambient_non_ip`) are
-        // reported but never severity-driving.
-        let degraded = capture_degraded(spool_degraded, live.drain_loss_total(), counters);
+        // capture health. Ambient out-of-scope frames (`ambient_non_ip`, and
+        // `scope_miss`, which names packets that never matched a scope) are
+        // reported but never severity-driving. An **unreadable** counter map is
+        // unavailable, never a healthy zero, and degrades capture because
+        // completeness cannot be proven without it.
+        let degraded = capture_degraded(
+            spool_degraded,
+            live.drain_loss_total(),
+            counters_reading.as_ref(),
+        );
         // The applied mirror revision is what the engine actually applied; the
         // persisted desired value is never reported as applied.
         let applied_mirror_revision = self
@@ -96,6 +103,8 @@ impl GuardControl for Rpc {
             .mirror
             .as_ref()
             .is_some_and(|engine| engine.status().health != MirrorHealth::Disabled);
+        let (counters_available, counters_unavailable_reason) =
+            counter_availability(counters_reading.as_ref());
         let capture_status = GuardCaptureStatus {
             durable: spool.is_some_and(|spool| spool.status().durable_seq > 0),
             spool_epoch_id: spool.map_or_else(String::new, |spool| spool.epoch().to_owned()),
@@ -114,10 +123,23 @@ impl GuardControl for Rpc {
             tcx_probe: probe_state(&kernel),
             cleanup_verified: false,
             attachments: attachment_rows(&kernel),
-            loss: loss_map(&pipeline, counters, &live),
+            loss: loss_map(
+                &pipeline,
+                counters_reading
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok().copied()),
+                &live,
+            ),
             dropped_events: pipeline.dropped_admission
                 + pipeline.mirror_dropped
                 + live.drain_loss_total(),
+            // Explicit counter availability and activation facts (additive
+            // capture health fields; see guard.proto 16-20).
+            counters_available,
+            counters_unavailable_reason,
+            kernel_scope_published: kernel.scope_published,
+            kernel_capture_bytes: kernel.capture_bytes.unwrap_or(0),
+            apply_gaps: self.supervisor.as_ref().map_or(0, |s| s.apply_gaps()),
         };
         let checker = self.rules.as_ref().and_then(|r| r.python_checker());
         // An unavailable inventory must not hide revisions, counters or connectivity.
@@ -147,20 +169,8 @@ impl GuardControl for Rpc {
                 .inline
                 .as_ref()
                 .and_then(|lifecycle| lifecycle.counters())
-                .map(|counters| InlineCounters {
-                    dropped: counters.get("dropped").copied().unwrap_or(0),
-                    accepts: counters.get("accepted").copied().unwrap_or(0),
-                    scope_miss: counters.get("scope_miss").copied().unwrap_or(0),
-                    incomplete_allow: counters.get("incomplete_allow").copied().unwrap_or(0),
-                    incomplete_deny: counters.get("incomplete_deny").copied().unwrap_or(0),
-                    unavailable_allow: counters.get("unavailable_allow").copied().unwrap_or(0),
-                    parse_failed_allow: counters.get("parse_failed_allow").copied().unwrap_or(0),
-                    admission_full: counters.get("admission_full").copied().unwrap_or(0),
-                    verdict_errors: counters.get("verdict_errors").copied().unwrap_or(0),
-                    queue_overflow: counters.get("kernel_overflow").copied().unwrap_or(0),
-                    checker_fail_allow: counters.get("checker_fail_allow").copied().unwrap_or(0),
-                    checker_fail_deny: counters.get("checker_fail_deny").copied().unwrap_or(0),
-                }),
+                .as_ref()
+                .map(inline_counters),
             kernel_available: kernel.available,
             capture: Some(capture_status),
             // Current table size, never a lifetime total.
@@ -173,6 +183,17 @@ impl GuardControl for Rpc {
             mirror_enabled,
             build_version: crate::BUILD_VERSION.into(),
             applied_rules_revision: self.rules.as_ref().map_or(0, |c| c.applied_revision()),
+            relay: self
+                .relay_rows()
+                .await
+                .into_iter()
+                .map(|row| hydra_wire::guard::RelayListenerStatus {
+                    service_id: row.service_id,
+                    port: u32::from(row.port),
+                    state: row.state,
+                    error_code: row.error_code,
+                })
+                .collect(),
             rule_hits: self
                 .rules
                 .as_ref()
@@ -206,69 +227,125 @@ impl GuardControl for Rpc {
                 )));
             }
         };
-        let Some(supervisor) = self.supervisor.as_ref() else {
-            // No supervisor means capture was not constructed (objectless build
-            // or capture disabled). Refuse instead of recording a fake applied
-            // revision.
+        // Relay plan (DECISIONS065): services carrying a relay destination are
+        // served by the relay listeners, not by the kernel capture scope. The
+        // flag pattern arrives on every snapshot and is also updatable at an
+        // unchanged services revision.
+        let pattern = Some(snapshot.flag_pattern.as_str()).filter(|p| !p.is_empty());
+        let (kernel_plan, relay_plan) = crate::relay::RelaySpec::partition(&validated.plan);
+        let kernel_snapshot = crate::grpc::snapshot::ValidatedSnapshot {
+            revision: validated.revision,
+            plan: kernel_plan,
+        };
+        // Kernel scope first: a kernel refusal leaves the relay plan untouched.
+        let kernel_result = if kernel_snapshot.plan.is_empty() {
+            // A real detach when a supervisor exists (a relay-only snapshot
+            // removes any previously attached kernel scope and advances the
+            // applied revision); a relay-only snapshot on a build without a
+            // supervisor needs no kernel at all.
+            match self.supervisor.as_ref() {
+                Some(supervisor) => supervisor.apply(&kernel_snapshot).await,
+                None => Ok(crate::capture::supervisor::ApplyReport {
+                    revision: validated.revision,
+                    started: false,
+                }),
+            }
+        } else {
+            match self.supervisor.as_ref() {
+                Some(supervisor) => supervisor.apply(&kernel_snapshot).await,
+                // No supervisor means capture was not constructed (objectless
+                // build or capture disabled). Refuse instead of recording a
+                // fake applied revision.
+                None => {
+                    return Ok(Response::new(ApplyResult {
+                        applied_revision: self.state.applied_services_revision(),
+                        applied: false,
+                        error_code: "kernel_unavailable".into(),
+                        error_message: "the capture supervisor is not available".into(),
+                        applied_at: Some(super::now()),
+                    }));
+                }
+            }
+        };
+        let report = match kernel_result {
+            Ok(report) => report,
+            Err(error) => {
+                return Ok(Response::new(ApplyResult {
+                    // The actual applied revision, never the rejected request's.
+                    applied_revision: self.state.applied_services_revision(),
+                    applied: false,
+                    error_code: error.code.into(),
+                    error_message: crate::state::runtime::bounded_error_text(
+                        error.message,
+                        MAX_APPLY_ERROR_BYTES,
+                    ),
+                    applied_at: Some(super::now()),
+                }));
+            }
+        };
+        // Relay listeners second (commit-or-restore inside the manager): a
+        // relay failure reports `applied: false` with the actually applied
+        // revision, exactly like an INLINE activation failure.
+        if let Some(relay) = self.relay.as_ref() {
+            if let Err(error) = relay.apply(relay_plan, pattern, validated.revision).await {
+                let message = crate::state::runtime::bounded_error_text(
+                    error.to_string(),
+                    MAX_APPLY_ERROR_BYTES,
+                );
+                self.state.set_error(Some(message.clone()));
+                return Ok(Response::new(ApplyResult {
+                    applied_revision: self.state.applied_services_revision(),
+                    applied: false,
+                    error_code: error.code.into(),
+                    error_message: message,
+                    applied_at: Some(super::now()),
+                }));
+            }
+        } else if !relay_plan.is_empty() {
             return Ok(Response::new(ApplyResult {
                 applied_revision: self.state.applied_services_revision(),
                 applied: false,
-                error_code: "kernel_unavailable".into(),
-                error_message: "the capture supervisor is not available".into(),
+                error_code: "relay_unavailable".into(),
+                error_message: "the relay manager is not available".into(),
                 applied_at: Some(super::now()),
             }));
-        };
-        match supervisor.apply(&validated).await {
-            Ok(report) => {
-                // The INLINE packet decision path activates after the kernel
-                // scope applied. Its activation is part of the apply's
-                // honesty: a service that requested inline but whose queue
-                // could not be installed is not "applied".
-                if let Some(inline) = self.inline.as_ref() {
-                    let scopes = crate::enforcement::inline::InlineScope::from_plan(
-                        &validated.plan.services,
-                    );
-                    match inline.update(&scopes) {
-                        Ok(_facts) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "inline activation failed");
-                            return Ok(Response::new(ApplyResult {
-                                applied_revision: self.state.applied_services_revision(),
-                                applied: false,
-                                error_code: "inline_activation_failed".into(),
-                                error_message: crate::state::runtime::bounded_error_text(
-                                    error.to_string(),
-                                    MAX_APPLY_ERROR_BYTES,
-                                ),
-                                applied_at: Some(super::now()),
-                            }));
-                        }
-                    }
-                }
-                Ok(Response::new(ApplyResult {
-                    applied_revision: report.revision,
-                    applied: true,
-                    error_code: String::new(),
-                    error_message: String::new(),
-                    applied_at: Some(super::now()),
-                }))
-            }
-            Err(error) => Ok(Response::new(ApplyResult {
-                // The actual applied revision, never the rejected request's.
-                applied_revision: self.state.applied_services_revision(),
-                applied: false,
-                error_code: error.code.into(),
-                // Bounded: a kernel load failure embeds the full verifier log
-                // (hundreds of KiB) and would blow the 256 KiB control encode
-                // budget, turning a precise failure into an undecodable reply.
-                // The full text is already in the journal via `State::set_error`.
-                error_message: crate::state::runtime::bounded_error_text(
-                    error.message,
-                    MAX_APPLY_ERROR_BYTES,
-                ),
-                applied_at: Some(super::now()),
-            })),
         }
+        // The INLINE packet decision path activates after the kernel scope
+        // applied. Its activation is part of the apply's honesty: a service
+        // that requested inline but whose queue could not be installed is not
+        // "applied".
+        if let Some(inline) = self.inline.as_ref() {
+            let scopes =
+                crate::enforcement::inline::InlineScope::from_plan(&validated.plan.services);
+            match inline.update(&scopes) {
+                Ok(_facts) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "inline activation failed");
+                    // The kernel scope applied, but the packet decision path
+                    // did not activate. The live state must say so: record the
+                    // failure where `get_status` surfaces it, and report
+                    // `applied: false` with the actually applied revision
+                    // (never the rejected request's).
+                    let message = crate::state::runtime::bounded_error_text(
+                        error.to_string(),
+                        MAX_APPLY_ERROR_BYTES,
+                    );
+                    self.state.set_error(Some(message.clone()));
+                    return Ok(Response::new(inline_activation_failure(
+                        self.state.applied_services_revision(),
+                        "inline_activation_failed",
+                        &message,
+                    )));
+                }
+            }
+        }
+        Ok(Response::new(ApplyResult {
+            applied_revision: report.revision,
+            applied: true,
+            error_code: String::new(),
+            error_message: String::new(),
+            applied_at: Some(super::now()),
+        }))
     }
 
     async fn apply_rule_snapshot(
@@ -508,6 +585,22 @@ fn rejected(applied: u64, rejection: Rejection) -> ApplyResult {
     }
 }
 
+/// The reply for an INLINE activation failure after the kernel scope applied:
+/// `applied: false`, the actually applied revision and a bounded message.
+fn inline_activation_failure(
+    applied_revision: u64,
+    code: &'static str,
+    message: &str,
+) -> ApplyResult {
+    ApplyResult {
+        applied_revision,
+        applied: false,
+        error_code: code.into(),
+        error_message: message.to_owned(),
+        applied_at: Some(super::now()),
+    }
+}
+
 fn probe_state(kernel: &KernelStatus) -> i32 {
     if !kernel.available {
         return TcxProbeState::Unsupported as i32;
@@ -583,14 +676,66 @@ fn loss_map(
 ///
 /// `ambient_non_ip` is intentionally not a term: an out-of-scope non-IP frame
 /// (ARP, IPv6 ND) was never capturable and must not make a live link read as
-/// degraded forever. In-scope kernel loss, userspace drain loss and spool
-/// degradation still do.
+/// degraded forever. `scope_miss` is not a term either: it names packets that
+/// matched no configured scope (ambient traffic, or no scope published), never
+/// provable in-scope loss. In-scope kernel loss, userspace drain loss, spool
+/// degradation and an **unreadable counter map** (which destroys the evidence
+/// either way) do.
 fn capture_degraded(
     spool_degraded: bool,
     drain_loss_total: u64,
-    counters: Option<KernelCounters>,
+    counters: Option<&Result<KernelCounters, crate::enforcement::KernelError>>,
 ) -> bool {
-    spool_degraded || drain_loss_total > 0 || counters.is_some_and(KernelCounters::indicates_loss)
+    spool_degraded
+        || drain_loss_total > 0
+        || match counters {
+            // No supervisor: no counters by construction; there is no capture
+            // to prove complete, so this alone does not degrade.
+            None => false,
+            Some(Ok(counters)) => counters.indicates_loss(),
+            // Unreadable counter map: unavailable, never a healthy zero, and
+            // degrades because completeness cannot be proven. The stable
+            // objectless-build code is the one exception: nothing is deployed
+            // to degrade, and `kernel_available=false` already says so.
+            Some(Err(error)) => error.code != "kernel_counters_unavailable",
+        }
+}
+
+/// Counter availability for the status reply. `false` always carries a reason:
+/// "the kernel counter map could not be read", or "this build has no kernel" —
+/// never a silent collapse to a measured zero.
+fn counter_availability(
+    counters: Option<&Result<KernelCounters, crate::enforcement::KernelError>>,
+) -> (bool, String) {
+    match counters {
+        Some(Ok(_)) => (true, String::new()),
+        Some(Err(error)) => (false, format!("{}: {}", error.code, error.message)),
+        None => (
+            false,
+            "built without --features kernel; no eBPF object is embedded".into(),
+        ),
+    }
+}
+
+/// Project the lifecycle's named counters onto the wire. Every counter is
+/// copied by name so a new reason is never collapsed into an existing one.
+fn inline_counters(counters: &std::collections::BTreeMap<&'static str, u64>) -> InlineCounters {
+    let get = |name: &str| counters.get(name).copied().unwrap_or(0);
+    InlineCounters {
+        dropped: get("dropped"),
+        accepts: get("accepted"),
+        scope_miss: get("scope_miss"),
+        incomplete_allow: get("incomplete_allow"),
+        incomplete_deny: get("incomplete_deny"),
+        unavailable_allow: get("unavailable_allow"),
+        parse_failed_allow: get("parse_failed_allow"),
+        admission_full: get("admission_full"),
+        verdict_errors: get("verdict_errors"),
+        queue_overflow: get("kernel_overflow"),
+        checker_fail_allow: get("checker_fail_allow"),
+        checker_fail_deny: get("checker_fail_deny"),
+        unavailable_deny: get("unavailable_deny"),
+    }
 }
 
 #[allow(clippy::result_large_err)] // tonic 0.12 handler signatures use tonic::Status.
@@ -610,6 +755,86 @@ pub(super) fn check_provenance(actor: Option<&v1::Actor>, request_id: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn unavailable_deny_is_reported_not_silently_dropped() {
+        let mut counters: BTreeMap<&'static str, u64> = BTreeMap::new();
+        counters.insert("unavailable_allow", 3);
+        counters.insert("unavailable_deny", 5);
+        let wire = inline_counters(&counters);
+        assert_eq!(wire.unavailable_allow, 3);
+        assert_eq!(wire.unavailable_deny, 5);
+        assert_eq!(wire.dropped, 0);
+    }
+
+    #[test]
+    fn inline_activation_failure_reports_applied_false_with_the_live_revision() {
+        let reply = inline_activation_failure(7, "inline_activation_failed", "queue bind failed");
+        assert!(!reply.applied);
+        assert_eq!(reply.applied_revision, 7);
+        assert_eq!(reply.error_code, "inline_activation_failed");
+        assert_eq!(reply.error_message, "queue bind failed");
+    }
+
+    #[test]
+    /// A failed or unreadable kernel counter map is **unavailable**, never a
+    /// healthy zero: it must degrade capture because completeness cannot be
+    /// proven. The objectless build has no counters by construction: honest.
+    fn unreadable_kernel_counters_are_unavailable_and_degrade() {
+        let reading: Option<Result<KernelCounters, crate::enforcement::KernelError>> =
+            Some(Err(crate::enforcement::KernelError::new(
+                "kernel_counter_read",
+                "counter slot 5: map read failed",
+            )));
+        assert!(capture_degraded(false, 0, reading.as_ref()));
+        // The objectless build reports `kernel_counters_unavailable`: no kernel
+        // is deployed, `kernel_available=false` says so, and this alone does
+        // not degrade.
+        let objectless = Some(Err::<KernelCounters, crate::enforcement::KernelError>(
+            crate::enforcement::KernelError::new(
+                "kernel_counters_unavailable",
+                "this kernel backend has no counters",
+            ),
+        ));
+        assert!(!capture_degraded(false, 0, objectless.as_ref()));
+        assert!(!capture_degraded(false, 0, None));
+        let counters = KernelCounters {
+            scope_miss: 1,
+            ..KernelCounters::default()
+        };
+        let reading = Some(Ok(counters));
+        assert!(!capture_degraded(false, 0, reading.as_ref()));
+        let lossy = KernelCounters {
+            unsupported_shape: 1,
+            ..KernelCounters::default()
+        };
+        let reading = Some(Ok(lossy));
+        assert!(capture_degraded(false, 0, reading.as_ref()));
+    }
+
+    #[test]
+    /// The status fields distinguish "counters unavailable" (with a reason)
+    /// from a measured zero, and activation facts from build capabilities.
+    fn counter_availability_and_activation_facts_are_reported() {
+        let (available, reason) = counter_availability(Some(&Err::<
+            KernelCounters,
+            crate::enforcement::KernelError,
+        >(
+            crate::enforcement::KernelError::new("kernel_map_missing", "COUNTERS"),
+        )));
+        assert!(!available);
+        assert!(reason.contains("kernel_map_missing"));
+        let (available, reason) = counter_availability(Some(&Ok(KernelCounters::default())));
+        assert!(available);
+        assert_eq!(reason, "");
+        let (available, reason) = counter_availability(None);
+        assert!(!available, "no supervisor means no counters at all");
+        assert!(
+            reason.contains("kernel"),
+            "the reason names the build, got {reason:?}"
+        );
+    }
 
     #[test]
     fn provenance_is_validated_the_same_way_as_the_proxy() {
@@ -700,13 +925,19 @@ mod tests {
 
         let counters = KernelCounters {
             scope_miss: 4,
-            reserve_failures: 1,
             ..KernelCounters::default()
         };
         let loss = loss_map(&pipeline, Some(counters), &live);
         assert_eq!(loss.get("kernel_scope_miss"), Some(&4));
-        assert_eq!(loss.get("kernel_reserve_failed"), Some(&1));
-        assert!(counters.indicates_loss());
+        // scope_miss is observable but is not provable in-scope loss; a genuine
+        // in-scope failure slot still is.
+        assert!(!counters.indicates_loss());
+        let lossy = KernelCounters {
+            scope_miss: 4,
+            reserve_failures: 1,
+            ..KernelCounters::default()
+        };
+        assert!(lossy.indicates_loss());
     }
 
     #[test]
@@ -724,7 +955,8 @@ mod tests {
         assert_eq!(loss.get("kernel_ambient_non_ip"), Some(&9));
         // ...but it is not in-scope loss and does not degrade capture.
         assert!(!ambient.indicates_loss());
-        assert!(!capture_degraded(false, 0, Some(ambient)));
+        let reading = Ok::<_, crate::enforcement::KernelError>(ambient);
+        assert!(!capture_degraded(false, 0, Some(&reading)));
 
         // In-scope unsupported shapes still degrade, fail closed.
         let in_scope = KernelCounters {
@@ -733,10 +965,12 @@ mod tests {
             ..KernelCounters::default()
         };
         assert!(in_scope.indicates_loss());
-        assert!(capture_degraded(false, 0, Some(in_scope)));
+        let reading = Ok::<_, crate::enforcement::KernelError>(in_scope);
+        assert!(capture_degraded(false, 0, Some(&reading)));
 
         // A userspace drain loss and a degraded spool are unaffected.
-        assert!(capture_degraded(false, 1, Some(ambient)));
+        let reading = Ok::<_, crate::enforcement::KernelError>(ambient);
+        assert!(capture_degraded(false, 1, Some(&reading)));
         assert!(capture_degraded(true, 0, None));
     }
 }

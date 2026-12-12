@@ -55,12 +55,19 @@ const SCOPES_MAP: &str = "SCOPES";
 const SCOPE_COUNT_MAP: &str = "SCOPE_COUNT";
 const EVENTS_MAP: &str = "EVENTS";
 const COUNTERS_MAP: &str = "COUNTERS";
+const CONFIG_MAP: &str = "CONFIG";
 
 pub struct AyaKernel {
     object: Option<Ebpf>,
     digest: Option<String>,
     probe: bool,
     probe_attempted: bool,
+    /// Whether the scope maps are currently published (activation fact).
+    published: bool,
+    /// The configured capture length, clamped to the ABI window, published to
+    /// the kernel `CONFIG` map at every apply so the kernel's `capture_len()`
+    /// agrees with the operator's preview setting instead of the ABI default.
+    capture_bytes: u32,
 }
 
 /// One live attached instance. Both link handles are owned here, so dropping
@@ -80,6 +87,8 @@ impl Attachment for AyaAttachment {
 
 impl AyaKernel {
     pub fn new(config: crate::config::KernelConfig) -> Self {
+        let capture_bytes =
+            hydra_ebpf_common::clamp_capture_bytes(u64::from(config.capture_bytes)) as u32;
         let digest = Some(sha256_hex(EMBEDDED_OBJECT));
         if let Err(error) =
             verify_digest(config.expected_object_sha256.as_deref(), digest.as_deref())
@@ -89,6 +98,8 @@ impl AyaKernel {
                 digest: Some(format!("rejected:{}", error.code)),
                 probe: false,
                 probe_attempted: false,
+                published: false,
+                capture_bytes,
             };
         }
         match Ebpf::load(EMBEDDED_OBJECT) {
@@ -97,12 +108,16 @@ impl AyaKernel {
                 digest,
                 probe: false,
                 probe_attempted: false,
+                published: false,
+                capture_bytes,
             },
             Err(error) => Self {
                 object: None,
                 digest: Some(format!("load_failed:{error}")),
                 probe: false,
                 probe_attempted: false,
+                published: false,
+                capture_bytes,
             },
         }
     }
@@ -197,10 +212,43 @@ impl AyaKernel {
         // `SCOPES` is **one** map value holding the whole flat table, not 128
         // separate `u64` entries. Each step takes its own short `map_mut` borrow
         // so the two maps are never borrowed mutably at the same time.
+        Self::write_capture_bytes(object, self.capture_bytes)?;
         Self::write_scope_count(object, 0)?;
         Self::write_scope_table(object, &table)?;
         Self::write_scope_count(object, count)?;
+        self.published = true;
         Ok(())
+    }
+
+    /// Write the configured capture length to the kernel `CONFIG` map so the
+    /// kernel's `capture_len()` honors the operator's preview setting instead
+    /// of silently using the ABI default. The value is clamped with the same
+    /// shared function the kernel applies, so both sides agree. The slot holds
+    /// one `u64`, so a packet can never observe a torn write.
+    fn write_capture_bytes(object: &mut Ebpf, capture_bytes: u32) -> Result<(), KernelError> {
+        let map = object
+            .map_mut(CONFIG_MAP)
+            .ok_or_else(|| KernelError::new("kernel_map_missing", "CONFIG"))?;
+        let mut config: Array<&mut MapData, u64> = Array::try_from(map)
+            .map_err(|error| KernelError::new("kernel_map_type", error.to_string()))?;
+        // The capture-length slot is index 0, so only an empty map cannot hold it.
+        if config.len() == 0 {
+            return Err(KernelError::new(
+                "kernel_map_shape",
+                format!(
+                    "CONFIG must expose at least {} entries, found {}",
+                    hydra_ebpf_common::CONFIG_CAPTURE_BYTES + 1,
+                    config.len()
+                ),
+            ));
+        }
+        config
+            .set(
+                hydra_ebpf_common::CONFIG_CAPTURE_BYTES,
+                &u64::from(capture_bytes),
+                0,
+            )
+            .map_err(|error| KernelError::new("config_capture_bytes", error.to_string()))
     }
 
     /// Write the single `SCOPE_COUNT` value. The map has exactly one entry; a
@@ -342,6 +390,7 @@ impl AyaKernel {
     /// this, and the object last. The maps are never pinned, so dropping the
     /// object releases them.
     fn unpublish(&mut self) -> Result<(), KernelError> {
+        self.published = false;
         let Some(object) = self.object.as_mut() else {
             return Ok(());
         };
@@ -373,7 +422,9 @@ impl AyaKernel {
         })
     }
 
-    /// Read the kernel per-CPU counters. Missing map is explicit, never zero.
+    /// Read the kernel per-CPU counters. A failure is returned explicitly, never
+    /// collapsed into `None` or a healthy zero: the four distinct kernel error
+    /// codes are preserved for status reporting.
     ///
     /// The `COUNTERS` map is append-only, so the snapshot is bounded by the
     /// entries the loaded object actually exposes: an older object has no
@@ -426,6 +477,9 @@ impl KernelBackend for AyaKernel {
             // The manager owns and reports the live attachment; the kernel keeps
             // no hidden link copy that could disagree with it.
             attachment: None,
+            // Activation facts, not build capabilities.
+            scope_published: self.published,
+            capture_bytes: Some(self.capture_bytes),
             detail: match &self.digest {
                 Some(digest) if digest.starts_with("rejected:") => digest.clone(),
                 Some(digest) if digest.starts_with("load_failed:") => digest.clone(),
@@ -444,8 +498,8 @@ impl KernelBackend for AyaKernel {
         Ok(Some(super::CaptureSource::Aya(ring)))
     }
 
-    fn read_counters(&mut self) -> Option<KernelCounters> {
-        self.counters().ok()
+    fn read_counters(&mut self) -> Result<KernelCounters, KernelError> {
+        self.counters()
     }
 
     fn apply_scope(&mut self, plan: &AttachPlan) -> Result<(), KernelError> {

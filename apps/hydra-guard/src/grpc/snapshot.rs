@@ -239,6 +239,49 @@ mod tests {
         );
     }
 
+    /// A Core snapshot that declares `on_unavailable=deny` for an INLINE
+    /// service must carry that policy through the wire→domain→plan conversion
+    /// unchanged; `deny` outside INLINE is refused, never weakened to allow.
+    #[test]
+    fn the_unavailable_policy_survives_the_wire_conversion() {
+        let deny_backend = |mode: v1::InspectionMode, policy: v1::UnavailablePolicy| {
+            let mut service = guard_service(21080);
+            let backend = service.backend.as_mut().unwrap();
+            backend.inspection_mode = mode as i32;
+            backend.guard.as_mut().unwrap().on_unavailable = policy as i32;
+            service
+        };
+        // INLINE + deny: carried unchanged into the plan.
+        let validated = validate_request(
+            &request(
+                8,
+                vec![deny_backend(
+                    v1::InspectionMode::Inline,
+                    v1::UnavailablePolicy::Deny,
+                )],
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            validated.plan.services[0].on_unavailable,
+            hydra_domain::UnavailablePolicy::Deny
+        );
+        // Deny outside INLINE: typed refusal, never a silent fail-open.
+        let error = validate_request(
+            &request(
+                9,
+                vec![deny_backend(
+                    v1::InspectionMode::Observe,
+                    v1::UnavailablePolicy::Deny,
+                )],
+            ),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "unavailable_policy_unsupported", "{error:?}");
+    }
+
     #[test]
     fn inline_mode_follows_inline_availability() {
         let mut service = guard_service(21080);

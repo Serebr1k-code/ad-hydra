@@ -66,7 +66,7 @@ pub(crate) fn ensure_private_root(root: &Path) -> Result<(), SinkError> {
                     "archive root is not a directory",
                 ));
             }
-            set_mode(root, 0o700)?;
+            tighten_to_private(root)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(root)
@@ -75,6 +75,25 @@ pub(crate) fn ensure_private_root(root: &Path) -> Result<(), SinkError> {
         }
         Err(error) => return Err(SinkError::io(SinkErrorKind::Permission, error)),
     }
+    Ok(())
+}
+
+/// Restrict an existing path to owner-only access **only when needed**: a directory the operator
+/// already made private (no group/other permission bits) is never chmodded, so an unusual but
+/// private mode chosen deliberately (for example read-only `0o500`) is preserved.
+#[cfg(unix)]
+fn tighten_to_private(path: &Path) -> Result<(), SinkError> {
+    let metadata =
+        fs::metadata(path).map_err(|error| SinkError::io(SinkErrorKind::Permission, error))?;
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0 {
+        set_mode(path, 0o700)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_to_private(_path: &Path) -> Result<(), SinkError> {
     Ok(())
 }
 
@@ -100,7 +119,7 @@ fn ensure_archive_dir(root: &Path, archive_id: &str) -> Result<PathBuf, SinkErro
                     "archive path exists but is not a directory",
                 ));
             }
-            set_mode(&dir, 0o700)?;
+            tighten_to_private(&dir)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match fs::create_dir(&dir) {
@@ -430,12 +449,31 @@ impl MirrorSink for ArchiveSink {
             // Truncate any partially written frame back to the last good offset so the file stays
             // a valid frame stream, and do not count the discarded bytes.
             let truncated = file.set_len(good_offset).is_ok();
-            state.file = None;
-            state.file_path = None;
-            if !truncated {
-                state.file_bytes = state.file_bytes.saturating_add(written);
-                state.total_bytes = state.total_bytes.saturating_add(written);
+            // The handle is dropped when `state.file` is cleared below.
+            // The file is no longer the active sink file, but it still exists on disk with
+            // whatever bytes survived. Register it as a closed entry so retention (cleanup)
+            // accounts for and eventually removes it — an unregistered file would sit outside
+            // the retention accounting forever (plan 2026-12-12 archive accounting fix). The
+            // bytes already counted (through `file_bytes`) stay counted; only a failed truncation
+            // leaves *extra* uncounted on-disk bytes, which are added here.
+            let extra_bytes = if truncated { 0 } else { written };
+            if let Some(path) = state.file_path.take() {
+                let entry_bytes = state.file_bytes.saturating_add(extra_bytes);
+                let entry = FileEntry {
+                    path,
+                    bytes: entry_bytes,
+                    records: state.file_records,
+                    created_ms: state.file_created_ms,
+                    seq: state.file_seq,
+                };
+                state.files.push(entry);
+                state.total_bytes = state.total_bytes.saturating_add(extra_bytes);
             }
+            state.file = None;
+            state.file_bytes = 0;
+            state.file_records = 0;
+            state.file_created_ms = 0;
+            state.file_seq = 0;
             let sink_error = SinkError::io(map_io_kind(&error), error);
             return Err(self.poison(&mut state, sink_error));
         }
@@ -1265,5 +1303,80 @@ mod tests {
         let records = read_archive_file(fresh).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payload.as_ref(), b"fresh");
+    }
+
+    /// A root that is already private is not chmodded: a deliberately unusual but private mode
+    /// (here read-only 0o500) survives construction. A permissive root is still tightened.
+    #[test]
+    fn existing_private_root_mode_is_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new();
+        let ro = temp.path().join("private");
+        fs::create_dir_all(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+        ensure_private_root(&ro).unwrap();
+        assert_eq!(
+            fs::metadata(&ro).unwrap().permissions().mode() & 0o777,
+            0o500,
+            "already-private root must not be chmodded"
+        );
+
+        let open = temp.path().join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_root(&open).unwrap();
+        assert_eq!(
+            fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a permissive root must be tightened to owner-only"
+        );
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A frame write failure must leave the archive file inside the retention accounting, so a
+    /// later retention pass (or archive reopen) removes it instead of leaking it on disk forever.
+    #[test]
+    fn failed_frame_write_keeps_the_file_accounted_for_retention() {
+        let temp = TempDir::new();
+        let archive = sink(temp.path(), limits(), ArchiveLimits::default());
+        // One successful write opens the active file (header + one frame). Then put the active
+        // handle into a state where the next write fails: /dev/full always returns ENOSPC.
+        // `file_path` stays a real file inside the archive so retention can delete it.
+        archive
+            .write(&Arc::new(test_record(1, b"payload")))
+            .expect("first write opens the file and succeeds");
+        let real_path = {
+            let mut state = archive.lock();
+            state
+                .file
+                .take()
+                .expect("active file is open after a successful write");
+            let path = state.file_path.clone().unwrap();
+            let full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .expect("open /dev/full (Linux)");
+            state.file = Some(full);
+            path
+        };
+        let real_bytes = fs::metadata(&real_path).unwrap().len();
+        let bytes_before = archive.lock().total_bytes;
+        let result = archive.write(&Arc::new(test_record(2, b"payload")));
+        assert!(result.is_err(), "write to /dev/full must fail");
+        let state = archive.lock();
+        assert!(
+            state.files.iter().any(|entry| entry.path == real_path),
+            "the failed file must be registered for retention"
+        );
+        let entry = state
+            .files
+            .iter()
+            .find(|entry| entry.path == real_path)
+            .unwrap();
+        assert_eq!(entry.bytes, real_bytes, "surviving bytes are accounted");
+        assert_eq!(entry.records, 1);
+        // Surviving bytes stay counted; a failed truncation can only add the partial-frame bytes.
+        assert!(state.total_bytes >= bytes_before);
+        assert!(state.poisoned);
     }
 }

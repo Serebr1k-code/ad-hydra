@@ -73,6 +73,10 @@ impl KernelBackend for UnavailableKernel {
             cleanup_verified: false,
             attachment: None,
             detail: self.detail.clone(),
+            // Nothing is published and no capture length is configured: the
+            // objectless build reports both honestly instead of defaults.
+            scope_published: false,
+            capture_bytes: None,
         }
     }
 
