@@ -217,7 +217,7 @@ async fn history_serves_the_first_small_ping_after_commit() {
             _ => None,
         })
         .expect("capture message");
-    let outcome = pipeline.read_sample(&message_id, 4096, 1_765_000_000_000);
+    let outcome = pipeline.read_sample(&message_id, 1_765_000_000_000);
     match outcome {
         crate::history::ReadOutcome::Found { preview, .. } => {
             assert_eq!(&*preview, b"PING");
@@ -227,7 +227,7 @@ async fn history_serves_the_first_small_ping_after_commit() {
     // ACK is diagnostic only and never erases the preview Core may still show.
     pipeline.acknowledge(9);
     assert!(matches!(
-        pipeline.read_sample(&message_id, 4096, 1_765_000_000_000 + 1),
+        pipeline.read_sample(&message_id, 1_765_000_000_000 + 1),
         crate::history::ReadOutcome::Found { .. }
     ));
     assert_eq!(pipeline.history_stats().acked_through, 9);

@@ -55,7 +55,13 @@ pub const BUFFER_BYTES: usize = 64 * 1024;
 /// UDP client mappings expire after this idle time.
 pub const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Maximum concurrent UDP client mappings per listener.
-pub const MAX_UDP_MAPPINGS: usize = 1024;
+///
+/// Each mapping holds one upstream socket, so the cap must leave room inside a
+/// process fd budget (the default soft `RLIMIT_NOFILE` on the deployment host
+/// is 1024, shared with capture spool files, listeners and the diagnostics
+/// socket). Mappings idle-expire long before this backstop is reached; the cap
+/// only bounds a simultaneous client flood.
+pub const MAX_UDP_MAPPINGS: usize = 512;
 /// Maximum UDP datagram payload (the protocol maximum).
 pub const MAX_DATAGRAM_BYTES: usize = 65507;
 /// Maximum listeners across the whole manager (bounded apply size).
@@ -1026,6 +1032,12 @@ async fn run_udp(
 ) {
     let mut mappings: HashMap<SocketAddr, UdpMapping> = HashMap::new();
     let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
+    // Idle mappings are swept by age, not only by the cap: the lab (and any
+    // traffic source that opens a new client port per exchange) would otherwise
+    // accumulate one upstream socket per client address up to the cap, which
+    // with a 1024 soft fd limit exhausts the process budget (accept, spool and
+    // diagnostics then fail with EMFILE and Guard goes deaf while alive).
+    let mut last_sweep = std::time::Instant::now();
     loop {
         let received = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -1035,6 +1047,11 @@ async fn run_udp(
             row.fail("relay_recv_failed");
             break;
         };
+        // Sweep idle mappings at most once per second (bounded work per recv).
+        if last_sweep.elapsed() >= Duration::from_secs(1) {
+            prune_idle_mappings(&mut mappings, UDP_IDLE, &telemetry);
+            last_sweep = std::time::Instant::now();
+        }
         // Get or create the client's upstream mapping.
         let mapping = match mappings.get_mut(&client) {
             Some(mapping) => {
@@ -1127,6 +1144,29 @@ async fn run_udp(
     for (_, mapping) in mappings.drain() {
         mapping.cancel.cancel();
     }
+}
+
+/// Remove mappings idle longer than `idle`, closing their upstream sockets.
+/// Returns the number of expired mappings. Pure bookkeeping: each removed
+/// mapping's return-path task is cancelled and its flow is closed with the
+/// truthful `mapping_expired` reason.
+fn prune_idle_mappings(
+    mappings: &mut HashMap<SocketAddr, UdpMapping>,
+    idle: Duration,
+    telemetry: &RelayTelemetry,
+) -> usize {
+    let expired: Vec<SocketAddr> = mappings
+        .iter()
+        .filter(|(_, mapping)| mapping.last_used.elapsed() > idle)
+        .map(|(addr, _)| *addr)
+        .collect();
+    for addr in &expired {
+        if let Some(mapping) = mappings.remove(addr) {
+            mapping.cancel.cancel();
+            telemetry.flow_closed(&mapping.flow, "mapping_expired");
+        }
+    }
+    expired.len()
 }
 
 /// The upstream -> client return path of one UDP mapping: one bounded task per

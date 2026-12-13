@@ -406,11 +406,11 @@ impl CapturePipeline {
             .acknowledge(through_sequence);
     }
 
-    pub fn read_sample(&self, message_id: &str, max_bytes: usize, now_ms: u64) -> ReadOutcome {
+    pub fn read_sample(&self, message_id: &str, now_ms: u64) -> ReadOutcome {
         self.history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .read(message_id, max_bytes, now_ms)
+            .read(message_id, now_ms)
     }
 
     pub fn evict_expired(&self, now_ms: u64) {

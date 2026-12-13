@@ -587,7 +587,7 @@ fn the_connection_bound_is_the_documented_constant() {
     assert_eq!(IDLE_TIMEOUT, Duration::from_secs(300));
     assert_eq!(BUFFER_BYTES, 64 * 1024);
     assert_eq!(UDP_IDLE, Duration::from_secs(60));
-    assert_eq!(MAX_UDP_MAPPINGS, 1024);
+    assert_eq!(MAX_UDP_MAPPINGS, 512);
     assert_eq!(MAX_DATAGRAM_BYTES, 65507);
 }
 
@@ -928,7 +928,7 @@ async fn udp_relays_datagrams_both_ways() {
 /// mapping bound is the documented constant.
 #[test]
 fn udp_limits_are_the_documented_constants() {
-    assert_eq!(MAX_UDP_MAPPINGS, 1024);
+    assert_eq!(MAX_UDP_MAPPINGS, 512);
     assert_eq!(MAX_DATAGRAM_BYTES, 65507);
     assert_eq!(UDP_IDLE, Duration::from_secs(60));
 }
@@ -1279,4 +1279,77 @@ async fn a_probe_and_a_large_datagram_get_distinct_observations() {
     assert_eq!(stats.oversize, 0, "{stats:?}");
     relay.shutdown().await;
     std::fs::remove_dir_all(directory).ok();
+}
+
+/// Idle UDP mappings are swept by age, not only by the LRU cap. A traffic
+/// source that opens a new client port per exchange (the lab generator does)
+/// would otherwise accumulate one upstream socket per client address up to
+/// `MAX_UDP_MAPPINGS` — which with a 1024 soft fd limit exhausts the process
+/// budget and makes accept/spool/diagnostics fail with EMFILE while Guard
+/// stays alive. This is the fix for the 2026-12-13 lab outage.
+#[tokio::test]
+async fn idle_udp_mappings_expire_by_age_and_close_their_upstream_sockets() {
+    let telemetry = RelayTelemetry::default();
+    let mut mappings: HashMap<SocketAddr, UdpMapping> = HashMap::new();
+
+    // Three clients: two idle past UDP_IDLE, one fresh.
+    for (i, age) in [
+        (0u16, UDP_IDLE + Duration::from_secs(1)),
+        (1, UDP_IDLE + Duration::from_secs(5)),
+        (2, Duration::from_secs(1)),
+    ]
+    .map(|(i, age)| (i, age))
+    {
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = tokio::net::UdpSocket::bind(bind_addr).await.unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        mappings.insert(
+            loopback(40_000 + i),
+            UdpMapping {
+                upstream: Arc::new(socket),
+                session: None,
+                cancel: cancel.clone(),
+                last_used: std::time::Instant::now() - age,
+                flow: telemetry.make_flow(
+                    "svc",
+                    Transport::Udp,
+                    loopback(24_011),
+                    loopback(40_000 + i),
+                ),
+            },
+        );
+    }
+    assert_eq!(mappings.len(), 3);
+
+    let expired = prune_idle_mappings(&mut mappings, UDP_IDLE, &telemetry);
+    assert_eq!(expired, 2, "both past-idle mappings must be expired");
+    assert_eq!(mappings.len(), 1, "only the fresh mapping survives");
+    assert!(mappings.contains_key(&loopback(40_002)));
+
+    // Sweeping again immediately expires nothing.
+    assert_eq!(prune_idle_mappings(&mut mappings, UDP_IDLE, &telemetry), 0);
+    assert_eq!(mappings.len(), 1);
+
+    // The surviving mapping's socket must still be usable.
+    mappings.get_mut(&loopback(40_002)).unwrap().last_used = std::time::Instant::now();
+    let fresh = mappings.get(&loopback(40_002)).unwrap();
+    fresh
+        .upstream
+        .send_to(b"still alive", loopback(40_100))
+        .await
+        .expect("the surviving upstream socket stays open");
+}
+
+/// The cap is a flood backstop below the fd budget: every mapping holds one
+/// upstream socket, so the cap must leave room in a default 1024-fd process
+/// budget for spool files, listeners and the diagnostics socket.
+#[test]
+fn udp_mapping_cap_stays_below_a_default_process_fd_budget() {
+    let budget: usize = 1024;
+    let rooms = MAX_UDP_MAPPINGS < budget;
+    assert!(
+        rooms,
+        "the mapping cap {} must leave room inside a {}-fd soft budget",
+        MAX_UDP_MAPPINGS, budget
+    );
 }

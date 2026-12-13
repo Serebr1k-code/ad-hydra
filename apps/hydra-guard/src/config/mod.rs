@@ -96,7 +96,17 @@ pub struct CaptureConfig {
     #[serde(default)]
     pub python: PythonPoolSettings,
     /// Bounded sample read served to Core for the Streams body view.
-    pub sample_max_bytes: u32,
+    ///
+    /// Deprecated compatibility field: accepted and validated so existing
+    /// `guard.toml` files keep parsing, but body reads are no longer bounded
+    /// by it — reads page the whole retained prefix (offset/limit pages of at
+    /// most 32 KiB, `hydra_wire::DIAGNOSTICS_BODY_CHUNK`).
+    #[serde(default = "default_sample_max_bytes")]
+    sample_max_bytes: u32,
+}
+
+fn default_sample_max_bytes() -> u32 {
+    4096
 }
 
 /// Settings for the Guard-local Python checker pool
