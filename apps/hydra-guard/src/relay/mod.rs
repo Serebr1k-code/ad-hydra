@@ -1005,6 +1005,12 @@ struct UdpMapping {
     cancel: CancellationToken,
     /// Last client datagram time, for bounded LRU eviction at the cap.
     last_used: std::time::Instant,
+    /// The flow's telemetry session: created once per mapping and shared by
+    /// both directions, so every datagram of the flow gets an increasing
+    /// ordinal and a distinct message id (Core keys its traffic row by
+    /// `message_id`; a fresh flow per datagram would collide them all onto
+    /// ordinal 0 and silently drop every row but the first).
+    flow: RelayFlow,
 }
 
 /// UDP relay for one listener: bounded idle-expiring client mappings.
@@ -1047,9 +1053,7 @@ async fn run_udp(
                     && let Some(evicted) = mappings.remove(&oldest)
                 {
                     evicted.cancel.cancel();
-                    let flow =
-                        telemetry.make_flow(&spec.service_id, Transport::Udp, spec.listen, oldest);
-                    telemetry.flow_closed(&flow, "mapping_expired");
+                    telemetry.flow_closed(&evicted.flow, "mapping_expired");
                 }
                 let bind_addr: SocketAddr = if destination.is_ipv4() {
                     "0.0.0.0:0".parse().unwrap()
@@ -1077,13 +1081,17 @@ async fn run_udp(
                 let upstream_clone = upstream.clone();
                 let listener_clone = listener.clone();
                 let telemetry_clone = telemetry.clone();
-                let spec_clone = spec.clone();
+                // One flow session for the whole mapping, both directions:
+                // ordinals and byte counters stay consistent per flow.
+                let flow =
+                    telemetry.make_flow(&spec.service_id, Transport::Udp, spec.listen, client);
+                telemetry.flow_opened(&flow);
                 tokio::spawn(return_path(
                     upstream_clone,
                     listener_clone,
                     client,
-                    spec_clone,
                     telemetry_clone,
+                    flow.clone(),
                     session,
                     mapping_cancel.clone(),
                 ));
@@ -1099,11 +1107,9 @@ async fn run_udp(
                         .await,
                         cancel: mapping_cancel,
                         last_used: std::time::Instant::now(),
+                        flow,
                     },
                 );
-                let flow =
-                    telemetry.make_flow(&spec.service_id, Transport::Udp, spec.listen, client);
-                telemetry.flow_opened(&flow);
                 mappings.get_mut(&client).unwrap()
             }
         };
@@ -1113,8 +1119,7 @@ async fn run_udp(
             Some(session) => session.feed(chunk, true),
             None => chunk.to_vec(),
         };
-        let flow = telemetry.make_flow(&spec.service_id, Transport::Udp, spec.listen, client);
-        telemetry.bytes(&flow, Direction::ClientToServer, &forwarded, true);
+        telemetry.bytes(&mapping.flow, Direction::ClientToServer, &forwarded, true);
         if mapping.upstream.send(&forwarded).await.is_err() {
             row.fail("relay_upstream_send_failed");
         }
@@ -1125,18 +1130,17 @@ async fn run_udp(
 }
 
 /// The upstream -> client return path of one UDP mapping: one bounded task per
-/// client mapping, ended by its idle timeout (the mapping's expiry).
-#[allow(clippy::too_many_arguments)]
+/// client mapping, ended by its idle timeout (the mapping's expiry). It shares
+/// the mapping's flow session, so reply ordinals continue the flow's sequence.
 async fn return_path(
     upstream: Arc<tokio::net::UdpSocket>,
     listener: Arc<tokio::net::UdpSocket>,
     client: SocketAddr,
-    spec: RelaySpec,
     telemetry: RelayTelemetry,
+    flow: RelayFlow,
     session: Option<flags::Session>,
     cancel: CancellationToken,
 ) {
-    let flow = telemetry.make_flow(&spec.service_id, Transport::Udp, spec.listen, client);
     let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
     let mut session = session;
     loop {

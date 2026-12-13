@@ -955,3 +955,328 @@ async fn an_unresolvable_destination_is_a_typed_error() {
     relay.shutdown().await;
     std::fs::remove_dir_all(directory).ok();
 }
+
+/// A recording mirror sink: captures every observation the pipeline hands over
+/// after admission, so the relay telemetry hand-off is assertable end to end.
+struct ObservationRecorder {
+    observations: std::sync::Mutex<Vec<(crate::flows::Observation, crate::flows::MessageEvent)>>,
+}
+
+impl ObservationRecorder {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            observations: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn snapshot(&self) -> Vec<(crate::flows::Observation, crate::flows::MessageEvent)> {
+        self.observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl crate::telemetry::MirrorSink for ObservationRecorder {
+    fn enqueue(
+        &self,
+        observation: crate::flows::Observation,
+        message: &crate::flows::MessageEvent,
+    ) -> crate::telemetry::MirrorEnqueue {
+        self.observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((observation, message.clone()));
+        crate::telemetry::MirrorEnqueue::Queued
+    }
+}
+
+/// RED (live-verified loss, team1 lab): a 60,000-byte UDP datagram relayed
+/// through the Guard relay listener must (a) reach the client whole via the
+/// upstream echo, (b) be handed to telemetry as **one whole datagram message**
+/// with the full payload and correct `payload_len`/`truncated_bytes` semantics,
+/// and (c) have the flag inside it replaced with a same-length fake in the
+/// observation, without the observation being dropped or truncated.
+#[tokio::test]
+async fn a_large_udp_datagram_is_relayed_and_observed_whole() {
+    const DATAGRAM_BYTES: usize = 60_000;
+    const FLAG_OFFSET: usize = 59_000;
+    let real_flag = b"FLAG-AB12=";
+
+    // Upstream echo: whole datagrams in, whole datagrams out.
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
+        loop {
+            let Ok((n, peer)) = upstream.recv_from(&mut buffer).await else {
+                break;
+            };
+            let _ = upstream.send_to(&buffer[..n], peer).await;
+        }
+    });
+
+    // A real pipeline with a recording mirror so the hand-off is assertable.
+    let directory = std::env::temp_dir().join(format!(
+        "relay-large-udp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let spool = crate::telemetry::spool::open(&crate::telemetry::spool::SpoolConfig {
+        path: directory.join("spool"),
+        quota_bytes: 16 * 1024 * 1024,
+    })
+    .unwrap();
+    let identity = crate::state::ids::DeterministicIdentity::new(crate::state::ids::IdSource {
+        instance_id: "relay-large-udp".into(),
+        epoch: spool.epoch().to_owned(),
+        run_id: "test-run".into(),
+    });
+    let recorder = ObservationRecorder::new();
+    let pipeline = std::sync::Arc::new(crate::telemetry::CapturePipeline::new(
+        identity.clone(),
+        crate::telemetry::encode::ClockAnchor {
+            mono_ns: 0,
+            wall_ms: 1_765_000_000_000,
+        },
+        spool,
+        crate::history::HistoryStore::new(crate::history::HistoryConfig::default()).unwrap(),
+        recorder.clone(),
+        crate::capture::MAX_PREVIEW_BYTES,
+    ));
+    let telemetry = crate::telemetry::relay::RelayTelemetry::new(
+        Some(pipeline.clone()),
+        Some(identity.clone()),
+        crate::capture::MAX_PREVIEW_BYTES,
+    );
+
+    let directory_state = directory.clone();
+    let listen_port = free_port();
+    let relay = manager(telemetry, state(), &directory_state);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Udp,
+        hydra_domain::RelaySubstitution::Both,
+    );
+    relay
+        .apply(vec![spec.clone()], Some("FLAG-[A-Z0-9]{4}="), 1)
+        .await
+        .unwrap();
+
+    // (a) The client receives all 60,000 bytes back, flag substituted.
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut sent = vec![b'x'; DATAGRAM_BYTES];
+    sent[FLAG_OFFSET..FLAG_OFFSET + real_flag.len()].copy_from_slice(real_flag);
+    client
+        .send_to(&sent, loopback(spec.redirect_port))
+        .await
+        .unwrap();
+    let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+        .await
+        .expect("the relay never returned the large datagram")
+        .expect("recv failed");
+    assert_eq!(n, DATAGRAM_BYTES, "the echoed datagram must be whole");
+    assert_eq!(&buffer[..FLAG_OFFSET], &sent[..FLAG_OFFSET]);
+    let echoed_flag = &buffer[FLAG_OFFSET..FLAG_OFFSET + real_flag.len()];
+    assert_ne!(echoed_flag, &real_flag[..], "the flag must be substituted");
+    assert_eq!(echoed_flag[4], b'-', "punctuation is kept");
+    assert_eq!(echoed_flag[9], b'=', "the trailing '=' is kept");
+
+    // (b)+(c) The observation handed to telemetry carries the full datagram.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let observation = loop {
+        let found = recorder.snapshot().into_iter().find(|(observation, _)| {
+            observation.direction == crate::flows::Direction::ClientToServer
+                && observation.payload_len as usize == DATAGRAM_BYTES
+        });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no whole-datagram observation reached telemetry"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let (observation, _message) = observation;
+    assert_eq!(observation.payload_len, DATAGRAM_BYTES as u32);
+    assert_eq!(observation.truncated_bytes, 0);
+    assert_eq!(observation.payload.len(), DATAGRAM_BYTES);
+    assert_eq!(&observation.payload[..FLAG_OFFSET], &sent[..FLAG_OFFSET]);
+    let observed_flag = &observation.payload[FLAG_OFFSET..FLAG_OFFSET + real_flag.len()];
+    assert_ne!(
+        observed_flag,
+        &real_flag[..],
+        "the observed flag must be the fake, not the real value"
+    );
+
+    let stats = pipeline.stats();
+    assert_eq!(stats.dropped_admission, 0, "{stats:?}");
+    assert_eq!(stats.oversize, 0, "{stats:?}");
+    relay.shutdown().await;
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// RED (live-verified loss, team1 lab): a small marked probe followed by a
+/// 60,000-byte datagram **from the same client** must produce two distinct
+/// telemetry messages — distinct `message_id`s and increasing ordinals — so the
+/// Core traffic row keyed by `message_id` keeps the large datagram. A fresh
+/// flow per datagram restarts ordinals at 0, collides every datagram onto one
+/// `message_id`, and Core's `ON CONFLICT(id) DO NOTHING` row keeps only the
+/// first (probe) — the live symptom: zero rows over 50 kB.
+#[tokio::test]
+async fn a_probe_and_a_large_datagram_get_distinct_observations() {
+    const DATAGRAM_BYTES: usize = 60_000;
+    const FLAG_OFFSET: usize = 59_000;
+    let real_flag = b"FLAG-AB12=";
+
+    // Upstream echo: whole datagrams in, whole datagrams out.
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
+        loop {
+            let Ok((n, peer)) = upstream.recv_from(&mut buffer).await else {
+                break;
+            };
+            let _ = upstream.send_to(&buffer[..n], peer).await;
+        }
+    });
+
+    // A real pipeline with a recording mirror so the hand-off is assertable.
+    let directory = std::env::temp_dir().join(format!(
+        "relay-probe-large-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let spool = crate::telemetry::spool::open(&crate::telemetry::spool::SpoolConfig {
+        path: directory.join("spool"),
+        quota_bytes: 16 * 1024 * 1024,
+    })
+    .unwrap();
+    let identity = crate::state::ids::DeterministicIdentity::new(crate::state::ids::IdSource {
+        instance_id: "relay-probe-large".into(),
+        epoch: spool.epoch().to_owned(),
+        run_id: "test-run".into(),
+    });
+    let recorder = ObservationRecorder::new();
+    let pipeline = std::sync::Arc::new(crate::telemetry::CapturePipeline::new(
+        identity.clone(),
+        crate::telemetry::encode::ClockAnchor {
+            mono_ns: 0,
+            wall_ms: 1_765_000_000_000,
+        },
+        spool,
+        crate::history::HistoryStore::new(crate::history::HistoryConfig::default()).unwrap(),
+        recorder.clone(),
+        crate::capture::MAX_PREVIEW_BYTES,
+    ));
+    let telemetry = crate::telemetry::relay::RelayTelemetry::new(
+        Some(pipeline.clone()),
+        Some(identity.clone()),
+        crate::capture::MAX_PREVIEW_BYTES,
+    );
+
+    let listen_port = free_port();
+    let relay = manager(telemetry, state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Udp,
+        hydra_domain::RelaySubstitution::Both,
+    );
+    relay
+        .apply(vec![spec.clone()], Some("FLAG-[A-Z0-9]{4}="), 1)
+        .await
+        .unwrap();
+
+    // One client, like the live generator: probe first, then the large
+    // datagram, back to back on the same flow.
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(b"probe|FLAG-CD34=", loopback(spec.redirect_port))
+        .await
+        .unwrap();
+    let mut sent = vec![b'x'; DATAGRAM_BYTES];
+    sent[FLAG_OFFSET..FLAG_OFFSET + real_flag.len()].copy_from_slice(real_flag);
+    client
+        .send_to(&sent, loopback(spec.redirect_port))
+        .await
+        .unwrap();
+    // Both are echoed whole back to the client.
+    let mut buffer = vec![0u8; MAX_DATAGRAM_BYTES];
+    let mut echoed_whole = false;
+    for _ in 0..2 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+            .await
+            .expect("the relay never returned a datagram")
+            .expect("recv failed");
+        if n == DATAGRAM_BYTES {
+            echoed_whole = true;
+            assert_eq!(&buffer[..FLAG_OFFSET], &sent[..FLAG_OFFSET]);
+            let echoed_flag = &buffer[FLAG_OFFSET..FLAG_OFFSET + real_flag.len()];
+            assert_ne!(echoed_flag, &real_flag[..], "the flag must be substituted");
+        }
+    }
+    assert!(echoed_whole, "the large datagram must be relayed whole");
+
+    // The large datagram reaches telemetry as its OWN message: a distinct
+    // message_id and a later ordinal than the probe, so Core's message-id
+    // keyed row keeps it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let large = loop {
+        let found = recorder
+            .snapshot()
+            .into_iter()
+            .find(|(observation, message)| {
+                observation.direction == crate::flows::Direction::ClientToServer
+                    && observation.payload_len as usize == DATAGRAM_BYTES
+                    && !message.message_id.is_empty()
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no whole-datagram observation reached telemetry"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let (_, large_message) = large;
+    let probe = recorder
+        .snapshot()
+        .into_iter()
+        .find(|(observation, message)| {
+            observation.direction == crate::flows::Direction::ClientToServer
+                && observation.payload_len < 1024
+                && message.message_id != large_message.message_id
+        })
+        .map(|(_, message)| message)
+        .expect("the probe observation must exist with its own message_id");
+    assert_ne!(
+        probe.message_id, large_message.message_id,
+        "probe and large datagram must not collide on one message_id"
+    );
+    assert!(
+        probe.ordinal < large_message.ordinal,
+        "ordinals must increase across datagrams of one flow"
+    );
+
+    let stats = pipeline.stats();
+    assert_eq!(stats.dropped_admission, 0, "{stats:?}");
+    assert_eq!(stats.oversize, 0, "{stats:?}");
+    relay.shutdown().await;
+    std::fs::remove_dir_all(directory).ok();
+}
