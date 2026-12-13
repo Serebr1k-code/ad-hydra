@@ -507,11 +507,16 @@ impl InlineEngine {
     }
 
     /// Release the queue without removing the installed selectors. Used on
-    /// the commit path of `update`: the new plan has already replaced the
-    /// owned table atomically, so the previous engine drains its outstanding
-    /// verdicts and unbinds, never deleting the table.
+    /// the `update` teardown path: outstanding packets are drained (accepted)
+    /// and the queue sockets are closed so the kernel releases the queue
+    /// instance, while the nft table is removed separately by `remove_table`.
     pub fn release_queue(&mut self) -> Result<(), InlineError> {
         self.backend.release_queue()
+    }
+
+    /// Remove the owned selector table only, without any queue interaction.
+    pub fn remove_table(&mut self) -> Result<(), InlineError> {
+        self.backend.remove_table()
     }
 
     /// Probe the queue mechanism without installing anything.

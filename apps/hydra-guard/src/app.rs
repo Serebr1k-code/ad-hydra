@@ -303,6 +303,12 @@ pub async fn build_with_kernel_factory(
         if let Some(rules) = rpc.rules.as_ref() {
             lifecycle.set_rules(rules.clone());
         }
+        // A SIGKILLed previous process leaves the owned table behind; remove
+        // it BEFORE the first activation so the fresh install is exactly one
+        // rule set, never rules stacked on a crashed process's leftovers.
+        if let Err(error) = lifecycle.cleanup_stale_table() {
+            tracing::warn!(%error, "inline stale-table cleanup failed; continuing");
+        }
         crate::enforcement::inline::lifecycle::spawn_worker(lifecycle.clone());
         rpc.inline = Some(lifecycle);
         rpc.inline_enabled = true;

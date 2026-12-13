@@ -309,12 +309,20 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
     json!({"nftables": operations})
 }
 
-/// The batch that removes the owned table entirely (cascades chains, rules and
-/// the lease counter).
-pub fn remove_batch(instance: &str) -> Value {
+/// The startup stale-table cleanup batch: exactly one operation, the delete
+/// of the owned `hydra_inline_<instance>` table (lab defect 2). A missing
+/// table is tolerated by the runner (`remove_plan`); foreign tables — in
+/// particular `hydra_relay_*` — are never part of this batch.
+pub fn stale_table_cleanup_batch(instance: &str) -> Value {
     json!({"nftables": [
         {"delete": {"table": {"family": "inet", "name": table_name(instance)}}}
     ]})
+}
+
+/// The batch that removes the owned table entirely (cascades chains, rules and
+/// the lease counter).
+pub fn remove_batch(instance: &str) -> Value {
+    stale_table_cleanup_batch(instance)
 }
 
 /// Run `nft -j -f -` with the given batch document. Blocking by design: it is
@@ -485,5 +493,48 @@ mod lease_write_tests {
         assert_eq!(added["name"], json!(LEASE_COUNTER));
         assert_eq!(added["packets"], json!(1_700_000_100u64));
         assert_eq!(added["bytes"], json!(7u64));
+    }
+
+    /// The two direction queues are derived deterministically from
+    /// `queue_start` and never collide, at the top of the valid
+    /// `queue_start` range included.
+    #[test]
+    fn queue_numbers_are_deterministic_and_distinct() {
+        let plan = SelectorPlan::build(&[], 100, "inst1");
+        assert_eq!(plan.queue_num, 100);
+        assert_eq!(plan.reply_queue_num, 101);
+        assert_ne!(plan.queue_num, plan.reply_queue_num);
+
+        let top = SelectorPlan::build(&[], 65534, "inst1");
+        assert_eq!(top.queue_num, 65534);
+        assert_eq!(top.reply_queue_num, 65535);
+        assert_ne!(top.queue_num, top.reply_queue_num);
+    }
+
+    /// Lab defect 2: the startup cleanup batch is exactly one atomic
+    /// operation — delete the owned `hydra_inline_<instance>` table — and
+    /// never mentions `hydra_relay_*` or any foreign table. The document is
+    /// deterministic (pure function of the instance name).
+    #[test]
+    fn stale_table_cleanup_batch_deletes_only_the_owned_table() {
+        let batch = stale_table_cleanup_batch("inst1");
+        let ops = batch.get("nftables").and_then(Value::as_array).unwrap();
+        assert_eq!(ops.len(), 1, "exactly one operation: the table delete");
+        assert_eq!(
+            ops[0],
+            json!({"delete": {"table": {"family": "inet", "name": "hydra_inline_inst1"}}})
+        );
+        let text = serde_json::to_string(&batch).unwrap();
+        assert!(text.contains("hydra_inline_inst1"));
+        assert!(!text.contains("hydra_relay"), "never touches relay tables");
+        assert!(
+            !text.contains("hydra_inline_other"),
+            "never touches another instance's table"
+        );
+        // Deterministic: the same instance always produces the same document.
+        assert_eq!(
+            text,
+            serde_json::to_string(&stale_table_cleanup_batch("inst1")).unwrap()
+        );
     }
 }

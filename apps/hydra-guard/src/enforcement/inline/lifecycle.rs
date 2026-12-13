@@ -159,11 +159,15 @@ impl InlineLifecycle {
     /// Apply a new set of INLINE scopes. Empty scopes deactivate. Returns the
     /// queue facts of the new activation, or a typed error.
     ///
-    /// Commit-or-restore: the previous activation is only replaced after the
-    /// new selector set is successfully installed. Every refusal happens in a
-    /// preflight before any teardown; if the install fails, the previous plan
-    /// is restored, and when even the restore fails the lifecycle reports an
-    /// explicit degraded status instead of pretending the old state is live.
+    /// Race-free commit-or-restore: the previous activation is torn down in
+    /// the order the kernel requires — worker stops receiving on the old
+    /// queue socket, the socket is closed so the kernel releases the queue
+    /// instance, the old table is removed — and only then is the new plan
+    /// installed (which binds the fresh sockets). If the install fails, the
+    /// previous plan is restored, and when even the restore fails the
+    /// lifecycle reports an explicit degraded status instead of pretending
+    /// the old state is live. Every refusal happens in a preflight before
+    /// any teardown.
     pub fn update(&self, scopes: &[InlineScope]) -> Result<QueueFacts, InlineError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Preflight 1: shape validation. No backend touch before this passes.
@@ -205,9 +209,27 @@ impl InlineLifecycle {
             }
         }
 
-        // Preflight 3: install the new plan while the previous activation is
-        // still intact. `apply_plan` replaces the single owned table, so there
-        // is never a mixture of two live plans.
+        // Preflight 3 — race-free teardown of the previous activation. The
+        // kernel refuses a bind (`EPERM`) while the queue instance is still
+        // owned by another netlink socket (lab defect 1), so the OLD socket
+        // is fully closed before the new engine binds the same numbers:
+        // (a) take the old engine out of the mutex, which stops the worker
+        // from receiving on the old queue socket; (b) drain outstanding
+        // packets and close the sockets (release_queue), releasing the
+        // kernel queue instance; (c) remove the old nft table; only then
+        // (d) bind the new socket and install the new plan.
+        if let Some(mut previous) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Err(error) = previous.release_queue() {
+                tracing::warn!(%error, "previous inline queue release failed");
+            }
+            if let Err(error) = previous.remove_table() {
+                tracing::warn!(%error, "previous inline table removal failed; retrying");
+                let _ = self.remove_table_best_effort();
+            }
+            // `previous` drops here: its sockets close, and the kernel
+            // releases the queue instance. The new bind below retries
+            // briefly on EPERM in case the release propagation lags.
+        }
         let plan = SelectorPlan::build(scopes, state.queue_num, &self.instance);
         let mut engine = InlineEngine::new(
             (self.backend_factory)(),
@@ -233,27 +255,9 @@ impl InlineLifecycle {
             Err(error) => tracing::warn!(%error, "initial inline lease write failed"),
         }
 
-        // Commit: the new plan is already live — `apply_plan` replaced the
-        // single owned table atomically during the install above. The
-        // previous engine therefore releases ONLY its queue: outstanding
-        // packets are drained as accepts and the sockets unbind. Removing
-        // the table here (with the old engine's `remove_all` or with a bare
-        // `remove_plan` when no previous engine exists) would delete the
-        // table this very activation just installed, leaving the queue bound
-        // with no selectors — the kernel would then queue every scoped
-        // packet into a queue nobody owns and the lease refresh would tear
-        // the half-alive activation down moments later.
-        if let Some(mut previous) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take()
-            && let Err(error) = previous.release_queue()
-        {
-            // The old engine's sockets close on drop, releasing any packet
-            // the drain could not reach; the new activation stays fully live
-            // and honest, so this is a logged note, not a degraded state.
-            tracing::warn!(
-                %error,
-                "previous inline queue release failed; its sockets close on drop"
-            );
-        }
+        // Commit: the old engine is fully torn down and the new plan (table
+        // and both queue sockets) is live. There is never a window with two
+        // bound queue sockets, and never a mixture of two plans.
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         state.active = true;
         state.active_plan = Some(plan);
@@ -345,6 +349,18 @@ impl InlineLifecycle {
     fn remove_table_best_effort(&self) -> Result<(), InlineError> {
         let mut cleaner = (self.backend_factory)();
         cleaner.remove_table()
+    }
+
+    /// Startup cleanup: remove a leftover owned table
+    /// `hydra_inline_<instance>` from a previous crashed process BEFORE the
+    /// first activation (lab defect 2). One atomic nft batch that deletes
+    /// the owned table only — a missing table is tolerated, foreign tables
+    /// (`hydra_relay_*`, anything else) are never touched. Without it a
+    /// crashed Guard's table would survive and the fresh process would
+    /// install its rules on top, producing duplicate queue rules (packets
+    /// enqueued twice, reply-direction echo lost).
+    pub fn cleanup_stale_table(&self) -> Result<(), InlineError> {
+        self.remove_table_best_effort()
     }
 
     /// Tear the current engine down and clear it. Idempotent and best-effort:
@@ -601,44 +617,140 @@ mod tests {
             .as_secs()
     }
 
-    /// A successful update commits the new plan and must NOT remove the
-    /// owned table afterwards: the previous engine releases only its queue,
-    /// and when no previous engine exists nothing is removed at all. The
-    /// committed activation survives facts/counters reads, a lease refresh
-    /// tick and a later refused update.
+    /// Lab defect 1 regression: two consecutive `update` calls must both
+    /// report a live activation, and the fake must record that the OLD queue
+    /// socket was released ("release") and the old table removed before the
+    /// NEW bind ("bind") — the kernel refuses a bind while the queue is
+    /// still owned by the previous netlink socket.
     #[test]
-    fn committed_update_never_removes_the_owned_table() {
+    fn re_activation_releases_the_old_queue_before_the_new_bind() {
         let backend = FakeBackend::with_facts(facts());
         let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
         let lc = lifecycle(&backend, lease);
         lc.update(&[inline_scope("a")]).expect("first activation");
         lc.update(&[inline_scope("b")]).expect("second activation");
 
-        // Reads never remove anything.
+        // Both activations are live; the second one replaced the first.
         assert!(lc.facts().expect("activation is live").bound);
-        assert!(lc.counters().is_some());
+        assert_eq!(lc.activations.load(Ordering::Relaxed), 2);
+        assert_eq!(lc.failed_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(lc.degraded(), None);
 
-        // A lease refresh tick keeps the activation alive.
+        // Ordered teardown: old socket released and old table removed before
+        // the new socket bound. The second "bind" is the new activation's.
+        let events = backend.state.lock().unwrap().events.clone();
+        assert_eq!(events, vec!["bind", "release", "table_removed", "bind"]);
+
+        // The committed plan survives reads, a lease refresh tick and a
+        // later refused update — never removed after commit.
+        assert!(lc.counters().is_some());
         lc.state.lock().unwrap().next_lease_refresh =
             Some(SystemTime::now() - Duration::from_millis(1));
         lc.lease_refresh_tick();
         assert!(lc.facts().expect("refresh kept the activation").bound);
-
-        // A refused (failed) update never removes the plan either.
         let error = lc
             .update(&[inline_scope("a"), inline_scope("b")])
             .expect_err("two scopes are refused");
         assert_eq!(error.code, "too_many_inline_scopes");
-
         let state = backend.state.lock().unwrap();
         let last = state.installed_plans.last().expect("plan survived");
         assert_eq!(last.scopes[0].service_id, "b", "the new plan is live");
-        assert_eq!(state.removed, 0, "the owned table was never removed");
         drop(state);
         assert!(lc.facts().expect("still live after refusals").bound);
-        assert_eq!(lc.activations.load(Ordering::Relaxed), 2);
-        assert_eq!(lc.failed_updates.load(Ordering::Relaxed), 1);
         assert_eq!(lc.degraded(), None);
+    }
+
+    /// A bind failure (another socket holds the queue) keeps the previous
+    /// plan active: the refused update is counted and the prior activation
+    /// stays live with its own plan.
+    #[test]
+    fn bind_failure_keeps_previous_plan_active() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("first activation");
+
+        // The kernel refuses the next bind once (the queue is still held —
+        // by a previous socket or a foreign process).
+        backend.state.lock().unwrap().fail_binds = 1;
+        let error = lc
+            .update(&[inline_scope("b")])
+            .expect_err("bind must fail while the queue is held");
+        assert_eq!(error.code, "queue_bind_failed");
+        assert_eq!(lc.failed_updates.load(Ordering::Relaxed), 1);
+
+        // The previous activation is restored and still live.
+        assert!(lc.facts().expect("prior activation is live").bound);
+        assert_eq!(lc.degraded(), None);
+        let state = backend.state.lock().unwrap();
+        let last = state.installed_plans.last().expect("prior plan restored");
+        assert_eq!(last.scopes[0].service_id, "a");
+        drop(state);
+
+        // Once the holder is gone, the update succeeds.
+        lc.update(&[inline_scope("b")])
+            .expect("rebind after holder left");
+        assert!(lc.facts().expect("new activation live").bound);
+    }
+
+    /// A `deactivate` followed by an `update` rebinds successfully: the old
+    /// socket was released and the table removed, so the fresh bind cannot
+    /// race with the lifecycle's own previous queue.
+    #[test]
+    fn deactivate_then_update_rebinds_successfully() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("first activation");
+        lc.deactivate();
+        assert!(lc.facts().is_none(), "deactivated: nothing bound");
+
+        lc.update(&[inline_scope("a")])
+            .expect("rebind after deactivate");
+        assert!(lc.facts().expect("rebound activation is live").bound);
+        assert_eq!(lc.activations.load(Ordering::Relaxed), 2);
+        assert_eq!(lc.degraded(), None);
+        let events = backend.state.lock().unwrap().events.clone();
+        assert_eq!(events, vec!["bind", "release", "table_removed", "bind"]);
+    }
+
+    /// Lab defect 2 regression: after a simulated crash (an owned table left
+    /// behind by a dropped lifecycle), a fresh lifecycle's startup cleanup
+    /// removes the leftover and the following install is exactly ONE rule
+    /// set — never the crashed table's rules stacked under the new ones.
+    #[test]
+    fn startup_cleanup_after_simulated_crash_installs_exactly_one_rule_set() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease = Arc::new(FakeLease::default());
+        let crashed = lifecycle(&backend, lease.clone());
+        crashed
+            .update(&[inline_scope("a")])
+            .expect("crashed activation");
+        // Simulate SIGKILL: the lifecycle is dropped without deactivate. The
+        // process death closes its sockets (the kernel releases the queue
+        // instance) but the fake's installed plan — the leftover table —
+        // survives.
+        drop(crashed);
+        backend.state.lock().unwrap().queue_held = false;
+        // The crashed process's lease expired long ago.
+        *lease.held_until.lock().unwrap() = Some(now() - 60);
+
+        let fresh = lifecycle(&backend, lease);
+        fresh.cleanup_stale_table().expect("stale table removed");
+        fresh
+            .update(&[inline_scope("a")])
+            .expect("fresh activation");
+        let state = backend.state.lock().unwrap();
+        assert_eq!(
+            state.installed_plans.len(),
+            1,
+            "exactly one rule set after startup cleanup, got {:?}",
+            state
+                .installed_plans
+                .iter()
+                .map(|p| p.scopes[0].service_id.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// A failed verdict submission is counted exactly once and never tears

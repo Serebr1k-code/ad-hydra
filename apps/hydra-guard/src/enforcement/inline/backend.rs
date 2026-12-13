@@ -82,11 +82,9 @@ pub trait InlineBackend: Send {
     /// Submit the verdict for a previously received ticket. Unknown tickets
     /// are an error, never a second verdict.
     fn verdict(&mut self, ticket: u32, verdict: InlineVerdict) -> Result<(), InlineError>;
-    /// Release the queue binding without removing installed selectors. Used
-    /// on the commit path of `update`, where the new plan has already
-    /// replaced the owned table atomically: outstanding packets are released
-    /// (accepted) and the queue sockets are unbound, but the nft table is
-    /// never touched. Idempotent.
+    /// Release the queue binding without removing installed selectors: the
+    /// previous engine drains outstanding packets (accepted) and closes its
+    /// queue sockets so the kernel releases the queue instance. Idempotent.
     fn release_queue(&mut self) -> Result<(), InlineError>;
     /// Remove the owned selector table only, without any queue interaction.
     /// Used when the engine is gone but the table may still exist. Idempotent.
@@ -152,13 +150,46 @@ mod real {
         /// surface as an honest admission counter in Guard status, not as
         /// invisible kernel relief. The worker releases packets fast enough
         /// that the 128-entry default bound is the real backstop.
+        ///
+        /// The bind retries briefly on `EPERM`: the kernel refuses a bind while
+        /// the queue instance is still owned by *another* netlink socket, and
+        /// our own previous socket may still be releasing when the teardown of
+        /// the last activation happened microseconds ago (lab defect 1). The
+        /// socket is only closed on drop, so the release is not synchronous
+        /// with `unbind`. A foreign holder is never waited out beyond the
+        /// bounded retries: the typed `queue_bind_failed` error surfaces and
+        /// the lifecycle restores the previous plan.
         fn open_queue(&self, queue_num: u16) -> Result<Queue, InlineError> {
             let mut queue = Queue::open().map_err(|error| {
                 InlineError::new("queue_open_failed", format!("nfqueue {queue_num}: {error}"))
             })?;
-            queue.bind(queue_num).map_err(|error| {
-                InlineError::new("queue_bind_failed", format!("nfqueue {queue_num}: {error}"))
-            })?;
+            const BIND_RETRY_ATTEMPTS: u32 = 25;
+            const BIND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+            let mut attempt = 1;
+            loop {
+                match queue.bind(queue_num) {
+                    Ok(()) => break,
+                    Err(error)
+                        if attempt < BIND_RETRY_ATTEMPTS
+                            && error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32) =>
+                    {
+                        tracing::debug!(
+                            queue_num,
+                            attempt,
+                            %error,
+                            "nfqueue bind refused (queue still releasing); retrying"
+                        );
+                        attempt += 1;
+                        std::thread::sleep(BIND_RETRY_DELAY);
+                    }
+                    Err(error) => {
+                        return Err(InlineError::new(
+                            "queue_bind_failed",
+                            format!("nfqueue {queue_num}: {error}"),
+                        ));
+                    }
+                }
+            }
             queue
                 .set_copy_range(queue_num, self.copy_range_bytes as u16)
                 .map_err(|error| {
@@ -363,12 +394,16 @@ mod real {
         }
 
         fn remove_all(&mut self) -> Result<(), InlineError> {
+            // Race-free teardown order (lab defect 1): release the queue
+            // sockets first so the kernel queue instance is freed, and only
+            // then remove the owned table. Removing the table first would
+            // leave a bound queue with no selectors until the unbind runs.
             self.drain_pending();
+            self.unbind_queues();
             if self.installed {
                 super::super::ruleset::remove_plan(&self.instance)?;
                 self.installed = false;
             }
-            self.unbind_queues();
             Ok(())
         }
     }
@@ -386,6 +421,14 @@ pub(crate) mod fake {
 
     /// In-memory backend for engine tests. Records every verdict and recv
     /// result; `unavailable` simulates a backend failure for fail-open tests.
+    ///
+    /// It also models the kernel queue-ownership rule that produced lab
+    /// defect 1: a NFQUEUE instance can be bound by only one netlink socket,
+    /// and a bind while another socket still holds the queue fails with
+    /// `EPERM` (`queue_bind_failed`). `queue_held` tracks whether some
+    /// socket currently holds the queue; `events` records the ordered
+    /// bind/release/table-removal sequence so tests can assert the
+    /// teardown-before-bind ordering.
     #[derive(Default)]
     pub struct FakeState {
         pub verdicts: Vec<(u32, InlineVerdict)>,
@@ -397,6 +440,14 @@ pub(crate) mod fake {
         pub fail_installs: usize,
         /// Fail the next N `verdict` calls (then succeed again).
         pub fail_verdicts: usize,
+        /// Fail the next N `install_selectors` calls with
+        /// `queue_bind_failed` (then succeed again): models the kernel's
+        /// EPERM bind refusal.
+        pub fail_binds: usize,
+        /// Whether a queue socket currently holds the kernel queue instance.
+        pub queue_held: bool,
+        /// Ordered lifecycle events: "bind", "release", "table_removed".
+        pub events: Vec<&'static str>,
     }
 
     /// Shared handle so tests can drive the fake while the engine owns it.
@@ -450,7 +501,25 @@ pub(crate) mod fake {
                         "fake install failure (injected)",
                     ));
                 }
+                if state.fail_binds > 0 {
+                    state.fail_binds -= 1;
+                    return Err(InlineError::new(
+                        "queue_bind_failed",
+                        "nfqueue 100: Operation not permitted (fake: injected bind refusal)",
+                    ));
+                }
+                // Kernel ownership model: the bind fails with EPERM while
+                // another socket (here: the previous engine's, never
+                // released) still holds the queue.
+                if state.queue_held {
+                    return Err(InlineError::new(
+                        "queue_bind_failed",
+                        "nfqueue 100: Operation not permitted (fake: queue still held)",
+                    ));
+                }
                 state.installed_plans.push(plan.clone());
+                state.queue_held = true;
+                state.events.push("bind");
             }
             self.probe()
         }
@@ -477,10 +546,14 @@ pub(crate) mod fake {
 
         fn release_queue(&mut self) -> Result<(), InlineError> {
             // Commit path: drain queued packets (release, not verdict) and
-            // leave the installed plan untouched — the new activation owns
-            // the table now.
-            self.gate()?;
-            self.state.lock().unwrap().queued.clear();
+            // close the queue sockets — the kernel releases the queue
+            // instance — while the installed plan is untouched.
+            let mut state = self.state.lock().unwrap();
+            state.queued.clear();
+            if state.queue_held {
+                state.queue_held = false;
+                state.events.push("release");
+            }
             Ok(())
         }
 
@@ -489,16 +562,30 @@ pub(crate) mod fake {
             let mut state = self.state.lock().unwrap();
             state.installed_plans.clear();
             state.removed += 1;
+            state.events.push("table_removed");
             Ok(())
         }
 
         fn remove_all(&mut self) -> Result<(), InlineError> {
             let mut state = self.state.lock().unwrap();
             if state.unavailable {
+                // The real sockets close on drop even when the table removal
+                // failed, so the queue is released either way.
+                if state.queue_held {
+                    state.queue_held = false;
+                    state.events.push("release");
+                }
                 return Err(InlineError::new("backend_unavailable", "fake failure"));
+            }
+            // Same race-free order as the real backend: queue release first,
+            // then the table.
+            if state.queue_held {
+                state.queue_held = false;
+                state.events.push("release");
             }
             state.installed_plans.clear();
             state.removed += 1;
+            state.events.push("table_removed");
             Ok(())
         }
     }
