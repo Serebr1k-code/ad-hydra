@@ -31,7 +31,7 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     <span v-else class="text-muted-foreground">Advanced condition</span>
     <span class="max-w-60 truncate text-[11px] text-muted-foreground">{{ filter.name }}</span>
     <span class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">{{ direction }}</span>
-    <span v-if="filter.mode === 'shadow'" class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">shadow</span>
+    <span v-if="filter.mode === 'shadow'" class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">Shadow · records only, blocks nothing</span>
     <dl class="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground">
       <div><dt class="sr-only">Author</dt><dd>{{ username(filter.created_by) }}</dd></div>
       <div><dt class="sr-only">Last editor</dt><dd>{{ username(filter.updated_by) }}</dd></div>

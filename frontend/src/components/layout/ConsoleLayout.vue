@@ -15,8 +15,10 @@ async function status() {
   const s = await api<{installed:boolean;connected:boolean;active_flows:number;dropped_telemetry_events:number;desired_revision:number;applied_revision:number;applied_rules_revision:number;last_error?:string|null}>('/system/guard')
   if(!mounted)return
   const installed = s.installed && s.connected
+  const dropped = Number(s.dropped_telemetry_events) || 0
+  const lost = dropped > 0 ? ` · ${dropped} diagnostic events lost` : ''
   const degraded = s.last_error ? ` · last error: ${s.last_error}` : ''
-  emit('status',`Guard ${installed?'connected':'not connected'} · ${s.active_flows} flows · ${s.dropped_telemetry_events} telemetry lost · revision ${s.applied_revision}/${s.applied_rules_revision}${degraded}`,installed)
+  emit('status',`Guard ${installed?'connected':'not connected'} · watching ${s.active_flows} live streams · changes applied ${s.applied_revision}/${s.applied_rules_revision}${lost}${degraded}`,installed)
  } catch (e) { if(mounted){notice.value = errorMessage(e);emit('status','Guard connection unavailable',false)} }
 }
 onMounted(() => {

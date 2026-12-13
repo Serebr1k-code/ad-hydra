@@ -27,6 +27,7 @@ const wsMessages=ref<Message[]>([]),wsMessageCursor=ref<number|null>(null),wsSel
 const searchOpen=ref(false),searchResult=ref<SearchPage>(),searchLoading=ref(false),searchError=ref('')
 const pendingSelect=ref<{flow_id:string}>(),selectionError=ref('')
 const selectedProtocol=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.protocol_id??'raw')
+const selectedServiceName=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.name??selected.value?.service_id??'')
 const selectedServiceTls=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.tls===true)
 function configureTls(){const id=selected.value?.service_id;if(id)void router.push({path:'/services',query:{tls:id}})}
 const expanded=ref(false)
@@ -41,9 +42,9 @@ const visible=computed(()=>visibleFlows(rows.value,showBlocked.value))
 // contradicts a known service/blocked/favourite filter is not pinned.
 const cards=computed(()=>pinSelectedFlow(visible.value,selected.value,500,{serviceId:service.value==='all'?null:service.value,showBlocked:showBlocked.value,favoritesOnly:favoritesOnly.value}))
 const loaded=computed(()=>loadedTrafficSummary(cards.value,wsMessages.value,selected.value?.flow_id))
-const loadedLabel=computed(()=>`${loaded.value.loadedSessions} sessions loaded`)
+const loadedLabel=computed(()=>`${loaded.value.loadedSessions} streams loaded`)
 const selectionMessageLabel=computed(()=>`${loaded.value.selectedMessages} decoded messages in selection`)
-const loadedScopeTitle=computed(()=>`Loaded session cards: ${loaded.value.loadedOpen} open of ${loaded.value.loadedSessions} shown, including a pinned selected session when it is outside the list window. Not a global total.`)
+const loadedScopeTitle=computed(()=>`Loaded stream cards: ${loaded.value.loadedOpen} open of ${loaded.value.loadedSessions} shown, including a pinned selected stream when it is outside the list window. Not a global total.`)
 const countersScopeTitle=computed(()=>counters.value
  ?`Live session window: ${counters.value}. Events counted by this connection since it subscribed; not retained or global totals.`
  :'Live session-window counters have not arrived yet. They count events since this connection subscribed; not retained or global totals.')
@@ -51,10 +52,10 @@ const liveStateText=computed(()=>liveState.value==='live'?'Live':liveState.value
 // Accessible description for the status line: the raw session-window counters
 // live here (not in the primary text) and their scope is stated explicitly.
 const statusScopeDescription=computed(()=>[
- counters.value?`Live session window: ${counters.value}.`:'Live session window counters have not arrived yet.',
+ counters.value?`Live stream window: ${counters.value}.`:'Live stream-window counters have not arrived yet.',
  'Those events are counted by this live connection since it subscribed; they are not retained or global totals.',
- `The session count describes the ${loaded.value.loadedSessions} session cards currently shown in the list window, including a pinned selected session when it lies outside that window.`,
- selected.value?'The decoded-message count covers only the messages loaded for the selected session.':'No session is selected, so no decoded-message count is shown.',
+ `The stream count describes the ${loaded.value.loadedSessions} stream cards currently shown in the list window, including a pinned selected stream when it lies outside that window.`,
+ selected.value?'The decoded-message count covers only the messages loaded for the selected stream.':'No stream is selected, so no decoded-message count is shown.',
 ].join(' '))
 let live:LiveSocket|undefined,disposed=false
 let searchRequest:{q:string;mode:'text'|'regex'|'hex';scope:SearchScope;service_id:string|null}|null=null,autoContinues=0
@@ -89,7 +90,7 @@ function startSelectionTimer(flowId:string){
  clearSelectionTimer()
  selectionTimer=setTimeout(()=>{
   if(pendingSelect.value?.flow_id!==flowId)return
-  selectionError.value='Flow metadata did not arrive over the live connection. The result may have expired or the connection may be recovering.'
+  selectionError.value='Stream details did not arrive over the live connection. The result may have expired or the connection may be recovering.'
   liveNotice.value=selectionError.value
   wsSelectionStatus.value='unavailable'
  },6000)
@@ -222,7 +223,7 @@ function onFrame(frame:ServerFrame){
    // the flow record, its metadata and loaded decoded messages stay valid.
    const message=frame.message||'Live traffic request failed.'
    const request=frame.request_id?` (request ${frame.request_id})`:''
-   if(frame.code==='flow_unavailable'){clearSelectionTimer();selectionError.value=`Flow metadata is unavailable; the result may have expired or the live connection may be recovering${request}.`;wsSelectionStatus.value='unavailable';liveNotice.value=selectionError.value;break}
+   if(frame.code==='flow_unavailable'){clearSelectionTimer();selectionError.value=`Stream details are unavailable; the result may have expired or the live connection may be recovering${request}.`;wsSelectionStatus.value='unavailable';liveNotice.value=selectionError.value;break}
    if(frame.code?.startsWith('search')||frame.code==='invalid_query'){searchLoading.value=false;searchError.value=message;break}
    if(selected.value||pendingSelect.value){clearSelectionTimer();selectionError.value=message;wsSelectionStatus.value='unavailable';liveNotice.value=message;break}
    if(loading.value)loading.value=false
@@ -269,20 +270,20 @@ async function openDeepLink(){
  try{
   const item=await api<Record<string,unknown>>(`/traffic/flows/${encodeURIComponent(raw)}`)
   const flow=flowRows({items:[item],next_cursor:null})[0]
-  if(!flow){selectionError.value='The linked traffic session is unavailable, expired or unknown.';return}
+  if(!flow){selectionError.value='The linked stream is unavailable, expired or unknown.';return}
   pendingSelect.value=undefined
   rows.value=mergeFlows(rows.value,[flow])
   selectFlow(flow)
  }catch{
-  selectionError.value='The linked traffic session is unavailable, expired or unknown.'
+  selectionError.value='The linked stream is unavailable, expired or unknown.'
  }finally{
   deepLinkResolving.value=false
  }
 }
 async function copySelectedLink(){
  if(!selected.value)return
- try{await navigator.clipboard.writeText(objectLink('traffic',selected.value.flow_id));linkNotice.value='Session link copied to the clipboard.'}
- catch{linkNotice.value='Copying the session link failed.'}
+ try{await navigator.clipboard.writeText(objectLink('traffic',selected.value.flow_id));linkNotice.value='Stream link copied to the clipboard.'}
+ catch{linkNotice.value='Copying the stream link failed.'}
 }
 function retryPending(){if(pendingSelect.value)startPendingSelection(pendingSelect.value.flow_id)}
 function search(value:string){
@@ -325,6 +326,7 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
  <section id="traffic-workspace" :class="expanded?'fixed inset-0 z-40 flex flex-col gap-3 bg-background p-3':'space-y-3'">
   <div class="flex items-center justify-between"><div><h1 class="!mb-0">Traffic</h1><p id="traffic-live-status" role="status" class="text-xs text-muted-foreground" :title="countersScopeTitle" aria-describedby="traffic-live-scope">{{liveStateText}}<span id="traffic-loaded-count" :title="loadedScopeTitle"> · {{loadedLabel}}</span><span v-if="selected" id="traffic-selection-message-count" title="Decoded messages currently loaded for the selected session only."> · {{selectionMessageLabel}}</span><span id="traffic-live-scope" class="sr-only">{{statusScopeDescription}}</span></p></div><div class="flex flex-wrap justify-end gap-2"><Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button><Button variant="outline" size="sm" :aria-pressed="searchOpen" @click="searchOpen=!searchOpen">{{searchOpen?'Hide search':'Search all traffic'}}</Button><Button v-if="selected" variant="outline" size="sm" @click="copySelectedLink">Copy link</Button><Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button><Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button><Button variant="ghost" size="sm" :aria-expanded="advanced" @click="advanced=!advanced">{{advanced?'Hide filters':'Filters'}}</Button></div></div>
   <CaptureStatusBanner />
+  <p class="text-xs text-muted-foreground">Live streams captured from your services. Streams whose text matches the flag pattern are marked and the match is highlighted inside.</p>
   <p v-if="liveNotice" role="status" class="text-xs text-muted-foreground">{{liveNotice}}</p>
   <p v-if="linkNotice" role="status" class="text-xs text-muted-foreground">{{linkNotice}}</p>
   <TrafficQuery v-if="advanced" @search="search" />
@@ -332,9 +334,9 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
   <Alert v-if="error||serviceError" variant="destructive"><AlertDescription>{{error||serviceError}}</AlertDescription></Alert>
   <div class="overflow-hidden rounded-md border bg-card" :class="expanded?'min-h-0 flex-1':'h-[calc(100dvh-230px)] min-h-[640px] md:min-h-[480px]'"><TrafficWorkspace><template #sessions>
    <SessionList :rows="cards" :show-blocked="showBlocked" :favorites-only="favoritesOnly" @favorites-only="favoritesOnly=$event" @error="error=$event" @show-blocked="showBlocked=$event" :services="services" :service="service" :selected="selected?.flow_id??''" :loading="loading" :more="cursor!==null" :filter-selection="filterSelection?.flow_ids??[]" :filter-selection-service="filterSelection?.service_id??''" @service="service=$event" @select="selectFlow" @toggle-filter="toggleFilter" @refresh="refresh" @more="loadMore" />
-   </template><FlowConversation class="flex-1" v-if="selected" :key="selected.flow_id+':'+selectedProtocol" :flow-id="selected.flow_id" :flow="selected" :protocol-id="selectedProtocol" :show-blocked="showBlocked" :flag-pattern="flagPattern" :service-tls="selectedServiceTls" :ws-source="wsSource" @configure-tls="configureTls" />
-   <section v-else-if="pendingSelect" id="traffic-stream" role="status" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">{{selectionError?'Selected flow unavailable':'Loading selected flow…'}}</h2><p class="text-sm text-muted-foreground">{{selectionError||'Resolving this search result over the live connection.'}}</p><Button v-if="selectionError" class="mt-2" size="sm" variant="outline" @click="retryPending">Retry</Button></div></section>
-   <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Follow traffic session</h2><p class="text-sm text-muted-foreground">Choose a service and select a session to inspect its conversation.</p></div></section>
+   </template><FlowConversation class="flex-1" v-if="selected" :key="selected.flow_id+':'+selectedProtocol" :flow-id="selected.flow_id" :flow="selected" :protocol-id="selectedProtocol" :service-name="selectedServiceName" :show-blocked="showBlocked" :flag-pattern="flagPattern" :service-tls="selectedServiceTls" :ws-source="wsSource" @configure-tls="configureTls" />
+   <section v-else-if="pendingSelect" id="traffic-stream" role="status" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">{{selectionError?'Selected stream unavailable':'Loading selected stream…'}}</h2><p class="text-sm text-muted-foreground">{{selectionError||'Resolving this search result over the live connection.'}}</p><Button v-if="selectionError" class="mt-2" size="sm" variant="outline" @click="retryPending">Retry</Button></div></section>
+   <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Follow a stream</h2><p class="text-sm text-muted-foreground">Pick a service, then select a stream on the left to read the conversation. Streams containing a flag are highlighted.</p></div></section>
   </TrafficWorkspace></div>
  </section>
 </template>

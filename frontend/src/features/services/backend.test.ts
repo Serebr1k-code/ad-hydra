@@ -6,9 +6,9 @@ function guard(overrides: Partial<ServiceLike['backend']> = {}): ServiceLike {
 }
 
 test('backendLabel names the mode and never presents an unavailable mode as working', () => {
-  expect(backendLabel(guard())).toBe('Guard · observe')
+  expect(backendLabel(guard())).toBe('Guard · Observe')
   expect(backendLabel(guard({ inspection_mode: 'strict_response' }))).toBe(
-    'Guard · strict_response (unavailable)'
+    'Guard · Strict response (unavailable)'
   )
   expect(backendLabel({ id: 'x', transport: 'tcp' })).toBe('Guard')
 })

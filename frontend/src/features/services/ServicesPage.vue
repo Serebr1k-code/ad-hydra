@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import DataTable from '@/components/DataTable.vue'
 import ServiceForm from './ServiceForm.vue'
 import { backendLabel, unavailableLabel } from './backend'
+import { applyStatusLabel, decoderShortLabel } from '@/shared/labels'
 import type { FramingProfileInput } from './decoders'
 import type { RelayInput } from './relay'
 import ServiceColorDialog from './ServiceColorDialog.vue'
@@ -31,7 +32,7 @@ const guardStatusText=computed(()=>guardStatus.value?guardStatusLabel(guardStatu
 const guardCountersLine=computed(()=>{
   const counters=guardStatus.value?.inline_counters
   if (!counters) return ''
-  return `INLINE packets: ${counters.dropped} dropped · ${counters.accepts} accepted · checker fail-open ${counters.checker_fail_allow} · fail-closed ${counters.checker_fail_deny} · kernel overflow ${counters.queue_overflow}`
+  return `Guard packet decisions: ${counters.dropped} dropped · ${counters.accepts} allowed · checker failures allowed through: ${counters.checker_fail_allow} · checker failures dropped: ${counters.checker_fail_deny} · kernel queue overflows: ${counters.queue_overflow}`
 })
 // Relay listener state as reported by Guard; names come from the loaded services.
 const relayLines=computed(()=>relayListenerLines(guardStatus.value?.relay,id=>data.value?.items.find(item=>item.id===id)?.name||undefined))
@@ -164,9 +165,9 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
   <section class="space-y-4">
     <ServiceColorDialog :service="coloring" :color="coloring ? colors[coloring.id] ?? '#4dabf7' : '#4dabf7'" @close="coloring=undefined" @saved="load" />
     <h1 class="text-2xl font-semibold">Services</h1>
-    <p class="text-sm text-muted-foreground">Every service is observed in place by the Guard data plane.</p>
+    <p class="text-sm text-muted-foreground">This is where you tell Hydra which traffic to watch. Add one entry per service with its ports and a decoder; capture happens in place unless you choose relay below the traffic handling. Turn a service off here to stop watching it.</p>
     <div class="flex flex-wrap items-center gap-3">
-      <p v-if="data" class="text-sm text-muted-foreground">Revision {{ data.revision }} · {{ data.apply_status }} · applied {{ data.applied_revision }}</p>
+      <p v-if="data" class="text-sm text-muted-foreground">Configuration saved as change {{ data.revision }} · {{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template></p>
       <Button :disabled="busy || !data" @click="edit()">Add service</Button>
       <Button variant="outline" :disabled="busy" @click="load()">Refresh</Button>
     </div>
@@ -183,13 +184,13 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
       <span class="block">{{ RELAY_HINT }}</span>
     </p>
     <p v-if="busy" role="status">Loading services…</p>
-    <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services configured. Add a service to observe it in place.</p>
+    <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services yet. Use “Add service” to start watching traffic on one.</p>
     <DataTable v-if="data?.items.length" :columns="columns" :rows="data.items">
       <template #cell-name="{row}"><span class="font-medium">{{row.name||row.id}}</span><span class="mt-1 block text-xs" :class="row.applied_enabled===null?'text-amber-400':row.enabled?'text-green-400':'text-muted-foreground'">{{row.applied_enabled===null?'Pending application':row.enabled?'Enabled':'Disabled'}}</span></template>
       <template #cell-color="{row}"><Button variant="ghost" size="sm" class="size-8 p-2" :aria-label="'Set color for ' + (row.name||row.id)" @click="coloring=row"><span class="size-4 shrink-0 rounded-sm border border-white/10" :style="{backgroundColor:colors[row.id]}" aria-hidden="true"></span></Button></template>
       <template #cell-transport="{row}"><span class="uppercase">{{row.transport}}</span></template>
       <template #cell-scope="{row}"><span class="whitespace-nowrap font-mono text-xs">{{scopeLabel(row)}}</span><span class="block text-xs text-muted-foreground">{{backendLabel(row)}}</span><span v-if="unavailableLabel(row)" class="block text-xs text-muted-foreground">{{unavailableLabel(row)}}</span></template>
-      <template #cell-protocol_id="{row}">{{row.protocol_id}}</template>
+      <template #cell-protocol_id="{row}">{{decoderShortLabel(row.protocol_id)}}</template>
       <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2"><Button v-if="data?.apply_error && row.enabled && row.applied_enabled === null" variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Retry snapshot for ${row.name || row.id}`" @click="retryService(row)">{{ retrying[row.id] ? 'Retrying…' : 'Retry snapshot' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="edit(row)">Edit</Button><Button variant="destructive" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="remove(row)">Delete</Button></div></template>
 
     </DataTable>
@@ -197,7 +198,7 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
       <DialogContent class="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{{ editing ? 'Edit service' : 'Create service' }}</DialogTitle>
-          <DialogDescription>Every service is observed in place by the Guard data plane.</DialogDescription>
+          <DialogDescription>Pick the traffic to watch, how to decode it, and how to handle it.</DialogDescription>
         </DialogHeader>
         <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :guard-status="guardStatus" @busy="value => formBusy = value" @saved="saved" />
       </DialogContent>

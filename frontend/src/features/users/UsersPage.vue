@@ -4,9 +4,10 @@ import type { Actor, AuditEvent, Session, User } from '@/generated/contracts'
 import { api, clear, errorMessage } from '@/shared/api/client'
 import { openEditor } from '@/shared/editor'
 import { date } from '@/shared/format'
-import {setUserDirectory,username} from '@/shared/users/directory'
+import {setUserDirectory,username,identityMetadata} from '@/shared/users/directory'
 import CreateUserForm from './CreateUserForm.vue'
 import DataTable from '@/components/DataTable.vue'
+import { actorKindLabel } from '@/shared/labels'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -38,14 +39,24 @@ async function resetPassword(user: User) {
   } catch (e) { error.value = errorMessage(e) }
   finally { busy.value = '' }
 }
-async function loadAudit(reset = false) {
-  auditLoading.value = true; error.value = ''
+async function loadAudit(reset = false) {  auditLoading.value = true; error.value = ''
   try {
     const cursor = reset ? 0 : (audit.value.at(-1)?.id || 0)
     const rows = await api<AuditEvent[]>(`/audit?after=${cursor}`)
     audit.value = rows; auditEnd.value = !rows.length; auditLoaded.value = true
   } catch (e) { error.value = errorMessage(e) }
   finally { auditLoading.value = false }
+}
+/** One audit metadata blob as short `key: value` facts; unknown text passes through. */
+function auditMetadataText(row: AuditEvent): string {
+  let value: unknown
+  try { value = JSON.parse(row.metadata) } catch { return row.metadata }
+  const resolved = identityMetadata(value)
+  if (resolved === null || resolved === undefined || resolved === '') return '—'
+  if (typeof resolved !== 'object') return String(resolved)
+  return Object.entries(resolved as Record<string, unknown>)
+    .map(([key, item]) => `${key}: ${typeof item === 'object' ? JSON.stringify(item) : String(item)}`)
+    .join(' · ') || '—'
 }
 onMounted(load)
 </script>
@@ -67,7 +78,7 @@ onMounted(load)
     <p v-if="!loading && !sessions.length">No sessions found.</p>
     <h2 class="text-lg font-semibold">Audit history</h2>
     <div class="flex gap-2"><Button variant="outline" :disabled="auditLoading" @click="loadAudit(true)">Load audit</Button><Button variant="outline" :disabled="auditLoading || auditEnd" @click="loadAudit()">{{ auditLoading ? 'Loading…' : 'Next audit page' }}</Button></div>
-    <DataTable v-if="auditLoaded" :columns="[{key:'id',label:'ID'},{key:'at',label:'Time'},{key:'actor_id',label:'Actor'},{key:'actor_kind',label:'Actor kind'},{key:'action',label:'Action'},{key:'target',label:'Target'},{key:'success',label:'Success'},{key:'request_id',label:'Request'},{key:'metadata',label:'Metadata'}]" :rows="audit"><template #cell-at="{row}">{{ date(row.at) }}</template></DataTable>
+    <DataTable v-if="auditLoaded" :columns="[{key:'id',label:'ID'},{key:'at',label:'Time'},{key:'actor_id',label:'Actor'},{key:'actor_kind',label:'Actor kind'},{key:'action',label:'Action'},{key:'target',label:'Target'},{key:'success',label:'Success'},{key:'request_id',label:'Request'},{key:'metadata',label:'Details'}]" :rows="audit"><template #cell-at="{row}">{{ date(row.at) }}</template><template #cell-actor_kind="{row}">{{ actorKindLabel(row.actor_kind) }}</template><template #cell-success="{row}">{{ row.success ? 'Succeeded' : 'Failed' }}</template><template #cell-metadata="{row}">{{ auditMetadataText(row) }}</template></DataTable>
     <p v-if="auditEnd">No more audit events.</p>
   </section>
 </template>

@@ -157,6 +157,7 @@ async function retrySnapshot() {
       </Select>
     </div>
     <div class="space-y-3 rounded-md border p-3" data-guard-scope>
+      <p class="text-sm font-medium">What traffic to watch</p>
       <p class="text-xs text-muted-foreground" data-guard-status>{{ guardStatusText }}</p>
       <p class="text-xs text-muted-foreground">{{ guardStatusHelp }}</p>
       <div class="space-y-2">
@@ -175,7 +176,7 @@ async function retrySnapshot() {
         <p id="guard-ports-help" class="text-xs text-muted-foreground">Up to 32 ports from 1 to 65535. Guard owns this in-place scope instead of a listener.</p>
       </div>
       <div class="space-y-2">
-        <Label for="guard-mode">Inspection mode</Label>
+        <Label for="guard-mode">Blocking strictness</Label>
         <Select v-model="guard.inspection_mode" :disabled="saving">
           <SelectTrigger id="guard-mode"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem v-for="option in guardModeChoices" :key="option.value" :value="option.value" :disabled="option.disabled">{{ option.label }}</SelectItem></SelectContent>
@@ -192,7 +193,8 @@ async function retrySnapshot() {
       <p class="text-xs text-muted-foreground">This policy is enforced by Core/Guard. The UI neither runs nor proves a kernel decision.</p>
     </div>
     <div class="space-y-2">
-      <Label for="service-profile">Capture decoder</Label>
+      <p class="text-sm font-medium">How to decode it</p>
+      <Label for="service-profile">Decoder</Label>
       <Select v-model="form.protocol_id" :disabled="saving">
         <SelectTrigger id="service-profile" data-decoder-select><SelectValue /></SelectTrigger>
         <SelectContent><SelectItem v-for="option in DECODER_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
@@ -241,6 +243,7 @@ async function retrySnapshot() {
       <p v-if="framingError" role="alert" class="text-sm text-destructive" data-framing-error>{{ framingError }}</p>
     </div>
     <div class="space-y-3 rounded-md border p-3" data-traffic-handling>
+      <p class="text-sm font-medium">How to handle it</p>
       <div class="space-y-2">
         <Label for="service-relay-mode">Traffic handling</Label>
         <Select v-model="relay.mode" :disabled="saving">

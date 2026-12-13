@@ -3,6 +3,8 @@
 // Guard is the only data plane: the Services table renders the in-place scope
 // and the unavailable mode must never look like it works.
 
+import { inspectionModeLabel } from '@/shared/labels'
+
 export type ServiceBackendLike = {
   kind: 'guard'
   interfaces?: string[]
@@ -24,8 +26,8 @@ const UNAVAILABLE_MODES = new Set(['strict_response'])
 export function backendLabel(service: ServiceLike): string {
   const backend = service.backend
   if (!backend || backend.kind !== 'guard') return 'Guard'
-  const mode = backend.inspection_mode ?? 'unspecified'
-  return UNAVAILABLE_MODES.has(mode)
+  const mode = inspectionModeLabel(backend.inspection_mode)
+  return UNAVAILABLE_MODES.has(backend.inspection_mode ?? 'unspecified')
     ? `Guard · ${mode} (unavailable)`
     : `Guard · ${mode}`
 }

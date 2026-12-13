@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import FilterRow from './FilterRow.vue'
+import { applyStatusLabel } from '@/shared/labels'
 import { setFilterEnabled, type FilterRule } from './filterState'
 import { createPendingReconciliation } from './pendingReconciliation'
 import { hitsByService, visibleFilters } from './filterRow'
@@ -200,9 +201,10 @@ onMounted(async () => {
   <section class="space-y-4">
     <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" @save="saveFilter" />
     <h1 class="text-2xl font-semibold">Filters</h1>
+    <p class="text-sm text-muted-foreground">A filter is a rule that blocks or flags traffic for one service: write a regex pattern or paste a Python program, pick the service, and save. Enabled filters start working as soon as Guard applies them.</p>
     <div class="flex flex-wrap items-center gap-3">
       <Input v-model="query" :disabled="busy" class="max-w-xs" placeholder="Search filters" aria-label="Search filters" @change="load('')" />
-      <p v-if="data" class="text-sm text-muted-foreground">{{ data.apply_status }} · desired {{ data.revision }} / applied {{ data.applied_revision }}</p>
+      <p v-if="data" class="text-sm text-muted-foreground">{{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template><template v-if="data.applied_revision!==data.revision"> (saved change {{ data.revision }} is not applied yet)</template></p>
       <Button :disabled="busy" @click="edit()">Add filter</Button><Button variant="outline" :disabled="busy" @click="load()">Refresh</Button>
       <Select v-model="sort"><SelectTrigger class="w-44" aria-label="Sort filters"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-for="option in sortOptions" :key="option.key" :value="option.key">{{ option.label }}</SelectItem></SelectContent></Select>
       <Button variant="outline" :disabled="busy || !selected.length" @click="bulk(true)">Enable selected</Button><Button variant="outline" :disabled="busy || !selected.length" @click="bulk(false)">Disable selected</Button>

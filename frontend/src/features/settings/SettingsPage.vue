@@ -4,6 +4,7 @@ import type { SettingsView, EditableConfig } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
 import ConfigurationForm from './ConfigurationForm.vue'
 import DataTable from '@/components/DataTable.vue'
+import { yesNoLabel, onOffLabel } from '@/shared/labels'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 const settings = ref<SettingsView>()
@@ -22,10 +23,10 @@ const rows = computed(() => settings.value ? [
   { key:'Applied farm log zstd level in Core',value:String(settings.value.core_compression_level_applied) },
   { key: 'Space for saved traffic', value: `${Math.ceil((settings.value.traffic_storage_used_bytes||0)/(1024*1024))} of ${settings.value.editable_config.traffic_storage_mib??1024} MiB used` },
   { key: 'Flag format', value: settings.value.flag_pattern || 'Not configured' },
-  { key: 'Automatic captured submission', value: String(settings.value.automatic_submission) },
+  { key: 'Automatic captured submission', value: onOffLabel(settings.value.automatic_submission) },
   { key: 'Checker', value: settings.value.checker_adapter || 'Not configured' },
   { key: 'Checker batch size', value: String(settings.value.checker_batch_size) },
-  { key: 'Host execution configured', value: `${settings.value.host_runtime_configured} (exploits run as host children)` },
+  { key: 'Exploit host execution configured', value: yesNoLabel(settings.value.host_runtime_configured) },
   { key: 'Worker concurrency', value: String(settings.value.worker_concurrency) },
   { key: 'Worker networks', value: settings.value.supported_worker_networks.join(', ') },
   { key: 'Access token lifetime', value: `${settings.value.access_lifetime_seconds} seconds` },
