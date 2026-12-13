@@ -3,11 +3,17 @@
 //! The loop is idempotent and revision-aware:
 //!
 //! * desired-guard-revision is the snapshot Core stores;
-//! * applied-guard-revision is what the Guard's own `GetStatus` reports;
-//! * a snapshot is applied only when the two differ;
-//! * a rejected apply records a structured error and keeps the last applied revision, never
-//!   inventing success;
-//! * an absent socket is "not installed" and is retried with bounded backoff.
+//! * the apply gate is the Guard's own **apply acknowledgement**, not its later status polls:
+//!   once the Guard acks applying the desired revision, Core sends no further applies at that
+//!   revision until configuration changes, the flag pattern changes, or the connection is
+//!   re-established;
+//! * a configuration change (revision bump) and a flag-pattern change (unchanged revision)
+//!   each send exactly one apply, then stop;
+//! * a re-established connection after a disconnect sends exactly one resync apply;
+//! * a failed or not-applied apply is retried with bounded exponential backoff — never once
+//!   per tick, never a hot loop;
+//! * an unreachable Guard is "not installed" (reported degraded, retried per tick) and a
+//!   rejected apply records a structured error, never inventing success.
 
 use super::{GuardCaptureAck, guard_request};
 use crate::infrastructure::backends::{self, RecordedOutcome};
@@ -32,8 +38,25 @@ pub struct GuardTick {
     pub desired_revision: u64,
     pub applied_revision: u64,
     pub applied_snapshot: bool,
+    /// True only when this tick actually attempted the services apply RPC. A steady-state
+    /// tick (or a skipped apply) reports `false` so the loop never mistakes "nothing to do"
+    /// for "apply failed".
+    pub apply_attempted: bool,
     pub error: Option<String>,
     pub status: Option<guard::GuardStatus>,
+}
+
+/// Whether this reconcile tick may send a services apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyDecision {
+    /// Converged or backing off: never send a services apply this tick.
+    Skip,
+    /// Send a services apply only when the Guard's reported applied revision differs
+    /// from Core's desired revision.
+    Gate,
+    /// Send a services apply even at an unchanged revision (flag-pattern change or
+    /// post-disconnect resync).
+    Force,
 }
 
 /// Live shared handle to the one system flag pattern (relay substitution).
@@ -52,7 +75,41 @@ pub fn flag_pattern_channel(
     (Arc::new(sender), Arc::new(receiver))
 }
 
-/// Supervise the Guard connection until shutdown.
+/// Tunable timings for the reconcile loop (production defaults; tests shrink them).
+#[derive(Clone, Copy, Debug)]
+pub struct ReconcileConfig {
+    /// Steady-state status tick interval.
+    pub tick: Duration,
+    /// First retry delay after a failed apply attempt.
+    pub backoff_initial: Duration,
+    /// Upper bound on the retry delay: a failing apply is retried with bounded
+    /// backoff, never as a hot loop.
+    pub backoff_max: Duration,
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(2),
+            backoff_initial: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The retry delay after the nth failed apply attempt: exponential from
+/// `backoff_initial`, capped at `backoff_max`. A pure helper so the bounded-backoff
+/// contract is unit-testable.
+pub fn backoff_delay(config: &ReconcileConfig, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(16);
+    config
+        .backoff_initial
+        .checked_mul(1u32 << shift)
+        .unwrap_or(config.backoff_max)
+        .min(config.backoff_max)
+}
+
+/// Supervise the Guard connection until shutdown (production timings).
 ///
 /// Never returns an error: an unreachable Guard is a reported degraded state, not a control-plane
 /// failure.
@@ -64,28 +121,120 @@ pub async fn reconcile(
     mirroring: crate::modules::mirroring::Mirroring,
     flag_pattern: FlagPatternHandle,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    run_loop(
+        socket,
+        view,
+        shutdown,
+        control,
+        mirroring,
+        flag_pattern,
+        ReconcileConfig::default(),
+    )
+    .await
+}
+
+/// The reconcile loop with injectable timings so tests can drive many ticks quickly.
+///
+/// Apply contract (measured, never inferred):
+///
+/// * at steady state — desired revision == the last revision the Guard **acked**
+///   applying, no pending pattern change, no pending reconnect — Core sends NO
+///   apply requests, whatever the Guard's later status polls report;
+/// * a configuration change (revision bump or flag-pattern change at an unchanged
+///   revision) sends exactly one apply, then stops;
+/// * a re-established connection after a disconnect sends one fresh resync apply;
+/// * a failed or not-applied apply is retried with bounded exponential backoff,
+///   never once per tick.
+pub async fn run_loop(
+    socket: PathBuf,
+    view: Arc<tokio::sync::RwLock<crate::api::GuardView>>,
+    shutdown: CancellationToken,
+    control: Control,
+    mirroring: crate::modules::mirroring::Mirroring,
+    flag_pattern: FlagPatternHandle,
+    config: ReconcileConfig,
+) {
+    let mut tick = tokio::time::interval(config.tick);
     // A private clone of the receiver: `changed()` needs `&mut`, which the
     // shared `Arc` does not give.
     let mut flag_pattern = (*flag_pattern).clone();
-    // The last pattern the Guard actually received; a settings save pushes a
-    // different value, which re-applies the services snapshot at an unchanged
-    // revision.
-    let mut last_sent_pattern = flag_pattern.borrow().clone();
-    let mut current_pattern = last_sent_pattern.clone();
+    // The pattern the Guard actually ACKED receiving (last successful apply), and
+    // the latest observed value. A settings save pushes a different value, which
+    // forces exactly one services apply at an unchanged revision.
+    let mut sent_pattern = flag_pattern.borrow().clone();
+    let mut current_pattern = sent_pattern.clone();
+    // Set when the observed pattern differs from the acked one; cleared only by a
+    // successful apply (a failed push is retried, not lost).
+    let mut pattern_pending = false;
+    // The desired revision the Guard last ACKED applying on the current connection
+    // era. `None` until the first successful apply of this Core process. This is the
+    // steady-state gate: once Some(rev) and desired == rev, nothing re-applies until
+    // configuration changes, the pattern changes, or the connection is re-established.
+    let mut acked_revision: Option<u64> = None;
+    // Reconnect detection: a disconnected→connected transition after a first
+    // connection schedules exactly one fresh resync apply.
+    let mut ever_connected = false;
+    let mut was_connected = false;
+    let mut reconnect_pending = false;
+    // Bounded backoff after a failed apply attempt (RPC error or "not applied"):
+    // no apply is sent before this deadline; the delay doubles per consecutive
+    // failure up to `backoff_max`.
+    let mut backoff_until: Option<Instant> = None;
+    let mut backoff_attempts: u32 = 0;
     loop {
-        let mut needs_apply = false;
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {}
             _ = control.changed.notified() => {}
             _ = flag_pattern.changed() => {
                 current_pattern = flag_pattern.borrow().clone();
-                needs_apply = current_pattern != last_sent_pattern;
+                if current_pattern != sent_pattern {
+                    pattern_pending = true;
+                }
             }
         }
-        let outcome = tick_once(&socket, &control, current_pattern.as_deref(), needs_apply).await;
-        last_sent_pattern = current_pattern.clone();
+        let backoff_active = backoff_until.is_some_and(|until| Instant::now() < until);
+        let desired_revision = control
+            .desired()
+            .await
+            .map(|desired| desired.services.revision)
+            .unwrap_or(0);
+        let decision = if backoff_active {
+            ApplyDecision::Skip
+        } else if pattern_pending || reconnect_pending {
+            ApplyDecision::Force
+        } else if acked_revision != Some(desired_revision) {
+            ApplyDecision::Gate
+        } else {
+            ApplyDecision::Skip
+        };
+        let outcome = tick_once(&socket, &control, current_pattern.as_deref(), decision).await;
+        // Connection tracking: a re-established connection after a disconnect must
+        // resync exactly once (the Guard may have restarted without its applied state).
+        if outcome.connected {
+            if ever_connected && !was_connected {
+                reconnect_pending = true;
+            }
+            ever_connected = true;
+            was_connected = true;
+        } else {
+            was_connected = false;
+        }
+        if outcome.connected && decision != ApplyDecision::Skip {
+            if outcome.applied_snapshot {
+                // Success: the Guard acked applying exactly the desired snapshot.
+                acked_revision = Some(outcome.desired_revision);
+                sent_pattern = current_pattern.clone();
+                pattern_pending = false;
+                reconnect_pending = false;
+                backoff_until = None;
+                backoff_attempts = 0;
+            } else if outcome.apply_attempted {
+                // Failed or refused apply: bounded backoff before the next attempt.
+                backoff_attempts = backoff_attempts.saturating_add(1);
+                backoff_until = Some(Instant::now() + backoff_delay(&config, backoff_attempts));
+            }
+        }
         let mut current = view.write().await;
         current.record(outcome);
         drop(current);
@@ -257,13 +406,14 @@ fn sanitize_snapshot_error(error: &crate::modules::mirroring::Error) -> (String,
 
 /// One reconcile attempt. Public so the app and tests share exactly one code path.
 ///
-/// `flag_pattern` is sent with every services snapshot; `force_apply` re-sends
-/// the snapshot at an unchanged revision (a pattern update from Settings).
+/// `flag_pattern` is sent with every services snapshot; [`ApplyDecision::Force`]
+/// re-sends the snapshot at an unchanged revision (a pattern update from Settings
+/// or a reconnect resync).
 pub async fn tick_once(
     socket: &std::path::Path,
     control: &Control,
     flag_pattern: Option<&str>,
-    force_apply: bool,
+    decision: ApplyDecision,
 ) -> GuardTick {
     let desired = match control.desired().await {
         Ok(desired) => desired,
@@ -341,9 +491,15 @@ pub async fn tick_once(
             .await;
     }
     // A Guard that already applied this desired revision is not re-applied: the loop is
-    // idempotent and a re-apply would churn its revision and last-known-good state — unless a
-    // settings-driven flag-pattern update arrives, which is applied at an unchanged revision.
-    if applied_revision >= desired_revision && !force_apply {
+    // idempotent and a re-apply would churn its revision and last-known-good state. `Skip`
+    // and `Gate` both defer to that rule; only `Force` (pattern change, reconnect resync)
+    // applies at an unchanged revision.
+    let apply_services_now = match decision {
+        ApplyDecision::Skip => false,
+        ApplyDecision::Gate => applied_revision < desired_revision,
+        ApplyDecision::Force => true,
+    };
+    if !apply_services_now {
         // Services are current, but a filter-only change bumps the rule revision
         // without touching services; push rules when the Guard's applied rule
         // revision lags. Same-revision applies short-circuit on the Guard.
@@ -392,6 +548,7 @@ pub async fn tick_once(
             desired_revision,
             applied_revision,
             applied_snapshot: false,
+            apply_attempted: false,
             error: rules_error
                 .or(program_error)
                 .or_else(|| (!status.last_error.is_empty()).then(|| status.last_error.clone())),
@@ -491,6 +648,7 @@ pub async fn tick_once(
                 desired_revision,
                 applied_revision: outcome.applied_revision,
                 applied_snapshot: result.applied,
+                apply_attempted: true,
                 error: error
                     .or_else(|| (!status.last_error.is_empty()).then(|| status.last_error.clone())),
                 status: Some(status),
@@ -510,6 +668,7 @@ pub async fn tick_once(
                 connected: true,
                 desired_revision,
                 applied_revision: outcome.applied_revision,
+                apply_attempted: true,
                 error: Some(error),
                 // The apply RPC failed after a successful status; the Guard's last observed status
                 // is still useful and honest to show.

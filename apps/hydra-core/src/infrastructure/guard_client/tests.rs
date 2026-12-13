@@ -406,3 +406,491 @@ fn filters_reconcile_ships_drift_and_removes_orphans() {
     let (ship, _) = super::programs::diff(&desired, &HashMap::new());
     assert_eq!(ship.len(), 2);
 }
+
+/// Reconcile-loop apply-budget tests: a fake Guard server counts
+/// `ApplyServiceSnapshot` calls while the real `run_loop` drives a real SQLite
+/// Control. These pin the apply contract: at steady state Core sends NO applies;
+/// one configuration change sends exactly one apply; a flag-pattern change sends
+/// exactly one apply at the unchanged revision; a failed apply is retried with
+/// bounded backoff, never once per tick; a reconnect sends exactly one resync apply.
+mod loop_tests {
+    use super::*;
+    use hydra_wire::guard::guard_control_server::{GuardControl, GuardControlServer};
+    use hydra_wire::hydra::guard::v1 as guard;
+    use hydra_wire::v1;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tokio_util::sync::CancellationToken;
+    use tonic::{Request, Response, Status};
+
+    const RELAXED: Ordering = Ordering::SeqCst;
+
+    /// A fake Guard: counts service-snapshot applies, reports a configurable
+    /// applied-services revision, can refuse applies and can "lag" its status
+    /// (report 0 even though it acked an apply) — the divergent status shape the
+    /// live pair showed.
+    #[derive(Clone)]
+    struct LoopStub {
+        applies: Arc<AtomicU64>,
+        applied_services: Arc<AtomicU64>,
+        fail: Arc<AtomicBool>,
+        lag_status: Arc<AtomicBool>,
+        last_pattern: Arc<Mutex<Option<String>>>,
+    }
+
+    impl LoopStub {
+        fn new() -> Self {
+            Self {
+                applies: Arc::new(AtomicU64::new(0)),
+                applied_services: Arc::new(AtomicU64::new(0)),
+                fail: Arc::new(AtomicBool::new(false)),
+                lag_status: Arc::new(AtomicBool::new(false)),
+                last_pattern: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl GuardControl for LoopStub {
+        async fn store_python_program(
+            &self,
+            _: Request<guard::StorePythonProgramRequest>,
+        ) -> Result<Response<guard::PythonProgramResult>, Status> {
+            Err(Status::unimplemented("programs"))
+        }
+        async fn remove_python_program(
+            &self,
+            _: Request<guard::RemovePythonProgramRequest>,
+        ) -> Result<Response<guard::PythonProgramResult>, Status> {
+            Err(Status::unimplemented("programs"))
+        }
+        async fn get_status(
+            &self,
+            _: Request<guard::GuardStatusRequest>,
+        ) -> Result<Response<guard::GuardStatus>, Status> {
+            let reported = if self.lag_status.load(RELAXED) {
+                0
+            } else {
+                self.applied_services.load(RELAXED)
+            };
+            Ok(Response::new(guard::GuardStatus {
+                instance_id: "loop-stub".into(),
+                epoch_id: "loop-epoch".into(),
+                applied_services_revision: reported,
+                applied_rules_revision: u64::MAX,
+                ..Default::default()
+            }))
+        }
+        async fn apply_service_snapshot(
+            &self,
+            request: Request<v1::ApplyServiceSnapshotRequest>,
+        ) -> Result<Response<v1::ApplyResult>, Status> {
+            let request = request.into_inner();
+            self.applies.fetch_add(1, RELAXED);
+            *self.last_pattern.lock().unwrap() = Some(request.flag_pattern);
+            if self.fail.load(RELAXED) {
+                return Ok(Response::new(v1::ApplyResult {
+                    applied: false,
+                    error_code: "stub_refused".into(),
+                    ..Default::default()
+                }));
+            }
+            self.applied_services.store(request.revision, RELAXED);
+            Ok(Response::new(v1::ApplyResult {
+                applied: true,
+                applied_revision: request.revision,
+                ..Default::default()
+            }))
+        }
+        async fn apply_rule_snapshot(
+            &self,
+            request: Request<v1::ApplyRuleSnapshotRequest>,
+        ) -> Result<Response<v1::ApplyResult>, Status> {
+            let request = request.into_inner();
+            Ok(Response::new(v1::ApplyResult {
+                applied: true,
+                applied_revision: request.revision,
+                ..Default::default()
+            }))
+        }
+        async fn apply_mirror_snapshot(
+            &self,
+            _: Request<guard::MirrorApplyRequest>,
+        ) -> Result<Response<v1::ApplyResult>, Status> {
+            Err(Status::unimplemented("mirror"))
+        }
+        async fn get_mirror_status(
+            &self,
+            _: Request<guard::MirrorStatusRequest>,
+        ) -> Result<Response<guard::MirrorStatus>, Status> {
+            Err(Status::unimplemented("mirror"))
+        }
+        async fn ack_capture(
+            &self,
+            request: Request<v1::AckCaptureRequest>,
+        ) -> Result<Response<v1::AckCaptureReply>, Status> {
+            let request = request.into_inner();
+            Ok(Response::new(v1::AckCaptureReply {
+                acknowledged_through: request.through_sequence,
+                proxy_epoch_id: request.proxy_epoch_id,
+            }))
+        }
+    }
+
+    fn spawn_server(socket: &std::path::Path, stub: LoopStub) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GuardControlServer::new(stub))
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await;
+        })
+    }
+
+    type Shared<T> = std::sync::Arc<T>;
+
+    struct Harness {
+        directory: std::path::PathBuf,
+        socket: std::path::PathBuf,
+        control: crate::modules::services::Control,
+        sender: Shared<tokio::sync::watch::Sender<Option<String>>>,
+        view: Shared<tokio::sync::RwLock<crate::api::GuardView>>,
+        stub: LoopStub,
+        server: tokio::task::JoinHandle<()>,
+        shutdown: CancellationToken,
+    }
+
+    /// One loop instance on a temporary socket with fast timings (20 ms ticks,
+    /// 100 ms→400 ms backoff) so many reconcile ticks fit in a test.
+    async fn harness() -> Harness {
+        let (directory, db) = database().await;
+        let crypto = crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap();
+        let auth = crate::modules::auth::AuthState::new(db, crypto, "https://hydra.test".into());
+        let control = crate::modules::services::Control::open(auth.clone())
+            .await
+            .unwrap();
+        let mirroring = crate::modules::mirroring::Mirroring::open(auth, Default::default())
+            .await
+            .unwrap();
+        let socket = directory.join("guard.sock");
+        let stub = LoopStub::new();
+        let server = spawn_server(&socket, stub.clone());
+        let (sender, receiver) = super::reconcile::flag_pattern_channel(None);
+        let view = Shared::new(tokio::sync::RwLock::new(crate::api::GuardView::default()));
+        let shutdown = CancellationToken::new();
+        let config = super::reconcile::ReconcileConfig {
+            tick: Duration::from_millis(20),
+            backoff_initial: Duration::from_millis(100),
+            backoff_max: Duration::from_millis(400),
+        };
+        tokio::spawn(super::reconcile::run_loop(
+            socket.clone(),
+            view.clone(),
+            shutdown.clone(),
+            control.clone(),
+            mirroring.clone(),
+            receiver,
+            config,
+        ));
+        Harness {
+            directory,
+            socket,
+            control,
+            sender,
+            view,
+            stub,
+            server,
+            shutdown,
+        }
+    }
+
+    impl Harness {
+        fn applies(&self) -> u64 {
+            self.stub.applies.load(RELAXED)
+        }
+        async fn desired_revision(&self) -> u64 {
+            self.control.desired().await.unwrap().services.revision
+        }
+        async fn is_connected(&self) -> bool {
+            self.view.read().await.connected
+        }
+        async fn shutdown(&self) {
+            self.shutdown.cancel();
+            self.server.abort();
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    /// Poll until the closure yields `Some`, or panic after the deadline.
+    async fn until<T, F, Fut>(mut check: F, deadline: Duration) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(value) = check().await {
+                return value;
+            }
+            assert!(
+                start.elapsed() < deadline,
+                "condition not met within {deadline:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Ten steady-state reconcile ticks.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn create_service(harness: &Harness) {
+        harness
+            .control
+            .put_service(
+                crate::modules::audit::Actor::user("tester".into()),
+                0,
+                guard_service("svc"),
+                true,
+                "create".into(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn actor() -> crate::modules::audit::Actor {
+        crate::modules::audit::Actor::user("tester".into())
+    }
+
+    // (1) Steady state: after the first converged apply, many reconcile ticks send ZERO applies.
+    #[tokio::test]
+    async fn steady_state_for_many_ticks_sends_zero_applies() {
+        let harness = harness().await;
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let converged = harness.applies();
+        settle().await;
+        assert_eq!(
+            harness.applies(),
+            converged,
+            "steady state must send no apply requests"
+        );
+        harness.shutdown().await;
+    }
+
+    // (1b) The Guard ACKED applying revision R but its status keeps reporting an older
+    // applied revision. Core must NOT re-apply: the ack is the contract, and re-applying
+    // at wake cadence is exactly the hot loop the live pair showed.
+    #[tokio::test]
+    async fn an_acked_apply_is_not_repeated_even_when_status_lags() {
+        let harness = harness().await;
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        harness.stub.lag_status.store(true, RELAXED);
+        let acked = harness.applies();
+        settle().await;
+        assert_eq!(
+            harness.applies(),
+            acked,
+            "an acked apply must never be repeated, whatever the later status polls report"
+        );
+        harness.shutdown().await;
+    }
+
+    // (2) One configuration change sends exactly one apply and then stops.
+    #[tokio::test]
+    async fn one_configuration_change_sends_exactly_one_apply_then_stops() {
+        let harness = harness().await;
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let before = harness.applies();
+        let mut changed = guard_service("svc");
+        let Backend::Guard(guard_backend) = &mut changed.backend;
+        guard_backend.service_ports = vec![9090];
+        harness
+            .control
+            .put_service(actor(), 1, changed, false, "update".into())
+            .await
+            .unwrap();
+        until(
+            || async { (harness.applies() > before).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let after = harness.applies();
+        settle().await;
+        assert_eq!(
+            harness.applies(),
+            after,
+            "one configuration change sends exactly one apply, then nothing"
+        );
+        assert_eq!(after, before + 1, "no extra applies for one change");
+        harness.shutdown().await;
+    }
+
+    // (3) A flag-pattern change pushes exactly one apply at the UNCHANGED revision.
+    #[tokio::test]
+    async fn a_flag_pattern_change_sends_exactly_one_apply_at_the_unchanged_revision() {
+        let harness = harness().await;
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let revision = harness.desired_revision().await;
+        let before = harness.applies();
+        harness.sender.send(Some("FLAG{changed}".into())).unwrap();
+        until(
+            || async { (harness.applies() > before).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            harness.desired_revision().await,
+            revision,
+            "a pattern change does not bump the services revision"
+        );
+        assert_eq!(
+            harness.stub.last_pattern.lock().unwrap().clone(),
+            Some("FLAG{changed}".into()),
+            "the changed pattern rides with the apply"
+        );
+        let after = harness.applies();
+        settle().await;
+        assert_eq!(
+            harness.applies(),
+            after,
+            "one pattern change sends exactly one apply, then nothing"
+        );
+        harness.shutdown().await;
+    }
+
+    // (4) A failed apply is retried with bounded backoff — never more than roughly once
+    // per backoff window — and stops after success.
+    #[tokio::test]
+    async fn a_failed_apply_is_retried_with_bounded_backoff_and_stops_after_success() {
+        let harness = harness().await;
+        harness.stub.fail.store(true, RELAXED);
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        // With 20 ms ticks, a hot loop would attempt ~12 applies in 250 ms; bounded
+        // backoff (100 ms doubling) allows at most the attempts at 0/100/300 ms.
+        let during_failures = harness.applies();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let attempts_while_failing = harness.applies() - during_failures;
+        assert!(
+            attempts_while_failing <= 3,
+            "a failing apply must back off, not hot-loop: {attempts_while_failing} attempts in 250 ms"
+        );
+        // Recovery: exactly one successful apply, then silence.
+        harness.stub.fail.store(false, RELAXED);
+        let desired = harness.desired_revision().await;
+        until(
+            || async {
+                (harness.stub.applied_services.load(RELAXED) == desired)
+                    .then_some(harness.applies())
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        let after_success = harness.applies();
+        settle().await;
+        assert_eq!(
+            harness.applies(),
+            after_success,
+            "after a successful apply the retry loop stops"
+        );
+        harness.shutdown().await;
+    }
+
+    // (5) After a disconnect and re-establishment, exactly one fresh resync apply is sent —
+    // even though the returned Guard reports the desired revision as already applied.
+    #[tokio::test]
+    async fn after_a_reconnect_exactly_one_resync_apply_is_sent() {
+        let harness = harness().await;
+        create_service(&harness).await;
+        until(
+            || async { (harness.applies() >= 1).then_some(harness.applies()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let desired = harness.desired_revision().await;
+        // Disconnect: kill the server, remove the socket, wait for the loop to observe it.
+        harness.server.abort();
+        let _ = std::fs::remove_file(&harness.socket);
+        until(
+            || async { (!harness.is_connected().await).then_some(()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        // Re-establish: a fresh Guard that reports the desired revision as already applied.
+        let stub2 = LoopStub::new();
+        stub2.applied_services.store(desired, RELAXED);
+        let applies2 = stub2.applies.clone();
+        let server2 = spawn_server(&harness.socket, stub2.clone());
+        until(
+            || async { (applies2.load(RELAXED) >= 1).then_some(applies2.load(RELAXED)) },
+            Duration::from_secs(5),
+        )
+        .await;
+        settle().await;
+        assert_eq!(
+            applies2.load(RELAXED),
+            1,
+            "a reconnect sends exactly one resync apply, then nothing"
+        );
+        server2.abort();
+        harness.shutdown().await;
+    }
+
+    // (6) The bounded-backoff curve itself: exponential from the initial delay, capped.
+    #[test]
+    fn backoff_delay_is_exponential_and_capped() {
+        let config = super::reconcile::ReconcileConfig {
+            tick: Duration::from_secs(2),
+            backoff_initial: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(30),
+        };
+        assert_eq!(
+            super::reconcile::backoff_delay(&config, 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            super::reconcile::backoff_delay(&config, 2),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            super::reconcile::backoff_delay(&config, 3),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            super::reconcile::backoff_delay(&config, 10),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::reconcile::backoff_delay(&config, u32::MAX),
+            Duration::from_secs(30),
+            "the cap survives overflow"
+        );
+    }
+}
