@@ -142,6 +142,13 @@ impl GuardControl for Rpc {
             apply_gaps: self.supervisor.as_ref().map_or(0, |s| s.apply_gaps()),
         };
         let checker = self.rules.as_ref().and_then(|r| r.python_checker());
+        // INLINE is advertised only while an activation is actually live: a
+        // compiled-in but never-activated or degraded lifecycle must not
+        // claim a packet-decision mode it is not currently enforcing with.
+        let inline_live = self
+            .inline
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.is_live());
         // An unavailable inventory must not hide revisions, counters or connectivity.
         let inventory = checker.as_ref().map(|c| c.pool.hashes()).transpose();
         let mut last_error = self.state.last_error();
@@ -157,7 +164,7 @@ impl GuardControl for Rpc {
             started_at: Some(self.state.started_at),
             applied_services_revision: self.state.applied_services_revision(),
             applied_mirror_revision,
-            supported_inspection_modes: if self.inline_enabled {
+            supported_inspection_modes: if inline_live {
                 vec![
                     v1::InspectionMode::Observe as i32,
                     v1::InspectionMode::Inline as i32,
