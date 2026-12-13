@@ -31,6 +31,7 @@ export interface MessageUpdate {
   capture_generation?: number
   flow_id?: string
   message_id?: string
+  stream_sequence?: number
   revision?: number
   state?: string
   direction?: number
@@ -577,6 +578,7 @@ export function messageUpdateMessage(update: MessageUpdate): Message | undefined
   if (!update.message_id) return undefined
   const row: Record<string, unknown> = {
     message_id: update.message_id,
+    stream_sequence: update.stream_sequence,
     flow_id: update.flow_id,
     revision: update.revision,
     parse_state: update.state,

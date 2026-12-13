@@ -164,7 +164,7 @@ function selectVisible() {
 }
 function applySelectedFlow(item:Record<string,unknown>){
  const flow=flowRows({items:[item],next_cursor:null})[0];if(!flow)return
- rows.value=rows.value.map(row=>row.flow_id===flow.flow_id?flow:row)
+ rows.value=rows.value.map(row=>row.flow_id===flow.flow_id?{...row,...flow}:row)
  if(pendingSelect.value?.flow_id===flow.flow_id){clearSelectionTimer();pendingSelect.value=undefined;selectionError.value='';selected.value=flow;return}
  if(selected.value?.flow_id===flow.flow_id)selected.value={...selected.value,...flow}
 }
@@ -175,6 +175,7 @@ function applyFlowEvent(raw:Record<string,unknown>){
  const event=readEvent(raw);if(!event)return
  if(service.value!=='all'&&event.service_id!==service.value)return
  rows.value=updateFlows(rows.value,event).filter(flow=>!favoritesOnly.value||flow.favorite)
+ if(event.kind==='flow_opened')cursor.value=pages.liveCursor(rows.value,cursor.value)
  // The selected session keeps receiving metadata even when its row is outside the loaded window.
  const current=selected.value
  if(current&&event.flow_id===current.flow_id){const fresh=updateFlows([current],event)[0];if(fresh)selected.value=fresh}

@@ -109,7 +109,7 @@ export interface MessagesPageFrame { type: 'messages_page'; request_id?: string;
 export interface FlowFrame { type: 'flow'; request_id?: string; generation?: number; event: Record<string, unknown>; flow?: Record<string, unknown> }
 export interface MessageFrame { type: 'message'; request_id?: string; generation?: number; flow_id?: string; event: Record<string, unknown>; display_text?: string; flag_spans?: FlagSpan[] }
 /** Additive live capture milestone; merged by message_id + revision, never appended per milestone. */
-export interface MessageUpdateFrame { type: 'message_update'; generation?: number; capture_generation?: number; flow_id?: string; message_id?: string; revision?: number; state?: string; direction?: number; prefix_len?: number; body_bytes_seen?: number; has_body_length?: boolean; body_length?: number; preview_mode?: string; preview?: string; preview_offset?: number; preview_truncated?: boolean; entire_parse?: boolean }
+export type MessageUpdateFrame = import('./capture').MessageUpdate
 export interface CountersFrame { type: 'counters'; generation?: number; flows_open?: number; flows_seen?: number; messages_seen?: number; bytes_c2s?: number; bytes_s2c?: number; sockets?: number; at_ms?: number }
 export interface SearchPageFrame extends SearchPage { type: 'search_page'; generation?: number }
 export interface LossFrame { type: 'loss'; generation?: number; dropped?: number; reason?: string }
@@ -245,6 +245,7 @@ export function parseServerFrame(data: unknown): ServerFrame | undefined {
         capture_generation: number(frame.capture_generation),
         flow_id: typeof frame.flow_id === 'string' ? frame.flow_id : undefined,
         message_id: typeof frame.message_id === 'string' ? frame.message_id : undefined,
+        stream_sequence: number(frame.stream_sequence),
         revision: number(frame.revision),
         state: typeof frame.state === 'string' ? frame.state : undefined,
         direction: number(frame.direction),

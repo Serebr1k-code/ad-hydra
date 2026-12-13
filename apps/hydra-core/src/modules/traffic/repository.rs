@@ -453,16 +453,17 @@ impl Traffic {
                 for data in &mut published {
                     if matches!(data["kind"].as_str(), Some("flow_opened" | "flow_closed")) {
                         let sql = format!(
-                            "SELECT {},(EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1) OR EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1))",
+                            "SELECT {},(EXISTS(SELECT 1 FROM flag_events WHERE flow_id=?1) OR EXISTS(SELECT 1 FROM traffic_flag_marks WHERE flow_id=?1)),(SELECT seq FROM traffic_flows_zstd WHERE id=?1)",
                             super::visibility::blocked_sql("?1", None)
                         );
-                        let (blocked, flagged) = tx.query_row(
+                        let (blocked, flagged, seq) = tx.query_row(
                             &sql,
                             [data["flow_id"].as_str().unwrap_or_default()],
-                            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+                            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<i64>>(2)?)),
                         )?;
                         data["blocked"] = blocked.into();
                         data["has_flag"] = flagged.into();
+                        data["seq"] = seq.into();
                     }
                 }
                 #[cfg(test)]
@@ -1245,7 +1246,7 @@ fn ingest_capture(
         Err(error) => return Err(error),
     };
     match outcome {
-        UpsertOutcome::Inserted | UpsertOutcome::Updated => result.accepted += 1,
+        UpsertOutcome::Inserted(_) | UpsertOutcome::Updated(_) => result.accepted += 1,
         UpsertOutcome::Duplicate => result.duplicates += 1,
         UpsertOutcome::Stale => result.stale += 1,
     }
@@ -1274,8 +1275,11 @@ fn capture_frame(row: &Value, outcome: UpsertOutcome) -> anyhow::Result<Value> {
     // update. A client that has never seen this `message_id` has no row to merge
     // into, so an update-only first frame would leave the message invisible until
     // a refetch. Every later milestone is a bounded update on top of it.
-    let initial = matches!(outcome, UpsertOutcome::Inserted);
+    let initial = matches!(outcome, UpsertOutcome::Inserted(_));
     let mut frame = serde_json::Map::new();
+    if let UpsertOutcome::Inserted(seq) | UpsertOutcome::Updated(seq) = outcome {
+        frame.insert("stream_sequence".into(), seq.into());
+    }
     for key in [
         "event_id",
         "flow_id",
@@ -1383,7 +1387,7 @@ mod probe_frame_tests {
             "revision": 3, "terminal": true, "parse_state": "final",
             "fields": {"http.path": {"type": "string", "value": "/p/zzprobe123/fixed"}}
         });
-        let published = capture_frame(&row, UpsertOutcome::Inserted).unwrap();
+        let published = capture_frame(&row, UpsertOutcome::Inserted(1)).unwrap();
         assert!(trace.mark_rows_at(&[published], Stage::CommitEnd, 1, Some(0)));
         let summary = trace.flush().unwrap();
         assert!(summary.contains("flow=probe-flow dir=1 ord=0"));
@@ -1532,10 +1536,10 @@ fn text<'a>(row: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 /// Outcome of one latest-revision message upsert.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpsertOutcome {
-    /// First stored revision of this `message_id`.
-    Inserted,
-    /// A higher producer revision replaced the stored row.
-    Updated,
+    /// First stored revision, with the sequence used for retained history.
+    Inserted(i64),
+    /// Replacement revision, retaining the original sequence.
+    Updated(i64),
     /// An older revision arrived after a newer one; nothing was written.
     Stale,
     /// The same revision was already stored; an idempotent no-op.
@@ -1566,19 +1570,18 @@ pub fn upsert_capture(
         row["revision"].as_u64() == Some(revision),
         "capture revision disagrees with its row"
     );
-    let existing: Option<String> = tx
+    let existing: Option<(i64, String)> = tx
         .query_row(
-            "SELECT hydra_text(data) FROM traffic_messages_zstd WHERE id=?1",
+            "SELECT seq,hydra_text(data) FROM traffic_messages_zstd WHERE id=?1",
             [message_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let previous: Option<Value> = existing.as_deref().map(serde_json::from_str).transpose()?;
     let terminal = capture_is_terminal(state);
     // A terminal marker is keyed by the message, so it is written on every
     // authoritative terminal and updated in place: it always matches the row.
     let marker_id = terminal.then(|| terminal_event_id(message_id));
-    let outcome = match previous {
+    let outcome = match existing {
         None => {
             let mut stored = row.clone();
             if let (Some(object), Some(marker)) = (stored.as_object_mut(), marker_id.as_ref()) {
@@ -1591,9 +1594,11 @@ pub fn upsert_capture(
             if changed == 0 {
                 return Ok(UpsertOutcome::Duplicate);
             }
-            UpsertOutcome::Inserted
+            // Read before writing the flow stub or terminal event changes last_insert_rowid.
+            UpsertOutcome::Inserted(tx.last_insert_rowid())
         }
-        Some(previous) => {
+        Some((seq, data)) => {
+            let previous: Value = serde_json::from_str(&data)?;
             let stored = previous["revision"].as_u64().unwrap_or(0);
             if revision < stored {
                 return Ok(UpsertOutcome::Stale);
@@ -1637,7 +1642,7 @@ pub fn upsert_capture(
                     )?;
                     let committed: Value = serde_json::from_str(&committed)?;
                     write_terminal_event(tx, &committed)?;
-                    return Ok(UpsertOutcome::Updated);
+                    return Ok(UpsertOutcome::Updated(seq));
                 }
                 return Ok(UpsertOutcome::Duplicate);
             }
@@ -1678,7 +1683,7 @@ pub fn upsert_capture(
             if changed == 0 {
                 return Ok(UpsertOutcome::Stale);
             }
-            UpsertOutcome::Updated
+            UpsertOutcome::Updated(seq)
         }
     };
     ensure_flow_stub(tx, row)?;

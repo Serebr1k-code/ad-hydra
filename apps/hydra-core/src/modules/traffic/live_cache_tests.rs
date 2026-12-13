@@ -695,7 +695,10 @@ async fn live_cache_hit_does_not_publish_sse() {
     t.ingest(batch(vec![opened("e-a", "flow-a")]))
         .await
         .unwrap();
-    assert_eq!(events.recv().await.unwrap()["flow_id"], "flow-a");
+    let opened_event = events.recv().await.unwrap();
+    assert_eq!(opened_event["flow_id"], "flow-a");
+    let page = t.flows(Default::default()).await.unwrap();
+    assert_eq!(opened_event["seq"], page.items[0]["seq"]);
     let duplicate = t
         .ingest(batch(vec![opened("e-a", "flow-a")]))
         .await

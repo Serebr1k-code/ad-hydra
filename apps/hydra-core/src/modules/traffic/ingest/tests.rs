@@ -418,7 +418,7 @@ async fn a_poison_row_is_an_error_and_never_a_duplicate() {
         !matches!(outcome, Ok(UpsertOutcome::Duplicate)),
         "a refused row must never be reported as a duplicate"
     );
-    assert_eq!(outcome.unwrap(), UpsertOutcome::Inserted);
+    assert!(matches!(outcome.unwrap(), UpsertOutcome::Inserted(_)));
     let stored = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
     assert_eq!(stored["preview"], "", "the oversized preview was dropped");
     assert_eq!(stored["preview_truncated"], true, "and reported as dropped");
@@ -762,6 +762,9 @@ async fn committed_capture_revisions_are_published_live() {
     // bytes must be reachable while the parser is still working.
     assert_eq!(frames[0]["kind"], "message");
     assert_eq!(frames[0]["message_id"], "flow:2:1");
+    let seq = traffic.message("flow:2:1".into()).await.unwrap().unwrap()["stream_sequence"].clone();
+    assert!(seq.is_i64());
+    assert_eq!(frames[0]["stream_sequence"], seq);
     assert_eq!(frames[0]["parse_state"], "started");
     assert_eq!(frames[0]["revision"], 1);
     assert_eq!(frames[0]["prefix_len"], 27);
@@ -792,6 +795,7 @@ async fn committed_capture_revisions_are_published_live() {
     let frames = take();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0]["kind"], "message_update");
+    assert_eq!(frames[0]["stream_sequence"], seq);
     assert_eq!(frames[0]["state"], "partial");
     assert_eq!(frames[0]["revision"], 2);
 
@@ -814,7 +818,13 @@ async fn committed_capture_revisions_are_published_live() {
     assert_eq!(frames[0]["entire_parse"], true);
     // The frame matches the committed readback, so a client merge cannot diverge.
     let stored = traffic.message("flow:2:1".into()).await.unwrap().unwrap();
-    for key in ["revision", "parse_state", "prefix_len", "entire_parse"] {
+    for key in [
+        "revision",
+        "parse_state",
+        "prefix_len",
+        "entire_parse",
+        "stream_sequence",
+    ] {
         assert_eq!(frames[0][key], stored[key], "frame/stored {key}");
     }
 

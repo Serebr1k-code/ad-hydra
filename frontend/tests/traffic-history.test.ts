@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { useConversationHistory, listQuery, useStreamPages } from '../src/features/traffic/history'
-import { messageRows } from '../src/features/traffic/traffic'
+import { flowRows, messageRows } from '../src/features/traffic/traffic'
+import { updateFlows } from '../src/features/traffic/live'
 import type { SearchItem } from '../src/features/traffic/liveSocket'
 
 function messages(...seq: number[]) {
@@ -47,6 +48,15 @@ test('an evicted hit does not silently substitute a different message', () => {
   history.receive(messages(42, 39), null)
   expect(history.notice.value).toBe('')
   expect(history.following.value).toBe(true)
+})
+
+test('a full live window advances the history cursor when old streams roll off', () => {
+  const pages = useStreamPages()
+  const rows = flowRows({items: Array.from({length:500}, (_, i) => ({flow_id:`s${i}`, seq: 2000-i*2})), next_cursor:null})
+  const updated = updateFlows(rows, {kind:'flow_opened', flow_id:'new',service_id:'s',seq:2002})
+  expect(pages.liveCursor(updated, 1002)).toBe(1004)
+  expect(pages.liveCursor(updated, null)).toBe(1004)
+  expect(pages.liveCursor(rows.slice(0,20), null)).toBeNull()
 })
 
 test('manual pause and historical browsing are independent; back reaches previous cursor', () => {

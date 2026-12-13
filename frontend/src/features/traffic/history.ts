@@ -1,7 +1,7 @@
 import { computed, ref } from 'vue'
 import type { LiveQuery, SearchItem } from './liveSocket'
 import { mergeMessages } from './live'
-import type { Message } from './traffic'
+import type { Flow, Message } from './traffic'
 
 export function listQuery(query: string): LiveQuery {
   const params = new URLSearchParams(query)
@@ -31,7 +31,13 @@ export function useStreamPages() {
   }
   function newer() { cursors.value.pop() }
   function reset() { cursors.value = [] }
-  return { paused, after, frozen, older, newer, reset }
+  // When live arrivals displace the oldest card, the snapshot cursor is stale.
+  function liveCursor(rows: Flow[], previous: number | null) {
+    const tail = rows.at(-1)
+    if (rows.length < 500 || !tail || !('seq' in tail) || typeof tail.seq !== 'number') return previous
+    return tail.seq
+  }
+  return { paused, after, frozen, older, newer, reset, liveCursor }
 }
 
 export type HistoryMove = 'older' | 'newer' | 'latest' | 'first'

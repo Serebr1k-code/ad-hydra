@@ -128,6 +128,7 @@ fn message_update_frame(generation: u64, flow_id: &str, event: Value) -> Value {
     frame.insert("flow_id".into(), flow_id.into());
     for key in [
         "message_id",
+        "stream_sequence",
         "revision",
         "direction",
         "state",

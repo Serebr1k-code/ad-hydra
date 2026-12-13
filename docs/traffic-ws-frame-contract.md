@@ -62,7 +62,10 @@ the scan to that stream before paging. The UI uses it for **Find in stream**.
   frame with `flow:null`: the socket emits `error code="flow_unavailable"` instead, never a
   fabricated placeholder.
 - `flow`/`message` events are byte-identical to SSE `traffic` data plus, for messages,
-  `display_text` and `flag_spans` (UTF-16 offsets into `display_text`). Lifecycle events keep the
+  `display_text` and `flag_spans` (UTF-16 offsets into `display_text`). Live opens
+  carry the retained flow's `seq` when available. Capture messages and updates
+  carry `stream_sequence`, stable across revisions. These are additive fields
+  so the browser can page back after the initial snapshot rolls off. Lifecycle events keep the
   legacy `blocked`/`has_flag` decoration; message events remain the canonical SSE payload, with no
   derived `blocked`/`favorite`/`has_flag` injection. Streams reconciles missing visibility against
   the committed flow for subscription filtering instead.
@@ -70,7 +73,7 @@ the scan to that stream before paging. The UI uses it for **Find in stream**.
 
   ```json
   {"type":"message_update","generation":1,"capture_generation":8192,"flow_id":"...",
-   "message_id":"...","revision":7,"state":"partial","direction":1,"prefix_len":8192,
+   "message_id":"...","stream_sequence":123,"revision":7,"state":"partial","direction":1,"prefix_len":8192,
    "body_bytes_seen":8192,"has_body_length":true,"body_length":1048576,"preview_mode":"delta",
    "preview":"...","preview_offset":4096,"preview_truncated":false,"entire_parse":false}
   ```
