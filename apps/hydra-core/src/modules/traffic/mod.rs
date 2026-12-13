@@ -13,6 +13,7 @@ pub use repository::{
     CaptureSource, CaptureSourceKind, DurableBatch, DurableOutcome, IngestResult, LiveCounters,
     LiveSockets, LossRow, Page, Query, Traffic,
 };
+pub use retention::{set_storage_limit_bytes, storage_limit_bytes};
 pub use search::{
     Matcher, SearchCoverage, SearchCursor, SearchKind, SearchMode, SearchPage, SearchQuery,
     SearchScope,

@@ -50,8 +50,10 @@ pub enum CheckerConfig {
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditableConfig {
-    #[serde(default = "hydra_domain::history::default_per_service_mib")]
-    pub traffic_history_per_service_mib: u32,
+    /// The maximum total compressed size of stored traffic across all
+    /// services, in MiB. The oldest traffic is evicted first when reached.
+    #[serde(default = "crate::infrastructure::operations::default_traffic_storage_mib")]
+    pub traffic_storage_mib: u32,
     #[serde(default = "hydra_compression::default_level")]
     pub traffic_history_compression_level: i32,
     pub flag_pattern: Option<String>,
@@ -119,11 +121,7 @@ impl EditableConfig {
 }
 
 pub fn validate(settings: &operations::Settings) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (hydra_domain::history::MIN_PER_SERVICE_MIB..=hydra_domain::history::MAX_PER_SERVICE_MIB)
-            .contains(&settings.traffic_history_per_service_mib),
-        "traffic history must be 1..1024 MiB per service"
-    );
+    operations::Settings::validate_storage_mib(settings.traffic_storage_mib)?;
     anyhow::ensure!(
         (hydra_compression::MIN_LEVEL..=hydra_compression::MAX_LEVEL)
             .contains(&settings.traffic_history_compression_level),

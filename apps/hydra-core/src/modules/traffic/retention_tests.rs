@@ -128,8 +128,10 @@ async fn service_rotation_preserves_other_services_and_favorites_and_removes_who
     }
     traffic.auth.db.run(|db|{
         db.execute("INSERT INTO traffic_favorites(flow_id,raw_history_state) VALUES('a1','saved')",[])?;
-        let before:i64=db.query_row("SELECT bytes FROM traffic_service_budget WHERE service_id='aquarius'",[],|r|r.get(0))?;
+        let before:i64=db.query_row("SELECT bytes FROM traffic_budget WHERE id=1",[],|r|r.get(0))?;
         let ark:i64=db.query_row("SELECT bytes FROM traffic_service_budget WHERE service_id='ark'",[],|r|r.get(0))?;
+        // One byte of total pressure: the oldest evictable session (a2; a1 is
+        // pinned) is removed whole, across the store, nothing else.
         let tx=db.transaction()?;super::retention::enforce(&tx,before-1)?;tx.commit()?;
         assert_eq!(db.query_row("SELECT count(*) FROM traffic_flows WHERE id IN ('a1','a3','b1')",[],|r|r.get::<_,i64>(0))?,3);
         assert_eq!(db.query_row("SELECT count(*) FROM traffic_flows WHERE id='a2'",[],|r|r.get::<_,i64>(0))?,0);
@@ -1061,6 +1063,281 @@ async fn quota_state_updated_ms_is_milliseconds_and_the_loss_ledger_saturates() 
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Operator ruling (docs/OPERATOR_GOAL.md, 2026-12-13): the only limit on
+/// saved traffic is the total stored size across all services, so when the
+/// store is over the limit the OLDEST traffic is evicted first across
+/// services — here the older session of another service goes before the
+/// newer sessions of the first one.
+#[tokio::test]
+async fn total_over_the_limit_evicts_oldest_first_across_services() {
+    let (traffic, path) = setup().await;
+    // Ingest order is the arrival order: `old` (ark) is older than everything
+    // in aquarius, even though the limit is a single store-wide budget.
+    for (id, service) in [("old", "ark"), ("new", "aquarius"), ("newer", "aquarius")] {
+        traffic
+            .ingest(p::EventBatch {
+                events: vec![
+                    opening(id, service),
+                    message(id, service),
+                    closing(id, service),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let total: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+            let tx = db.transaction()?;
+            let disposition = super::retention::enforce_bounded(&tx, total - 1, "")?;
+            tx.commit()?;
+            assert_eq!(disposition, super::retention::QuotaDisposition::Freed);
+            // One byte of pressure frees exactly the oldest victim: the whole
+            // closed `old` session of the other service. Nothing newer goes.
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM traffic_flows WHERE id='old'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM traffic_flows WHERE id IN ('new','newer')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT bytes FROM traffic_service_budget WHERE service_id='ark'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Continued pressure evicts the next-oldest session next, still across
+    // services and still in arrival order.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let total: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| r.get(0))?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, total - 1, "")?;
+            tx.commit()?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_flows WHERE id='new'", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_flows WHERE id='newer'", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            // The global accounting stays exact: it measures the compressed
+            // bytes the database actually holds.
+            let counted: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| r.get(0))?;
+            let actual: i64 = db.query_row(
+                "SELECT (SELECT COALESCE(sum(length(data)),0) FROM traffic_events_zstd)+(SELECT COALESCE(sum(length(data)),0) FROM traffic_messages_zstd)+(SELECT COALESCE(sum(length(data)),0) FROM traffic_flows_zstd)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(counted, actual);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A service that alone sits far below the old 256 MiB per-service cap still
+/// evicts when the TOTAL store is over its limit: the per-service cap is no
+/// longer a governing limit anywhere.
+#[tokio::test]
+async fn a_service_alone_under_the_old_per_service_limit_still_evicts_when_the_total_is_over() {
+    let (traffic, path) = setup().await;
+    traffic
+        .ingest(p::EventBatch {
+            events: vec![
+                opening("solo", "aquarius"),
+                message("solo", "aquarius"),
+                closing("solo", "aquarius"),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            // Far below the old per-service cap (retention::SERVICE_BYTES was
+            // 256 MiB), yet a total limit below the store evicts it anyway.
+            let service_bytes: i64 = db.query_row(
+                "SELECT bytes FROM traffic_service_budget WHERE service_id='aquarius'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(service_bytes < 256 * 1024 * 1024);
+            let tx = db.transaction()?;
+            let disposition = super::retention::enforce_bounded(&tx, service_bytes - 1, "")?;
+            tx.commit()?;
+            assert_eq!(disposition, super::retention::QuotaDisposition::Freed);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM traffic_flows WHERE id='solo'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Under total-limit pressure the flagged stream's middle is evicted before
+/// anything of the flagged head/tail, and an older unflagged session of
+/// another service goes first entirely; the head and the 512 KiB tail and
+/// the badge survive.
+#[tokio::test]
+async fn flagged_head_and_tail_are_evicted_last_under_the_total_limit() {
+    let (traffic, path) = setup().await;
+    let traffic = traffic.with_highlight_pattern(Some(r"FLAG\{[a-z]+\}".into()));
+    const HALF: i64 = 512 * 1024;
+    let mut events = vec![
+        opening("older-plain", "ark"),
+        opening("flagged", "svc"),
+        flagged_message("flagged", "svc", 0, HALF, true),
+        flagged_message("flagged", "svc", 1, HALF, false),
+        flagged_message("flagged", "svc", 2, HALF, false),
+    ];
+    events.push(closing("older-plain", "ark"));
+    traffic
+        .ingest(p::EventBatch {
+            events,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(flow_field(&traffic, "flagged", "has_flag").await, true);
+
+    // First pressure: the oldest traffic in the store — the closed unflagged
+    // session of the other service — is evicted whole; the flagged stream,
+    // middle included, is untouched.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let total: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, total - 1, "")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        db_count(
+            &traffic,
+            "SELECT count(*) FROM traffic_flows WHERE id='older-plain'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        retained_ids(&traffic, "flagged").await,
+        vec![
+            "flagged:0".to_owned(),
+            "flagged:1".to_owned(),
+            "flagged:2".to_owned()
+        ],
+    );
+    assert_ne!(
+        flow_field(&traffic, "flagged", "flag_context_evicted").await,
+        true,
+        "the first eviction takes the older unflagged session, not the flagged stream"
+    );
+
+    // Second pressure: the flagged middle goes; head and tail stay.
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            let total: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
+            let tx = db.transaction()?;
+            super::retention::enforce_bounded(&tx, total - 1, "")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        retained_ids(&traffic, "flagged").await,
+        vec!["flagged:0".to_owned(), "flagged:2".to_owned()],
+        "the flagged stream keeps its 512 KiB head and 512 KiB tail"
+    );
+    assert_eq!(
+        flow_field(&traffic, "flagged", "flag_context_evicted").await,
+        true
+    );
+    assert_eq!(flow_field(&traffic, "flagged", "has_flag").await, true);
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+async fn db_count(traffic: &Traffic, sql: &'static str) -> i64 {
+    traffic
+        .auth
+        .db
+        .run(|db| Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap()
+}
+
+/// The default limit for all saved traffic is 1 GiB (operator ruling), and the
+/// runtime limit atom starts at it before any configuration is applied. Other
+/// tests in this file apply their own limit, so the default is asserted by
+/// constructing the configured value rather than reading the shared atom, which
+/// tests running in parallel may already have changed.
+#[test]
+fn default_total_storage_limit_is_1024_mib() {
+    let settings = crate::infrastructure::operations::Settings::default();
+    assert_eq!(settings.traffic_storage_mib, 1024);
+    assert_eq!(
+        u64::from(settings.traffic_storage_mib) * 1024 * 1024,
+        1024 * 1024 * 1024,
+        "the total storage limit default is 1024 MiB"
+    );
+}
+
 /// A flagged legacy message of `bytes` payload bytes for `flow`.
 fn flagged_message(flow: &str, service: &str, index: usize, bytes: i64, marked: bool) -> p::Event {
     p::Event {
@@ -1133,23 +1410,25 @@ async fn flagged_stream_keeps_head_and_tail() {
         .unwrap();
     assert_eq!(flow_field(&traffic, "flagged", "has_flag").await, true);
 
-    // One byte of pressure: at least one row must be evicted from each flow.
-    traffic
-        .auth
-        .db
-        .run(|db| {
-            let used: i64 = db.query_row(
-                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
-                [],
-                |r| r.get(0),
-            )?;
-            let tx = db.transaction()?;
-            super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    // One byte of total pressure per pass: each pass frees exactly one victim,
+    // in the documented order (middle first, head/tail as a last resort).
+    for _ in 0..2 {
+        traffic
+            .auth
+            .db
+            .run(|db| {
+                let used: i64 =
+                    db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?;
+                let tx = db.transaction()?;
+                super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     // Head (exactly 512 KiB) and tail (exactly 512 KiB) kept; middle evicted.
     assert_eq!(

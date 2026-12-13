@@ -100,12 +100,14 @@ impl ConfigFile {
     }
 }
 /// Live history policy changes do not require restarting unrelated workers.
+/// The total storage limit applies live, so it is excluded from the restart
+/// fingerprint; the retired per-service key no longer exists at all.
 pub(super) fn restart_revision(settings: &operations::Settings) -> String {
     let mut value = serde_json::to_value(settings).expect("serializable operations settings");
     value
         .as_object_mut()
         .expect("operations object")
-        .remove("traffic_history_per_service_mib");
+        .remove("traffic_storage_mib");
     value
         .as_object_mut()
         .expect("serializable operations settings")

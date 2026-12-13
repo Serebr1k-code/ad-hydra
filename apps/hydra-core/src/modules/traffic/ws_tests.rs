@@ -588,7 +588,11 @@ async fn pause_stops_pushes_and_resume_resnapshots_with_new_generation() {
     .await;
     let first = next_json_type(&mut ws, "snapshot", Duration::from_secs(2)).await;
 
-    send(&mut ws, json!({"type":"pause"})).await;
+    // `pause` is acknowledged, so this is a real barrier: the event ingested
+    // next cannot race the command on a loaded runner.
+    send(&mut ws, json!({"type":"pause","request_id":"pause-1"})).await;
+    let paused = next_json_request(&mut ws, "pause-1", Duration::from_secs(2)).await;
+    assert_eq!(paused["type"], "paused");
     t.ingest(proto::EventBatch {
         events: vec![opened("p-open", "flow-paused", "svc")],
         ..Default::default()

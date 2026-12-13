@@ -2621,9 +2621,12 @@ components:
         traffic_history_compression_level:
           type: integer
           format: int32
-        traffic_history_per_service_mib:
+        traffic_storage_mib:
           type: integer
           format: int32
+          description: |-
+            The maximum total compressed size of stored traffic across all
+            services, in MiB. The oldest traffic is evicted first when reached.
           minimum: 0
       additionalProperties: false
     EffectivenessCell:
@@ -3940,11 +3943,17 @@ components:
       description: |-
         One relay listener as reported by the Guard (DECISIONS065). `running` and
         `failed` are measured listener states, never an inferred apply outcome.
+        Additive (DECISIONS067): `redirect_installed` reports whether the
+        Guard-owned nftables redirect rule is installed, and `redirect_port` is the
+        unprivileged high port Guard actually listens on — Guard never binds the
+        service `port`.
       required:
       - service_id
       - port
       - state
       - error_code
+      - redirect_installed
+      - redirect_port
       properties:
         error_code:
           type: string
@@ -3952,6 +3961,16 @@ components:
         port:
           type: integer
           format: int32
+          minimum: 0
+        redirect_installed:
+          type: boolean
+          description: |-
+            Whether the Guard-owned firewall redirect is installed for this listener
+            (DECISIONS067).
+        redirect_port:
+          type: integer
+          format: int32
+          description: The high redirect port Guard's relay listener binds (DECISIONS067).
           minimum: 0
         service_id:
           type: string
@@ -4185,6 +4204,7 @@ components:
       required:
       - editable_config
       - core_compression_level_applied
+      - traffic_storage_used_bytes
       - restart_required
       - configuration_editable
       - automatic_submission
@@ -4239,6 +4259,14 @@ components:
           type: array
           items:
             type: string
+        traffic_storage_used_bytes:
+          type: integer
+          format: int64
+          description: |-
+            The compressed bytes currently held by the stored traffic rows across
+            all services (`traffic_budget`): the same accounting the storage limit
+            evicts against. Cheap and bounded — one indexed row read.
+          minimum: 0
         worker_concurrency:
           type: integer
           minimum: 0

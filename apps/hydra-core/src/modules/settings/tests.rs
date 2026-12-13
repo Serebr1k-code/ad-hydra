@@ -290,10 +290,7 @@ fn request_cannot_supply_actor_or_config_file_path() {
 #[test]
 fn history_defaults_and_bounds_preserve_existing_configuration() {
     let fixture = Fixture::new();
-    assert_eq!(
-        operations::Settings::default().traffic_history_per_service_mib,
-        128
-    );
+    assert_eq!(operations::Settings::default().traffic_storage_mib, 1024);
     assert_eq!(
         operations::Settings::default().traffic_history_compression_level,
         1
@@ -301,28 +298,28 @@ fn history_defaults_and_bounds_preserve_existing_configuration() {
     assert_eq!(
         operations::Settings::load(Some(&fixture.path))
             .unwrap()
-            .traffic_history_per_service_mib,
-        128
+            .traffic_storage_mib,
+        1024
     );
     let store = fixture.store();
     let (revision, mut config) = fixture.editable();
     let before = std::fs::read(&fixture.path).unwrap();
-    for invalid in [0, 1025] {
-        config.traffic_history_per_service_mib = invalid;
+    for invalid in [63, 65537] {
+        config.traffic_storage_mib = invalid;
         assert!(matches!(
             store.save(&revision, &config),
             Err(file::SaveError::Invalid(_))
         ));
         assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
     }
-    config.traffic_history_per_service_mib = 256;
+    config.traffic_storage_mib = 2048;
     config.traffic_history_compression_level = 19;
     store.save(&revision, &config).unwrap();
     assert_eq!(
         operations::Settings::load(Some(&fixture.path))
             .unwrap()
-            .traffic_history_per_service_mib,
-        256
+            .traffic_storage_mib,
+        2048
     );
     assert_eq!(
         operations::Settings::load(Some(&fixture.path))
@@ -339,7 +336,7 @@ fn history_defaults_and_bounds_preserve_existing_configuration() {
 }
 
 #[tokio::test]
-async fn history_policy_updates_are_live_and_audited() {
+async fn storage_limit_updates_are_live_and_audited() {
     let _compression = COMPRESSION_GLOBAL.lock().await;
     let fixture = Fixture::new();
     let auth = AuthState::new(
@@ -350,17 +347,15 @@ async fn history_policy_updates_are_live_and_audited() {
         "https://localhost".into(),
     );
     let running = operations::Settings::load(Some(&fixture.path)).unwrap();
-    let (policy, mut receive) = tokio::sync::watch::channel((128 * 1024 * 1024u64, 1i32));
     let state = Settings::new(
         auth,
         SettingsView::from_settings(&running),
         Some(fixture.path.clone()),
     )
-    .unwrap()
-    .with_history_policy(policy);
+    .unwrap();
     let view = state.current_view().await.unwrap();
     let mut config = view.editable_config;
-    config.traffic_history_per_service_mib = 256;
+    config.traffic_storage_mib = 2048;
     config.traffic_history_compression_level = 7;
     let saved = update_settings(
         State(state.clone()),
@@ -374,8 +369,13 @@ async fn history_policy_updates_are_live_and_audited() {
     .await
     .unwrap()
     .0;
-    receive.changed().await.unwrap();
-    assert_eq!(*receive.borrow(), (256 * 1024 * 1024, 7));
+    // The total storage limit applies live without a restart.
+    assert_eq!(
+        crate::modules::traffic::storage_limit_bytes(),
+        2048 * 1024 * 1024
+    );
+    // The view carries the bounded usage figure retention evicts against.
+    assert_eq!(saved.traffic_storage_used_bytes, 0);
     assert_eq!(saved.core_compression_level_applied, 7);
     assert_eq!(hydra_compression::level(), 7);
     let count=state.auth.db.run(|db|Ok(db.query_row("SELECT count(*) FROM audit WHERE actor_id='operator-id' AND action='settings.update.result' AND success=1",[],|r|r.get::<_,i64>(0))?)).await.unwrap();

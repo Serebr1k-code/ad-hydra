@@ -23,6 +23,10 @@ use utoipa::{OpenApi, ToSchema};
 pub struct SettingsView {
     pub editable_config: EditableConfig,
     pub core_compression_level_applied: i32,
+    /// The compressed bytes currently held by the stored traffic rows across
+    /// all services (`traffic_budget`): the same accounting the storage limit
+    /// evicts against. Cheap and bounded — one indexed row read.
+    pub traffic_storage_used_bytes: u64,
     pub saved_revision: Option<String>,
     pub restart_required: bool,
     pub configuration_editable: bool,
@@ -52,6 +56,7 @@ impl SettingsView {
             editable_config: EditableConfig::redacted(settings)
                 .expect("serializable operations config"),
             core_compression_level_applied: settings.traffic_history_compression_level,
+            traffic_storage_used_bytes: 0,
             saved_revision: None,
             restart_required: false,
             configuration_editable: false,
@@ -73,7 +78,6 @@ pub struct Settings {
     pub auth: AuthState,
     pub view: SettingsView,
     pub file: Arc<Mutex<file::ConfigFile>>,
-    history_policy: Option<tokio::sync::watch::Sender<(u64, i32)>>,
     /// Live traffic state that caches the highlight pattern; refreshed on save
     /// so a `flag_pattern` change applies without a Core restart.
     traffic: Option<crate::modules::traffic::Traffic>,
@@ -152,14 +156,9 @@ impl Settings {
             view,
             file: Arc::new(Mutex::new(file::ConfigFile::new(path)?)),
             flags: None,
-            history_policy: None,
             traffic: None,
             guard_pattern: None,
         })
-    }
-    pub fn with_history_policy(mut self, policy: tokio::sync::watch::Sender<(u64, i32)>) -> Self {
-        self.history_policy = Some(policy);
-        self
     }
     /// Attach the Guard reconcile flag-pattern channel so saving the system
     /// pattern pushes it to the Guard's relay without waiting for a restart.
@@ -185,6 +184,20 @@ impl Settings {
         let file = self.file.lock().await.clone();
         let mut view = self.view.clone();
         view.core_compression_level_applied = hydra_compression::level();
+        // The same bounded accounting retention evicts against: one row read.
+        view.traffic_storage_used_bytes = self
+            .auth
+            .db
+            .run(|db| {
+                Ok(
+                    db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap_or(0)
+            .max(0) as u64;
         let (saved, reason) = tokio::task::spawn_blocking(move || {
             let reason = file.readonly_reason();
             file.read().map(|saved| {
@@ -270,9 +283,9 @@ async fn update_settings(
 ) -> Result<Json<SettingsView>, ErrorResponse> {
     // Serialize API writers across revision check, audit intent, and atomic replacement.
     let file = state.file.lock().await;
-    let history_mib = input.editable_config.traffic_history_per_service_mib;
+    let storage_mib = input.editable_config.traffic_storage_mib;
     let compression_level = input.editable_config.traffic_history_compression_level;
-    let metadata = serde_json::json!({"source":"operations_file","apply_on":"history_live_other_settings_core_restart","traffic_history_per_service_mib":history_mib,"traffic_history_compression_level":compression_level});
+    let metadata = serde_json::json!({"source":"operations_file","apply_on":"storage_live_other_settings_core_restart","traffic_storage_mib":storage_mib,"traffic_history_compression_level":compression_level});
     record(
         &state,
         actor.clone(),
@@ -301,8 +314,7 @@ async fn update_settings(
         .await
         {
             Ok(Ok(saved)) => Ok((
-                u64::from(saved.settings.traffic_history_per_service_mib)
-                    * hydra_domain::history::MIB,
+                u64::from(saved.settings.traffic_storage_mib) * hydra_domain::history::MIB,
                 saved.settings.traffic_history_compression_level,
                 saved.settings.flag_pattern,
             )),
@@ -319,7 +331,7 @@ async fn update_settings(
             )),
         }
     };
-    let outcome = serde_json::json!({"source":"operations_file","traffic_history_per_service_mib":history_mib,"traffic_history_compression_level":compression_level,"after":{"http_status":result.as_ref().map(|_|200).unwrap_or_else(|(code,_)|code.as_u16())}});
+    let outcome = serde_json::json!({"source":"operations_file","traffic_storage_mib":storage_mib,"traffic_history_compression_level":compression_level,"after":{"http_status":result.as_ref().map(|_|200).unwrap_or_else(|(code,_)|code.as_u16())}});
     record(
         &state,
         actor,
@@ -328,9 +340,12 @@ async fn update_settings(
         outcome,
     )
     .await?;
-    let (history_bytes, compression_level, flag_pattern) = result?;
+    let (storage_bytes, compression_level, flag_pattern) = result?;
     hydra_compression::set_level(compression_level)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid zstd compression level"))?;
+    // The total storage limit applies live: the next bounded maintenance pass
+    // evicts against the new limit (same pattern as the zstd level above).
+    crate::modules::traffic::set_storage_limit_bytes(storage_bytes);
     // Highlight pattern is owned by settings; recompile it for live Streams
     // frames instead of keeping the startup value until restart.
     if let Some(traffic) = &state.traffic {
@@ -354,9 +369,6 @@ async fn update_settings(
     // running plan; Settings save already validates the pattern here.
     if let Some(sender) = &state.guard_pattern {
         let _ = sender.send(flag_pattern.clone());
-    }
-    if let Some(policy) = &state.history_policy {
-        policy.send_replace((history_bytes, compression_level));
     }
     drop(file);
     state.current_view().await.map(Json).map_err(|status| {

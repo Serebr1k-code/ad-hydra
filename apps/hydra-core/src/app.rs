@@ -114,14 +114,14 @@ pub async fn run() -> anyhow::Result<()> {
                 crate::infrastructure::operations::Settings::load(operations.as_deref())?;
             hydra_compression::set_level(settings.traffic_history_compression_level)?;
             let guard_view = Arc::new(RwLock::new(crate::api::GuardView::default()));
-            let (history_policy, _history_receiver) = tokio::sync::watch::channel((
-                u64::from(settings.traffic_history_per_service_mib) * hydra_domain::history::MIB,
-                settings.traffic_history_compression_level,
-            ));
             let settings_view = crate::modules::settings::SettingsView::from_settings(&settings);
+            // The total stored-traffic limit applies live; seed the runtime
+            // value the bounded retention pass reads before serving.
+            crate::modules::traffic::set_storage_limit_bytes(
+                u64::from(settings.traffic_storage_mib) * hydra_domain::history::MIB,
+            );
             let settings_state =
-                crate::modules::settings::Settings::new(auth.clone(), settings_view, operations)?
-                    .with_history_policy(history_policy);
+                crate::modules::settings::Settings::new(auth.clone(), settings_view, operations)?;
             // Migration ordering is a product invariant, not an SQL workaround:
             // `Flags::open` applies 0018, which rebuilds `flag_events`. The
             // favorites triggers created by `Traffic::open` (0024/0025) reference

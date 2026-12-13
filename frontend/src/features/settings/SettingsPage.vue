@@ -20,6 +20,7 @@ async function checkHistory(){
 }
 const rows = computed(() => settings.value ? [
   { key:'Applied farm log zstd level in Core',value:String(settings.value.core_compression_level_applied) },
+  { key: 'Space for saved traffic', value: `${Math.ceil((settings.value.traffic_storage_used_bytes||0)/(1024*1024))} of ${settings.value.editable_config.traffic_storage_mib??1024} MiB used` },
   { key: 'Flag format', value: settings.value.flag_pattern || 'Not configured' },
   { key: 'Automatic captured submission', value: String(settings.value.automatic_submission) },
   { key: 'Checker', value: settings.value.checker_adapter || 'Not configured' },
@@ -62,7 +63,7 @@ onUnmounted(()=>{disposed=true;clearInterval(timer)})
 <template>
   <section class="space-y-4">
     <h1 class="text-2xl font-semibold">Settings</h1>
-    <p class="text-sm text-muted-foreground">Decoded traffic retains up to 256 MiB of compressed records per service using zstd level 3. Captured byte history has its own limit below.</p>
+    <p class="text-sm text-muted-foreground">Saved traffic is stored zstd-compressed. The only limit is the total space for saved traffic (default 1024 MiB): when it is reached, the oldest traffic is deleted first, and a flagged stream keeps its first and last 512 KiB until everything else is gone.</p>
     <p class="text-muted-foreground">Current installation settings. Checker credentials and signing keys stay on the server. Traffic retention and zstd compression apply live. Other operator configuration changes take effect after Core restart.</p>
     <Alert v-if="error" variant="destructive"><AlertDescription>{{ error }}</AlertDescription></Alert>
     <p v-if="loading" role="status">Loading settings…</p>
@@ -70,7 +71,7 @@ onUnmounted(()=>{disposed=true;clearInterval(timer)})
     <p v-if="settings?.restart_required" role="status" class="font-medium">Saved configuration is pending a Core restart.</p>
     <p v-if="settings?.readonly_reason" role="status">{{settings.readonly_reason}}</p>
     <form v-if="settings && draft" id="settings-form" class="space-y-4" @submit.prevent="save">
-      <fieldset :disabled="saving || !settings.configuration_editable" class="space-y-4"><ConfigurationForm :key="settings.saved_revision || 'readonly'" v-model="draft" /><Button type="submit">{{saving ? 'Saving…' : 'Save settings'}}</Button></fieldset>
+      <fieldset :disabled="saving || !settings.configuration_editable" class="space-y-4"><ConfigurationForm :key="settings.saved_revision || 'readonly'" v-model="draft" :used-bytes="settings.traffic_storage_used_bytes" /><Button type="submit">{{saving ? 'Saving…' : 'Save settings'}}</Button></fieldset>
     </form>
     <h2 v-if="settings" class="text-lg font-semibold">Running configuration</h2>
     <DataTable v-if="settings" :columns="[{key:'key',label:'Setting'},{key:'value',label:'Value'}]" :rows="rows" />

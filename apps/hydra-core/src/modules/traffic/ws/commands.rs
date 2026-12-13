@@ -371,7 +371,23 @@ pub(super) async fn handle_frame(
                 error_frame(out, session.generation, &id, error, true);
             }
         }
-        "pause" => session.paused = true,
+        "pause" => {
+            session.paused = true;
+            // An acknowledgement makes `pause` a barrier: once the client sees
+            // it, an event ingested afterwards cannot race the command and be
+            // pushed as if the session were still live. A frame without a
+            // request id is still accepted, it just gets no acknowledgement.
+            if !request_id.is_empty() {
+                out.emit(
+                    session.generation,
+                    json!({
+                        "type": "paused",
+                        "request_id": request_id,
+                        "generation": session.generation,
+                    }),
+                );
+            }
+        }
         "resume" => {
             let Ok(frame) = serde_json::from_value::<ResumeFrame>(value) else {
                 error_frame(out, session.generation, &request_id, "invalid_frame", false);
