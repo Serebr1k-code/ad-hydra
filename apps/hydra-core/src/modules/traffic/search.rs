@@ -240,6 +240,9 @@ pub struct SearchQuery {
     pub mode: SearchMode,
     pub scope: SearchScope,
     pub service_id: Option<String>,
+    /// Optional flow scope: when set, every scanned branch is restricted to
+    /// rows of this flow in SQL, before the chunk `LIMIT`.
+    pub flow_id: Option<String>,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
     pub has_flag: Option<bool>,
@@ -338,7 +341,8 @@ impl Traffic {
             let since = q.since_ms;
             let until = q.until_ms;
             let has_flag = q.has_flag;
-            let (sql, values) = chunk_sql(scope, after, service, since, until, has_flag);
+            let flow_id = q.flow_id.clone();
+            let (sql, values) = chunk_sql(scope, after, service, flow_id, since, until, has_flag);
             // One Arc clone per chunk: the marking pattern stays alive for the
             // loop without being moved away by the `move` closure.
             let mark_pattern = mark_pattern.clone();
@@ -464,6 +468,13 @@ impl Traffic {
                     "kind": row.kind.literal(),
                     "flow_id": row.flow_id,
                     "message_id": message_id,
+                    // The message's actual backing row sequence, so the
+                    // explorer can page the flow's messages from a hit.
+                    "stream_sequence": if row.kind == SearchKind::Message {
+                        json!(row.seq)
+                    } else {
+                        Value::Null
+                    },
                     "service_id": row.service_id,
                     "occurred_ms": row.occurred_ms,
                     "direction": data.get("direction").and_then(Value::as_i64),
@@ -528,6 +539,12 @@ fn validate(q: &SearchQuery) -> anyhow::Result<()> {
             .as_ref()
             .is_none_or(|s| !s.is_empty() && s.len() <= 128),
         "invalid search service"
+    );
+    anyhow::ensure!(
+        q.flow_id
+            .as_ref()
+            .is_none_or(|f| !f.is_empty() && f.len() <= 128),
+        "invalid search flow"
     );
     anyhow::ensure!(
         q.since_ms.zip(q.until_ms).is_none_or(|(a, b)| a <= b),
@@ -650,6 +667,7 @@ fn chunk_sql(
     scope: SearchScope,
     cursor: Option<SearchCursor>,
     service: Option<String>,
+    flow: Option<String>,
     since: Option<i64>,
     until: Option<i64>,
     has_flag: Option<bool>,
@@ -664,6 +682,7 @@ fn chunk_sql(
             "t.flow_id",
             cursor,
             service.as_deref(),
+            flow.as_deref(),
             since,
             until,
             has_flag,
@@ -679,6 +698,7 @@ fn chunk_sql(
             "t.id",
             cursor,
             service.as_deref(),
+            flow.as_deref(),
             since,
             until,
             has_flag,
@@ -704,6 +724,7 @@ fn branch(
     flow_ref: &str,
     cursor: Option<SearchCursor>,
     service: Option<&str>,
+    flow: Option<&str>,
     since: Option<i64>,
     until: Option<i64>,
     has_flag: Option<bool>,
@@ -746,6 +767,12 @@ fn branch(
     if let Some(service) = service {
         sql.push_str(" AND t.service_id=?");
         values.push(Sql::Text(service.to_owned()));
+    }
+    if let Some(flow) = flow {
+        // Flow scope is applied in SQL, before the chunk LIMIT, on whichever
+        // column identifies the flow in this branch.
+        sql.push_str(&format!(" AND {flow_ref}=?"));
+        values.push(Sql::Text(flow.to_owned()));
     }
     if let Some(since) = since {
         sql.push_str(" AND t.occurred_ms>=?");

@@ -834,6 +834,115 @@ async fn binary_and_oversized_inbound_frames_close_with_4400() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Traffic explorer WS contract: a scoped `search` frame excludes other flows
+/// and carries `stream_sequence`; a `messages` frame accepts `newest_first`
+/// and `include_blocked` while preserving the old default order.
+#[tokio::test]
+async fn search_frame_flow_scope_and_messages_frame_flags() {
+    let (t, auth, path) = setup().await;
+    let (_id, tokens) = user_and_token(&auth).await;
+    let msg = |id: &str, flow: &str, seconds: i64| proto::Event {
+        event_id: id.into(),
+        flow_id: flow.into(),
+        service_id: "svc".into(),
+        occurred_at: {
+            let mut ts = proto::Event::default().occurred_at.unwrap_or_default();
+            ts.seconds = seconds;
+            Some(ts)
+        },
+        payload: Some(Payload::Message(proto::ParsedMessage {
+            message_id: id.into(),
+            protocol_id: "utf8".into(),
+            fields: Some(proto::FieldObject {
+                fields: std::collections::HashMap::from([(
+                    "body".into(),
+                    proto::FieldValue {
+                        value: Some(proto::field_value::Value::StringValue(
+                            "EXPLORER_NEEDLE".into(),
+                        )),
+                    },
+                )]),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    t.ingest(proto::EventBatch {
+        events: vec![
+            opened("a-open", "flow-a", "svc"),
+            opened("b-open", "flow-b", "svc"),
+            msg("w-m1", "flow-a", 1),
+            msg("w-m2", "flow-a", 2),
+            msg("w-m3", "flow-a", 3),
+            msg("w-x1", "flow-b", 4),
+        ],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (url, server) = spawn(t.clone()).await;
+    let mut ws = connect_ok(&url).await;
+    auth_frame(&mut ws, &tokens.response.access_token).await;
+
+    // Scoped search: only flow-a messages, each with a real stream_sequence.
+    send(
+        &mut ws,
+        json!({"type":"search","request_id":"s-flow","q":"EXPLORER_NEEDLE","scope":"messages","flow_id":"flow-a"}),
+    )
+    .await;
+    let page = next_json_request(&mut ws, "s-flow", Duration::from_secs(5)).await;
+    assert_eq!(page["type"], "search_page");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "only the scoped flow's messages: {page}");
+    assert!(items.iter().all(|v| v["flow_id"] == "flow-a"));
+    assert!(
+        items.iter().all(|v| v["stream_sequence"].as_i64().is_some()),
+        "message hits carry stream_sequence: {page}"
+    );
+
+    // messages frame with newest_first: newest message first.
+    send(
+        &mut ws,
+        json!({"type":"messages","request_id":"ms-new","flow_id":"flow-a","newest_first":true,"limit":2,"include_blocked":true}),
+    )
+    .await;
+    let fresh = next_json_request(&mut ws, "ms-new", Duration::from_secs(2)).await;
+    assert_eq!(fresh["type"], "messages_page");
+    let fresh_items = fresh["items"].as_array().unwrap();
+    assert_eq!(fresh_items.len(), 2);
+    let seqs: Vec<i64> = fresh_items
+        .iter()
+        .map(|v| v["stream_sequence"].as_i64().unwrap())
+        .collect();
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    sorted.reverse();
+    assert_eq!(seqs, sorted, "newest_first returns descending sequence");
+    assert!(fresh["next_cursor"].as_i64().is_some());
+
+    // Default order is preserved: no flags means oldest first, no block filter.
+    send(
+        &mut ws,
+        json!({"type":"messages","request_id":"ms-old","flow_id":"flow-a","limit":2}),
+    )
+    .await;
+    let older = next_json_request(&mut ws, "ms-old", Duration::from_secs(2)).await;
+    let older_seqs: Vec<i64> = older["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["stream_sequence"].as_i64().unwrap())
+        .collect();
+    let mut ascending = older_seqs.clone();
+    ascending.sort_unstable();
+    assert_eq!(older_seqs, ascending, "default stays oldest first");
+
+    ws.close(None).await.ok();
+    server.abort();
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Pre-job search rejections are audited with metadata only: the query text
 /// never reaches the audit record.
 #[tokio::test]

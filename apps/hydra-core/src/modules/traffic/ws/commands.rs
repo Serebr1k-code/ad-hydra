@@ -153,6 +153,8 @@ pub(super) async fn handle_frame(
             let query = Query {
                 after: frame.after,
                 limit: Some(frame.limit.unwrap_or(100).clamp(1, 100)),
+                newest_first: frame.newest_first,
+                include_blocked: frame.include_blocked,
                 ..Query::default()
             };
             match t.messages(frame.flow_id.clone(), query).await {
@@ -311,6 +313,7 @@ pub(super) async fn handle_frame(
                 mode,
                 scope,
                 service_id: frame.service_id,
+                flow_id: frame.flow_id,
                 since_ms: frame.since_ms,
                 until_ms: frame.until_ms,
                 has_flag: frame.has_flag,

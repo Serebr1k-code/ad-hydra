@@ -148,6 +148,10 @@ pub(super) struct MessagesFrame {
     pub(super) after: Option<i64>,
     #[serde(default)]
     pub(super) limit: Option<usize>,
+    #[serde(default)]
+    pub(super) newest_first: Option<bool>,
+    #[serde(default)]
+    pub(super) include_blocked: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +164,8 @@ pub(super) struct SearchFrame {
     pub(super) scope: Option<String>,
     #[serde(default)]
     pub(super) service_id: Option<String>,
+    #[serde(default)]
+    pub(super) flow_id: Option<String>,
     #[serde(default)]
     pub(super) after: Option<String>,
     #[serde(default)]

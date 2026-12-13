@@ -111,6 +111,7 @@ fn query(q: &str) -> SearchQuery {
         has_flag: None,
         after: None,
         limit: Some(50),
+        flow_id: None,
     }
 }
 
@@ -1004,6 +1005,156 @@ async fn text_and_regex_find_what_hex_finds_in_capture_preview_only_rows() {
             "snippet shows the match: {snippet:?}"
         );
     }
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+// --- Traffic explorer: flow-scoped search, stream_sequence, reverse paging ---
+
+/// A flow-scoped search must exclude other flows, must report the message's
+/// real `t.seq` as `stream_sequence`, and must page backwards through the
+/// scoped flow's messages via the opaque cursor.
+#[tokio::test]
+async fn flow_scoped_search_excludes_other_flow_reports_stream_sequence_and_pages_reverse() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![
+            message("m-a1", "flow-a", "svc", 1, "SCOPED_NEEDLE one"),
+            message("m-a2", "flow-a", "svc", 2, "SCOPED_NEEDLE two"),
+            message("m-a3", "flow-a", "svc", 3, "SCOPED_NEEDLE three"),
+            message("m-b1", "flow-b", "svc", 4, "SCOPED_NEEDLE other flow"),
+            flow_opened("f-b-open", "flow-b", "svc", 5, "SCOPED_NEEDLE.example"),
+        ],
+    )
+    .await;
+
+    // Sanity: the flow row of flow-b is itself a hit without the scope.
+    let unscoped = t.search(query("SCOPED_NEEDLE")).await.unwrap();
+    assert_eq!(unscoped.items.len(), 5);
+
+    let scoped = t
+        .search(SearchQuery {
+            flow_id: Some("flow-a".into()),
+            ..query("SCOPED_NEEDLE")
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&scoped), vec!["m-a3", "m-a2", "m-a1"]);
+
+    // The hit sequence is the actual backing `t.seq`, identical to what the
+    // flow's message list reports.
+    let listed = t
+        .messages(
+            "flow-a".into(),
+            Query {
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let listed_seqs: HashMap<String, i64> = listed
+        .items
+        .iter()
+        .map(|v| {
+            (
+                v["message_id"].as_str().unwrap().to_owned(),
+                v["stream_sequence"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    for hit in &scoped.items {
+        let id = hit["message_id"].as_str().unwrap();
+        assert_eq!(
+            hit["stream_sequence"].as_i64(),
+            listed_seqs.get(id).copied(),
+            "stream_sequence of {id} is the actual t.seq"
+        );
+    }
+
+    // Flow hits are scoped too: flow-b's flow row is found, flow-a is not.
+    let flow_scope = t
+        .search(SearchQuery {
+            flow_id: Some("flow-b".into()),
+            ..query("SCOPED_NEEDLE.example")
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&flow_scope), vec!["flow-b"]);
+    assert_eq!(flow_scope.items[0]["stream_sequence"], serde_json::Value::Null);
+
+    // Paging in reverse: one hit per request walks the scoped flow newest→oldest.
+    let mut page = t
+        .search(SearchQuery {
+            flow_id: Some("flow-a".into()),
+            limit: Some(1),
+            ..query("SCOPED_NEEDLE")
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&page), vec!["m-a3"]);
+    let mut seen = vec!["m-a3".to_owned()];
+    while let Some(raw) = page.next_cursor.clone() {
+        page = t
+            .search(SearchQuery {
+                flow_id: Some("flow-a".into()),
+                after: SearchCursor::parse(&raw),
+                limit: Some(1),
+                ..query("SCOPED_NEEDLE")
+            })
+            .await
+            .unwrap();
+        if page.items.is_empty() {
+            assert!(page.next_cursor.is_none(), "exhausted scan ends cleanly");
+            break;
+        }
+        seen.push(ids(&page)[0].clone());
+    }
+    assert_eq!(seen, vec!["m-a3", "m-a2", "m-a1"]);
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Flow-scope validation and messages-only scope behavior.
+#[tokio::test]
+async fn flow_scoped_search_validates_and_respects_messages_scope() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![
+            message("m-scope", "flow-s", "svc", 1, "SCOPEMSGNEEDLE"),
+            flow_opened("f-s-open", "flow-s", "svc", 2, "flow-s upstream"),
+        ],
+    )
+    .await;
+
+    for invalid in ["", &(String::from("x").repeat(129))] {
+        let error = t
+            .search(SearchQuery {
+                flow_id: Some(invalid.to_string()),
+                ..query("SCOPEMSGNEEDLE")
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("flow"),
+            "invalid flow id {invalid:?} must say why: {error}"
+        );
+    }
+
+    // Messages-only scope never returns the flow row of the same flow.
+    let only = t
+        .search(SearchQuery {
+            flow_id: Some("flow-s".into()),
+            scope: SearchScope::Messages,
+            ..query("SCOPEMSGNEEDLE")
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids(&only), vec!["m-scope"]);
 
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
