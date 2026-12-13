@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed,nextTick,onMounted,onUnmounted,ref,watch } from 'vue'
+import { computed,nextTick,onMounted,onUnmounted,provide,ref,watch } from 'vue'
+import { compileFlagPattern, trafficFlagPattern } from './flagPattern'
 import type { ListResponse } from '@/generated/contracts'
 import { api,errorMessage } from '@/shared/api/client'
 import { Button } from '@/components/ui/button'
@@ -23,6 +24,7 @@ import { objectLink } from './objectLinks'
 const rows=ref<Flow[]>([]),services=ref<{id:string;name:string;protocol_id:string;color?:string|null;tls?:boolean}[]>([]),service=ref('all'),selected=ref<Flow>()
 const cursor=ref<number|null>(null),query=ref(''),loading=ref(true),error=ref(''),serviceError=ref(''),advanced=ref(false)
 const flagPattern=ref(''),liveState=ref<LiveState>('connecting'),liveNotice=ref(''),counters=ref('')
+provide(trafficFlagPattern,computed(()=>compileFlagPattern(flagPattern.value)))
 const router=useRouter(),filterSelection=ref<StreamSelection|null>(null),route=useRoute()
 const linkNotice=ref(''),deepLinkResolving=ref(false)
 const history=useConversationHistory(), pages=useStreamPages()
@@ -51,7 +53,7 @@ const visible=computed(()=>visibleFlows(rows.value,showBlocked.value))
 const cards=computed(()=>pinSelectedFlow(visible.value,selected.value,500,{serviceId:service.value==='all'?null:service.value,showBlocked:showBlocked.value,favoritesOnly:favoritesOnly.value}))
 const loaded=computed(()=>loadedTrafficSummary(cards.value,wsMessages.value,selected.value?.flow_id))
 const loadedLabel=computed(()=>`${loaded.value.loadedSessions} streams loaded`)
-const selectionMessageLabel=computed(()=>`${loaded.value.selectedMessages} decoded messages in selection`)
+const selectionMessageLabel=computed(()=>`${loaded.value.selectedMessages} messages loaded`)
 const loadedScopeTitle=computed(()=>`Loaded stream cards: ${loaded.value.loadedOpen} open of ${loaded.value.loadedSessions} shown, including a pinned selected stream when it is outside the list window. Not a global total.`)
 const countersScopeTitle=computed(()=>counters.value
  ?`Live session window: ${counters.value}. Events counted by this connection since it subscribed; not retained or global totals.`
@@ -310,6 +312,7 @@ async function copySelectedLink(){
 }
 function retryPending(){if(pendingSelect.value)startPendingSelection(pendingSelect.value.flow_id)}
 function search(value:string){
+ advanced.value=false
  // Re-submitting the identical query is a refresh, not a scope change.
  if(value===query.value&&appliedScope.value===scopeKey()){refresh();return}
  query.value=value;selected.value=undefined;subscribe()

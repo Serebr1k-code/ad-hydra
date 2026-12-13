@@ -17,6 +17,8 @@ export const CAPTURE_HEX_ROW_BYTES = 16
 export const CAPTURE_RENDER_ROWS = 256
 /** Maximum characters rendered by the text views. */
 export const CAPTURE_TEXT_RENDER_BYTES = 65_536
+/** Keep every byte reachable when switching from a hex page to text. */
+export const VIEW_PAGE_BYTES = Math.min(CAPTURE_PAGE_BYTES, CAPTURE_TEXT_RENDER_BYTES)
 
 export type CaptureBytesMode = 'hex' | 'utf8' | 'ascii'
 

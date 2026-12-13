@@ -1,3 +1,20 @@
+import type { ComputedRef, InjectionKey } from 'vue'
+import { segments, type FlagSpan } from './highlight'
+
+export const trafficFlagPattern: InjectionKey<ComputedRef<FlagPattern>> = Symbol('trafficFlagPattern')
+
+/** Display-only fallback for plain byte pages that have no server span coordinates. */
+export function flagSegments(text: string, pattern?: FlagPattern) {
+  const spans: FlagSpan[] = []
+  if (pattern?.regex) {
+    for (const match of text.matchAll(pattern.regex)) {
+      if (match[0].length) spans.push([match.index, match.index + match[0].length])
+      if (spans.length >= 64) break
+    }
+  }
+  return segments(text, spans)
+}
+
 export interface FlagPattern {
   regex: RegExp | null
   status: string

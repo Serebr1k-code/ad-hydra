@@ -21,7 +21,7 @@ validated by the same function:
 ```
 include_blocked, favorite, after, limit, newest_first, service_id, client_ip, since_ms, until_ms,
 transport (1=tcp,2=udp), source_ip, destination_ip, direction (1=c2s,2=s2c), field_path,
-field_value, matched_rule, has_flag
+field_value, matched_rule, has_flag, min_packet_bytes, max_packet_bytes
 ```
 
 `limit` defaults to 100 and is clamped to 1..=100. Invalid filters produce an `error`
@@ -30,12 +30,23 @@ same filter; events that lack a field the filter needs (favorite/blocked/has_fla
 are reconciled against the committed flow record before forwarding, so `favorite=true` does not
 silently lose lifecycle events and filtered sockets do not receive out-of-scope flows.
 
-`select` accepts `{request_id, flow_id, active_bytes}`; `flow_id:null` clears the selection.
+`select` accepts `{request_id, flow_id}`; `flow_id:null` clears the selection.
+
+`messages` accepts `{request_id, flow_id, after?, limit?, newest_first?, include_blocked?}`.
+The last two options are additive. Omitting both preserves oldest-first order with
+blocked records included. `after` is an exclusive sequence cursor: lower sequences
+for newest-first reads, higher sequences otherwise. The UI displays each page
+in ascending order regardless of read direction.
+
+`search` accepts `q`, `mode` (`text`, `regex`, `hex`), `scope` (`messages`,
+`flows`, `both`), optional `flow_id`, `service_id`, `since_ms`, `until_ms`,
+`has_flag`, `after` and `limit` (1–50), with a `request_id`. `flow_id` restricts
+the scan to that stream before paging. The UI uses it for **Find in stream**.
 
 ## Server → client
 
 `ready`, `snapshot`, `flows_page`, `messages_page`, `selected`, `flow`, `message`, `message_update`,
-`counters`, `search_page`, `active_bytes`, `loss`, `error`, `reauth_required`. Every response echoes the client
+`counters`, `search_page`, `loss`, `error`, `reauth_required`. Every response echoes the client
 `request_id`; frames not tied to a request mint their own.
 
 - `generation` increments on every `snapshot`/`resync`; discard lower generations.
@@ -84,30 +95,25 @@ silently lose lifecycle events and filtered sockets do not receive out-of-scope 
   unavailable, and `404` means the message is unknown. Error bodies are `{"error":"<code>"}` with
   codes `not_found` (Core's current Task 8 build emits `notfound`; clients accept both), `pending`,
   `generation_mismatch`, `evicted`, `expired`, `unavailable` and `store_tail_lost`; a `503` means
-  the Proxy read is temporarily unavailable. Every request is audited. The UI sends the
+  the read is temporarily unavailable. Every request is audited. The UI sends the
   row's `generation` when present, re-checks availability on every open, and renders only a bounded
-  hex window (256 rows) per 256 KiB page; it never builds an 8 MiB DOM.
-- `search_page` items carry `snippet`/`spans`/`flag_spans`/`has_flag`; `coverage` always reports
-  `decoded_only=true` and `raw_history_searched=false`. Matching scans the **full decoded row**
-  (all decoded scalar values and field names, up to the retained 64 KiB row) — not
-  `display_text`/`MAX_DISPLAY_CHARS` and not a 4 KiB prefix. String contents are matched literally
-  (unescaped), so a query containing a backslash matches the decoded value. `snippet` remains a
+  hex window (256 rows) per 64 KiB page. Text and hex use the same byte range.
+- `search_page` items carry `snippet`/`spans`/`flag_spans`/`has_flag` and a
+  `stream_sequence` on message hits (`null` on flow hits). This sequence matches
+  the message cursor; use `after=stream_sequence-1` in ascending order to include
+  the hit and `after=stream_sequence` in descending order for preceding messages.
+  Verify `message_id` because retention can remove the hit between reads.
+  Text and regex cover decoded fields and stored capture text; hex matches
+  retained bytes. Check `coverage` for skipped or unavailable rows. `snippet` is a
   bounded display window around the first match. `truncated`/`continuation` say whether the bounded
   unit stopped and whether `next_cursor` must be followed; the cursor is the last row actually
   **scanned** (hit or not) and is only valid for the scope that produced it.
-- `active_bytes.snapshot.active=true` means the bounded live tail; `active=false` means persisted
-  history. `pending=true` means the flow closed but history is still being written — retried a
-  bounded number of times, never surfaced as an HTTP 409. Consecutive unanswered polls (Proxy
-  timeout) are bounded by the same counter: after 10 the socket emits
-  `error code="history_unavailable"` with the selection `request_id` and stops polling.
 - Highlight spans are display annotations from the configured Core highlight pattern; `has_flag`
   remains the finding truth and is never derived from spans. The pattern is recompiled when
   `/api/v1/system/settings` saves a new `flag_pattern`, so Streams highlighting is live.
 
 ## Audit
 
-`select` with `active_bytes=true` writes one `traffic.history.subscribe` audit row before any read;
-if the audit write fails the socket emits `error code="audit_unavailable"` and reads no bytes.
 Every `search` attempt/result is audited with `{source, query_bytes, status, scanned, code}` — the
 query text is never logged, stored or returned. Search runs in a spawned task with a hard 5 s
 timeout, so ticks (token expiry, revocation) stay responsive while a search is in flight.

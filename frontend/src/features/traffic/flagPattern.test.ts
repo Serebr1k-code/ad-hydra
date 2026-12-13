@@ -1,5 +1,15 @@
 import { expect, test } from 'bun:test'
-import { compileFlagPattern } from './flagPattern'
+import { compileFlagPattern, flagSegments } from './flagPattern'
+
+test('raw text inspection marks every safe match after non-BMP text without changing bytes or evaluating markup', () => {
+  const flag = compileFlagPattern('TEST[0-9]{2}')
+  expect(flagSegments('🌍<p>TEST42,TEST09', flag)).toEqual([
+    { text: '🌍<p>', flag: false }, { text: 'TEST42', flag: true },
+    { text: ',', flag: false }, { text: 'TEST09', flag: true },
+  ])
+  expect(flagSegments('TEST42', flag)).toEqual([{ text: 'TEST42', flag: true }])
+  expect(flagSegments('TEST42', compileFlagPattern('^(a+)+$'))).toEqual([{ text: 'TEST42', flag: false }])
+})
 
 test('safe highlighting accepts the ForcAD pattern and common literal/class flag formats', () => {
   expect(compileFlagPattern('[A-Z0-9]{31}=').regex).not.toBeNull()

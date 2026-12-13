@@ -35,6 +35,10 @@ function search() {
   }
   emit('search', query.toString())
 }
+function clear() {
+  for (const key of Object.keys(values)) delete values[key]
+  emit('search', '')
+}
 </script>
 <template>
   <form class="space-y-3" @submit.prevent="search">
@@ -43,8 +47,11 @@ function search() {
       <div v-for="choice in choices" :key="choice.key" class="space-y-1"><Label :for="'traffic-'+choice.key">{{ choice.label }}</Label><Select v-model="values[choice.key]"><SelectTrigger :id="'traffic-'+choice.key"><SelectValue :placeholder="choice.label" /></SelectTrigger><SelectContent><SelectItem value="all">All</SelectItem><SelectItem v-for="option in choice.options" :key="option[0]" :value="option[0] ?? ''">{{ option[1] }}</SelectItem></SelectContent></Select></div>
       <div v-for="[key,label] in numbers" :key="key" class="space-y-1"><Label :for="'traffic-'+key">{{ label }}</Label><Input :id="'traffic-'+key" v-model="values[key]" type="number" min="0" max="4294967295" /></div>
     </div>
-    <p class="text-xs text-muted-foreground">Packet sizes are the original transport payload bytes of a single observed packet (TCP segment) or datagram (UDP) — not the captured prefix, not flow totals, not the HTTP entity size. A flow qualifies when one observed packet satisfies both bounds; 0 is a valid size and an unknown size never matches.</p>
+    <p class="text-xs text-muted-foreground">Times are UTC. Packet size matches one TCP segment or UDP datagram whose payload falls within both bounds.</p>
     <p v-if="packetError" role="alert" class="text-xs text-destructive">{{ packetError }}</p>
-    <Button type="submit">Search</Button>
+    <div class="flex gap-2">
+      <Button type="submit">Apply filters</Button>
+      <Button type="button" variant="outline" @click="clear">Clear filters</Button>
+    </div>
   </form>
 </template>

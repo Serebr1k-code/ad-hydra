@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed,onMounted,onUnmounted,ref,watch } from 'vue'
+import { computed,inject,onMounted,onUnmounted,ref,watch } from 'vue'
+import { flagSegments, trafficFlagPattern } from './flagPattern'
 import { Button } from '@/components/ui/button'
 import { Alert,AlertDescription } from '@/components/ui/alert'
 import { Select,SelectContent,SelectItem,SelectTrigger,SelectValue } from '@/components/ui/select'
@@ -14,7 +15,7 @@ import {
  hexDumpWindow,
  nextCaptureOffset,
  retentionStateText,
- CAPTURE_PAGE_BYTES,
+ VIEW_PAGE_BYTES as CAPTURE_PAGE_BYTES,
  CAPTURE_RENDER_ROWS,
  CAPTURE_TEXT_RENDER_BYTES,
  type CaptureBytesMode,
@@ -31,6 +32,8 @@ const pageEnd=computed(()=>offset.value+bytes.value.length)
 const effectiveTotal=computed(()=>totalLen.value??props.wireBytes??props.prefixLen)
 const hex=computed(()=>hexDumpWindow(bytes.value,rowStart.value,CAPTURE_RENDER_ROWS,offset.value))
 const text=computed(()=>captureText(bytes.value,mode.value==='ascii'?'ascii':'utf8'))
+const flag=inject(trafficFlagPattern,undefined)
+const markedText=computed(()=>flagSegments(text.value.text,flag?.value))
 const bodyState=computed(()=>{
  if(failure.value==='evicted')return 'Evicted'
  if(failure.value==='expired')return 'Expired'
@@ -136,7 +139,7 @@ onUnmounted(()=>{request++;controller?.abort()})
   <template v-if="loaded&&bytes.length">
    <p class="text-[11px] text-muted-foreground" data-capture-page>{{pageLabel}}<span v-if="!eof"> · more available</span><span v-else> · end of capture</span></p>
    <pre v-if="mode==='hex'" data-capture-hex class="max-h-[32rem] overflow-auto whitespace-pre rounded-sm bg-muted/40 p-2 font-mono text-[12px] leading-5">{{hex.lines.join('\n')}}</pre>
-   <pre v-else data-capture-text class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded-sm bg-muted/40 p-2 font-mono text-[12px] leading-5">{{text.text||'(no printable text)'}}</pre>
+   <pre v-else :key="offset" data-capture-text class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded-sm bg-muted/40 p-2 font-mono text-[12px] leading-5"><template v-for="(part,i) in markedText" :key="i"><mark v-if="part.flag" class="bg-amber-500/25 text-amber-200">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
    <p v-if="mode!=='hex'&&text.truncated" class="text-[11px] text-muted-foreground">Showing the first {{Math.round(CAPTURE_TEXT_RENDER_BYTES/1024)}} KiB of this page. Use paging to inspect the rest.</p>
    <p v-if="mode==='hex'&&hex.totalRows>CAPTURE_RENDER_ROWS" class="text-[11px] text-muted-foreground">Showing rows {{hex.startRow+1}}–{{hex.endRow}} of {{hex.totalRows}} in this page. Offsets are absolute.</p>
    <p v-if="mode!=='hex'" class="text-[11px] text-muted-foreground">Each page is decoded independently; replacement characters mark bytes that are not valid text.</p>

@@ -20,6 +20,7 @@ import {
  nextCaptureOffset,
  retentionStateText,
  CAPTURE_PAGE_BYTES,
+ VIEW_PAGE_BYTES,
  CAPTURE_RENDER_ROWS,
  type MessageUpdate,
 } from '../src/features/traffic/capture'
@@ -146,6 +147,14 @@ test('UTF-8 and ASCII are explicit views with replacement characters, never HTML
  const bounded = captureText(long, 'ascii', 10)
  expect(bounded.text).toBe('a'.repeat(10))
  expect(bounded.truncated).toBe(true)
+})
+
+test('the byte viewer can read the entire text of every requested page, without jumping over the middle', () => {
+ const bytes = new Uint8Array(VIEW_PAGE_BYTES).fill(65)
+ bytes[bytes.length - 1] = 90
+ expect(captureText(bytes, 'ascii').text.endsWith('Z')).toBe(true)
+ expect(captureText(bytes, 'utf8').truncated).toBe(false)
+ expect(VIEW_PAGE_BYTES).toBeGreaterThan(0)
 })
 
 test('body paging is clamped to 256 KiB and reports eof', () => {
