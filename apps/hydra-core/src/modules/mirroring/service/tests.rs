@@ -2122,3 +2122,70 @@ async fn mirror_time_is_unix_ms() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Finding (2026-12-14): a Guard whose mirror engine is unavailable by
+/// configuration rejected Core's apply about every 2 s, flooding the bounded
+/// apply history with identical "Rejected · mirror_unavailable" rows.
+/// Identical consecutive rejections must UPDATE one row (an attempts count
+/// plus the last-attempt time), never append a new one. A different error
+/// code, a different revision, or a success always starts a fresh row.
+#[tokio::test]
+async fn identical_consecutive_rejections_update_one_history_row_with_a_count() {
+    let (m, _path, _actor) = fixture().await;
+    let (revision, sent) = sent_of(&m).await;
+
+    for _ in 0..3 {
+        m.record_apply_result(
+            revision,
+            sent.clone(),
+            Vec::new(),
+            false,
+            "mirror_unavailable".into(),
+            "mirror engine is unavailable by configuration".into(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let history = m.status_history(50).await.unwrap();
+    assert_eq!(
+        history.len(),
+        1,
+        "identical consecutive rejections must not flood the history: {history:?}"
+    );
+    assert_eq!(history[0].error_code, "mirror_unavailable");
+    assert_eq!(history[0].attempts, 3, "one row carries the attempt count");
+    assert!(!history[0].applied);
+
+    // A different error code is a new row.
+    m.record_apply_result(
+        revision,
+        sent.clone(),
+        Vec::new(),
+        false,
+        "invalid_mirror_snapshot".into(),
+        "other rejection".into(),
+    )
+    .await
+    .unwrap();
+    let history = m.status_history(50).await.unwrap();
+    assert_eq!(history.len(), 2, "a different code starts a fresh row");
+    assert_eq!(history[0].error_code, "invalid_mirror_snapshot");
+    assert_eq!(history[0].attempts, 1);
+
+    // A success is always its own row.
+    m.record_apply_result(
+        revision,
+        sent,
+        Vec::new(),
+        true,
+        String::new(),
+        String::new(),
+    )
+    .await
+    .unwrap();
+    let history = m.status_history(50).await.unwrap();
+    assert_eq!(history.len(), 3, "successes always append");
+    assert!(history[0].applied);
+    assert_eq!(history[0].attempts, 1);
+}

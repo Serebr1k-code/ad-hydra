@@ -321,6 +321,13 @@ impl Repository {
             include_str!("../../../../../migrations/0034_mirror_config_revision.sql"),
         )
         .await?;
+        // Identical consecutive rejections collapse into one history row with
+        // an attempts count (0039) — the bounded apply history never floods.
+        db.migrate(
+            39,
+            include_str!("../../../../../migrations/0039_mirror_status_attempts.sql"),
+        )
+        .await?;
         Ok(Self { db })
     }
 
@@ -825,6 +832,13 @@ impl Repository {
     }
 
     /// Append one bounded applied-status row (retention: the newest 200 are kept).
+    ///
+    /// A failed row that is identical to the newest one (same revision, same
+    /// error code, not applied) never appends: it updates that row's
+    /// `attempts` count, message and `at_ms` (the last-attempt time). A Guard
+    /// whose mirror engine is unavailable by configuration is retried with
+    /// backoff, and the bounded history shows one rejection row with a count
+    /// instead of an identical row per attempt.
     pub async fn record_status(
         &self,
         revision: u64,
@@ -834,16 +848,29 @@ impl Repository {
     ) -> anyhow::Result<()> {
         // The `at_ms` column is milliseconds since the Unix epoch (see `mirror_time_is_unix_ms`).
         let at_ms = super::service::now_ms() as i64;
+        let revision = revision.min(i64::MAX as u64) as i64;
+        let error_code = error_code.chars().take(64).collect::<String>();
+        let error_message = error_message.chars().take(512).collect::<String>();
         self.db
             .run(move |db| {
                 let tx = db.transaction()?;
+                if !applied {
+                    let updated = tx.execute(
+                        "UPDATE mirror_status_history SET at_ms=?1,error_message=?2,attempts=attempts+1 WHERE id=(SELECT id FROM mirror_status_history ORDER BY id DESC LIMIT 1) AND applied=0 AND revision=?3 AND error_code=?4",
+                        params![at_ms, error_message, revision, error_code],
+                    )?;
+                    if updated > 0 {
+                        tx.commit()?;
+                        return Ok(());
+                    }
+                }
                 tx.execute(
                     "INSERT INTO mirror_status_history(revision,applied,error_code,error_message,at_ms) VALUES(?1,?2,?3,?4,?5)",
                     params![
-                        revision.min(i64::MAX as u64) as i64,
+                        revision,
                         applied,
-                        error_code.chars().take(64).collect::<String>(),
-                        error_message.chars().take(512).collect::<String>(),
+                        error_code,
+                        error_message,
                         at_ms,
                     ],
                 )?;
@@ -863,7 +890,7 @@ impl Repository {
         self.db
             .run(move |db| {
                 let mut statement = db.prepare(
-                    "SELECT revision,applied,error_code,error_message,at_ms FROM mirror_status_history ORDER BY id DESC LIMIT ?1",
+                    "SELECT revision,applied,error_code,error_message,at_ms,attempts FROM mirror_status_history ORDER BY id DESC LIMIT ?1",
                 )?;
                 let rows = statement
                     .query_map([limit], |row| {
@@ -873,6 +900,7 @@ impl Repository {
                             error_code: row.get(2)?,
                             error_message: row.get(3)?,
                             at_ms: row.get(4)?,
+                            attempts: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(1),
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -889,4 +917,7 @@ pub struct StatusEntry {
     pub error_code: String,
     pub error_message: String,
     pub at_ms: i64,
+    /// Identical consecutive rejections update one row: how many attempts it
+    /// represents (always 1 for successes and first-time rejections).
+    pub attempts: u64,
 }

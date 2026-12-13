@@ -86,6 +86,16 @@ function destinationTarget(destination: DestinationView): string {
   return destination.target_id
 }
 
+// Identical consecutive rejections are one history row with an attempts
+// count. When the newest result is such a rejection (the Guard mirror engine
+// unavailable by configuration), the page shows ONE line instead of a
+// repeating list.
+const mirrorOutage = computed(() => {
+  const newest = history.value[0]
+  if (!newest || newest.applied) return undefined
+  return { at_ms: newest.at_ms, attempts: newest.attempts ?? 1 }
+})
+
 async function loadGuard() {
   try {
     guard.value = parseGuardCapability(await client.getGuard())
@@ -323,9 +333,8 @@ onBeforeUnmount(() => {
       <h1 class="text-2xl font-semibold">Mirroring</h1>
       <p class="text-sm text-muted-foreground">
         Diagnostic copies of selected service traffic to an approved collector or managed archive.
-        This is <strong>not</strong> the historical “TCP mirroring” forwarding action, not flag
-        substitution and not a filter. It is off by default, never replaces the original response and
-        cannot backpressure a service.
+        A copy never replaces the original service response, never substitutes flags and is not a
+        filter. It is off by default and cannot slow down or block a service.
       </p>
       <p class="text-xs text-muted-foreground" data-guard-capability>
         {{ guardStatusLabel(guard) }} — {{ guardStatusDetail(guard) }}
@@ -459,6 +468,9 @@ onBeforeUnmount(() => {
     <section v-if="loaded" class="space-y-2" aria-labelledby="mirror-history-heading">
       <h2 id="mirror-history-heading" class="text-lg font-medium">Apply history</h2>
       <p class="text-sm text-muted-foreground">Bounded results reported by the data plane. A pending revision is not an applied one.</p>
+      <p v-if="mirrorOutage" role="status" class="text-sm text-amber-500">
+        Mirroring is not available on Guard (last attempt: {{ formatTimestamp(mirrorOutage.at_ms) }}, {{ mirrorOutage.attempts }} {{ mirrorOutage.attempts === 1 ? 'attempt' : 'attempts' }}).
+      </p>
       <p v-if="!history.length" class="text-sm text-muted-foreground">No apply results have been reported yet.</p>
       <DataTable
         v-else
@@ -467,7 +479,7 @@ onBeforeUnmount(() => {
       >
         <template #cell-revision="{ row }"><span class="font-mono text-xs">{{ row.revision }}</span></template>
         <template #cell-applied="{ row }"><Badge :variant="row.applied ? 'default' : 'secondary'">{{ row.applied ? 'Applied' : 'Rejected' }}</Badge></template>
-        <template #cell-error="{ row }"><span class="break-words text-xs">{{ row.error_code }}{{ row.error_message ? ' · ' + row.error_message : '' }}</span></template>
+        <template #cell-error="{ row }"><span class="break-words text-xs">{{ row.error_code }}{{ row.error_message ? ' · ' + row.error_message : '' }}{{ (row.attempts ?? 1) > 1 ? ' · ' + row.attempts + ' attempts' : '' }}</span></template>
         <template #cell-at="{ row }"><span class="text-xs text-muted-foreground">{{ formatTimestamp(row.at_ms) }}</span></template>
       </DataTable>
     </section>

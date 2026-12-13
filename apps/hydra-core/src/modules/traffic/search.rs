@@ -253,8 +253,13 @@ pub struct SearchCoverage {
     pub truncated: bool,
     pub continuation: bool,
     pub undecodable: u64,
-    /// Explicit contract constants for this implementation.
+    /// False: the haystack is no longer decoded-only — capture rows are also
+    /// searched over the stored lossy text of their retained original bytes.
     pub decoded_only: bool,
+    /// True: the retained raw capture (the stored bytes of the scanned rows)
+    /// is searched — byte-exact in Hex mode, as lossy stored text in
+    /// Text/Regex. What is still never searched: Guard raw spool bytes
+    /// outside the retained window.
     pub raw_history_searched: bool,
     /// Rows scanned whose retained original bytes were unavailable for byte
     /// search (older rows, or rows whose preview was dropped by the row cap).
@@ -431,9 +436,15 @@ impl Traffic {
                         hex_snippet(&raw, needle)
                     }
                     Matcher::Text(regex) | Matcher::Regex(regex) => {
-                        // Full decoded row text (values and field names), not
-                        // the bounded display projection.
-                        let text = super::text::search_text(row.kind.literal(), &data);
+                        // Full decoded row text (values and field names), plus
+                        // — for capture rows — the stored lossy text of the
+                        // retained original bytes. Text/Regex therefore scan
+                        // the SAME stored content Hex scans: a text needle
+                        // finds what the same bytes find in Hex mode.
+                        let mut text = super::text::search_text(row.kind.literal(), &data);
+                        if row.kind == SearchKind::Message {
+                            append_stored_text(&mut text, &data);
+                        }
                         super::text::snippet(&text, regex)
                     }
                 };
@@ -501,8 +512,8 @@ impl Traffic {
                 truncated,
                 continuation,
                 undecodable,
-                decoded_only: true,
-                raw_history_searched: false,
+                decoded_only: false,
+                raw_history_searched: true,
                 byte_unavailable,
             },
             took_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -564,6 +575,41 @@ fn retained_bytes(data: &Value) -> Option<Vec<u8>> {
         return None;
     }
     parse_hex(hex).ok()
+}
+
+/// Append the stored text of one capture row's retained bytes to the search
+/// haystack: the lossy UTF-8 of the retained original bytes (`preview_hex`)
+/// when present — exactly what Hex byte-searches — or the stored lossy
+/// preview strings (`preview`, `display_text`) for rows that never carried
+/// hex bytes. Decoded fields, already in `text`, always stay preferred: they
+/// are searched first and the appended raw text never removes a match.
+fn append_stored_text(text: &mut String, data: &Value) {
+    let retained = retained_bytes(data)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .or_else(|| {
+            data.get("preview")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            data.get("display_text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    if let Some(stored) = retained {
+        push_search_line(text, &stored);
+    }
+}
+
+/// One newline-separated search line without empty segments.
+fn push_search_line(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
 }
 
 /// Bounded hex-dump snippet around the first byte match, with UTF-16 spans.

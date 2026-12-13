@@ -748,6 +748,9 @@ export function parseHistoryEntry(value: unknown): HistoryEntryView {
     error_code: reqString(source, 'error_code', path),
     error_message: reqString(source, 'error_message', path),
     at_ms: reqNumber(source, 'at_ms', path),
+    // Identical consecutive rejections collapse into one row; older servers
+    // without the count represent exactly one attempt.
+    attempts: typeof source.attempts === 'number' && Number.isFinite(source.attempts) && source.attempts >= 1 ? source.attempts : 1,
   }
 }
 

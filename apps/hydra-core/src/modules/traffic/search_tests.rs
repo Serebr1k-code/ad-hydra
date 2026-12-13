@@ -173,8 +173,8 @@ async fn global_search_finds_old_flow_beyond_first_page_and_another_service() {
     assert_eq!(found.items.len(), 1);
     assert_eq!(found.items[0]["flow_id"], "flow0");
     assert_eq!(found.items[0]["service_id"], "svc-other");
-    assert!(found.coverage.decoded_only);
-    assert!(!found.coverage.raw_history_searched);
+    assert!(!found.coverage.decoded_only);
+    assert!(found.coverage.raw_history_searched);
 
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
@@ -721,8 +721,8 @@ async fn search_uses_no_fts_table_or_projection() {
     assert_eq!(fts, 0, "search must scan zstd backing rows directly");
 
     let page = t.search(query("anything")).await.unwrap();
-    assert!(page.coverage.decoded_only);
-    assert!(!page.coverage.raw_history_searched);
+    assert!(!page.coverage.decoded_only);
+    assert!(page.coverage.raw_history_searched);
 
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
@@ -937,6 +937,97 @@ async fn hex_mode_counts_rows_without_retained_bytes_as_unavailable() {
     assert!(
         page.coverage.byte_unavailable > 0 || page.coverage.scanned == 1,
         "coverage must distinguish unavailable bytes from scanned-and-absent"
+    );
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A capture-preview-only flow (no decoded fields — the production `http`
+/// service stores whole packets whose `fields` stay empty) must be found by
+/// text `POST` and regex `PO.T` exactly like hex `50 4f 53 54`: all three
+/// modes scan the SAME retained rows, text over the stored lossy text of the
+/// retained bytes with decoded fields preferred when present.
+#[tokio::test]
+async fn text_and_regex_find_what_hex_finds_in_capture_preview_only_rows() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![
+            capture_bytes(
+                "c-one",
+                "flow-one",
+                1,
+                b"POST /api HTTP/1.1\r\nHost: team1.example\r\n\r\n",
+            ),
+            capture_bytes("c-two", "flow-two", 2, b"POST /login HTTP/1.1\r\n\r\n"),
+            // A decoded message row must still be found by the same needle.
+            message("m-text", "flow-text", "svc", 3, "plain POST body"),
+        ],
+    )
+    .await;
+
+    let hex = t
+        .search(mode("50 4f 53 54", SearchMode::Hex))
+        .await
+        .unwrap();
+    let text = t.search(mode("POST", SearchMode::Text)).await.unwrap();
+    let regex = t.search(mode("PO.T", SearchMode::Regex)).await.unwrap();
+
+    assert_eq!(
+        ids(&hex),
+        vec!["c-two", "c-one"],
+        "hex finds the capture-preview rows (newest first)"
+    );
+    let text_ids = ids(&text);
+    for id in ids(&hex) {
+        assert!(
+            text_ids.contains(&id),
+            "text must find what hex finds; missing {id} in {text_ids:?}"
+        );
+    }
+    for id in ids(&regex) {
+        assert!(
+            text_ids.contains(&id),
+            "regex and text agree; {id} only in regex {text_ids:?}"
+        );
+    }
+    assert_eq!(ids(&regex), text_ids, "regex and text scan the same rows");
+    assert!(
+        text.items.iter().any(|item| item["message_id"] == "m-text"),
+        "decoded text rows stay findable"
+    );
+    for item in &text.items {
+        let snippet = item["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains("POST"),
+            "snippet shows the match: {snippet:?}"
+        );
+    }
+
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The coverage flags must describe the truth after the parity fix: the
+/// haystack is no longer decoded-only, and claiming "raw capture not
+/// searched" would be false — every mode searches the retained stored bytes.
+#[tokio::test]
+async fn coverage_reports_that_retained_stored_text_is_searched() {
+    let (t, path) = setup().await;
+    ingest(
+        &t,
+        vec![message("m-cov", "flow-cov", "svc", 1, "COVERAGE_NEEDLE")],
+    )
+    .await;
+    let page = t.search(query("COVERAGE_NEEDLE")).await.unwrap();
+    assert!(
+        !page.coverage.decoded_only,
+        "the haystack includes stored retained bytes, not only decoded fields"
+    );
+    assert!(
+        page.coverage.raw_history_searched,
+        "the retained raw capture is searched; never claim it was not"
     );
 
     drop(t);

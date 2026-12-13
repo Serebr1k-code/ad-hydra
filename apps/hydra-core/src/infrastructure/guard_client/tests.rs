@@ -438,6 +438,13 @@ mod loop_tests {
         fail: Arc<AtomicBool>,
         lag_status: Arc<AtomicBool>,
         last_pattern: Arc<Mutex<Option<String>>>,
+        /// Mirror-apply attempts (the production loop retries bounded).
+        mirror_applies: Arc<AtomicU64>,
+        /// When set, the mirror apply is REJECTED with `mirror_unavailable` —
+        /// the Guard mirror engine unavailable by configuration.
+        mirror_reject: Arc<AtomicBool>,
+        /// What GuardStatus reports: mirroring enabled on the Guard.
+        mirror_enabled: Arc<AtomicBool>,
     }
 
     impl LoopStub {
@@ -448,6 +455,9 @@ mod loop_tests {
                 fail: Arc::new(AtomicBool::new(false)),
                 lag_status: Arc::new(AtomicBool::new(false)),
                 last_pattern: Arc::new(Mutex::new(None)),
+                mirror_applies: Arc::new(AtomicU64::new(0)),
+                mirror_reject: Arc::new(AtomicBool::new(false)),
+                mirror_enabled: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -480,6 +490,7 @@ mod loop_tests {
                 epoch_id: "loop-epoch".into(),
                 applied_services_revision: reported,
                 applied_rules_revision: u64::MAX,
+                mirror_enabled: self.mirror_enabled.load(RELAXED),
                 ..Default::default()
             }))
         }
@@ -517,9 +528,23 @@ mod loop_tests {
         }
         async fn apply_mirror_snapshot(
             &self,
-            _: Request<guard::MirrorApplyRequest>,
+            request: Request<guard::MirrorApplyRequest>,
         ) -> Result<Response<v1::ApplyResult>, Status> {
-            Err(Status::unimplemented("mirror"))
+            let request = request.into_inner();
+            self.mirror_applies.fetch_add(1, RELAXED);
+            if self.mirror_reject.load(RELAXED) {
+                return Ok(Response::new(v1::ApplyResult {
+                    applied: false,
+                    error_code: "mirror_unavailable".into(),
+                    error_message: "mirror engine is unavailable by configuration".into(),
+                    ..Default::default()
+                }));
+            }
+            Ok(Response::new(v1::ApplyResult {
+                applied: true,
+                applied_revision: request.revision,
+                ..Default::default()
+            }))
         }
         async fn get_mirror_status(
             &self,
@@ -555,6 +580,7 @@ mod loop_tests {
         directory: std::path::PathBuf,
         socket: std::path::PathBuf,
         control: crate::modules::services::Control,
+        mirroring: crate::modules::mirroring::Mirroring,
         sender: Shared<tokio::sync::watch::Sender<Option<String>>>,
         view: Shared<tokio::sync::RwLock<crate::api::GuardView>>,
         stub: LoopStub,
@@ -563,7 +589,8 @@ mod loop_tests {
     }
 
     /// One loop instance on a temporary socket with fast timings (20 ms ticks,
-    /// 100 ms→400 ms backoff) so many reconcile ticks fit in a test.
+    /// 100 ms→400 ms backoff, 1 s mirror retry) so many reconcile ticks fit in
+    /// a test.
     async fn harness() -> Harness {
         let (directory, db) = database().await;
         let crypto = crate::infrastructure::crypto::Crypto::load(&directory.join("key")).unwrap();
@@ -584,6 +611,7 @@ mod loop_tests {
             tick: Duration::from_millis(20),
             backoff_initial: Duration::from_millis(100),
             backoff_max: Duration::from_millis(400),
+            mirror_retry: Duration::from_secs(1),
         };
         tokio::spawn(super::reconcile::run_loop(
             socket.clone(),
@@ -598,6 +626,7 @@ mod loop_tests {
             directory,
             socket,
             control,
+            mirroring,
             sender,
             view,
             stub,
@@ -609,6 +638,9 @@ mod loop_tests {
     impl Harness {
         fn applies(&self) -> u64 {
             self.stub.applies.load(RELAXED)
+        }
+        fn mirror_applies(&self) -> u64 {
+            self.stub.mirror_applies.load(RELAXED)
         }
         async fn desired_revision(&self) -> u64 {
             self.control.desired().await.unwrap().services.revision
@@ -870,6 +902,7 @@ mod loop_tests {
             tick: Duration::from_secs(2),
             backoff_initial: Duration::from_secs(2),
             backoff_max: Duration::from_secs(30),
+            mirror_retry: Duration::from_secs(60),
         };
         assert_eq!(
             super::reconcile::backoff_delay(&config, 1),
@@ -892,5 +925,83 @@ mod loop_tests {
             Duration::from_secs(30),
             "the cap survives overflow"
         );
+    }
+
+    /// The production default: a rejected mirror apply (Guard mirror engine
+    /// unavailable by configuration) is never retried faster than every 60 s.
+    #[test]
+    fn the_production_mirror_retry_is_at_least_sixty_seconds() {
+        let config = super::reconcile::ReconcileConfig::default();
+        assert!(
+            config.mirror_retry >= Duration::from_secs(60),
+            "mirror retry interval must be at least 60 s, got {:?}",
+            config.mirror_retry
+        );
+    }
+
+    // (6) A rejected mirror apply (mirror_unavailable) is retried no faster
+    // than the mirror retry interval, and not at all while the Guard reports
+    // mirroring disabled in its status.
+    #[tokio::test]
+    async fn a_mirror_rejection_retries_bounded_and_never_while_mirroring_is_disabled() {
+        let harness = harness().await;
+        harness.stub.mirror_enabled.store(true, RELAXED);
+        harness.stub.mirror_reject.store(true, RELAXED);
+        until(
+            || async { (harness.mirror_applies() >= 1).then_some(()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        let after_first = harness.mirror_applies();
+        settle().await;
+        assert_eq!(
+            harness.mirror_applies(),
+            after_first,
+            "a rejected mirror apply must not be retried per tick"
+        );
+        // After the mirror interval the bounded retry resumes (exactly one
+        // attempt per interval, the rejection updates one history row).
+        until(
+            || async { (harness.mirror_applies() > after_first).then_some(()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        // While Guard reports mirroring disabled: no attempts at all, even
+        // after the retry interval has passed.
+        harness.stub.mirror_enabled.store(false, RELAXED);
+        let before_disable = harness.mirror_applies();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            harness.mirror_applies(),
+            before_disable,
+            "no mirror apply while the Guard reports mirroring disabled"
+        );
+        // Re-enabled: the bounded retry resumes.
+        harness.stub.mirror_enabled.store(true, RELAXED);
+        until(
+            || async { (harness.mirror_applies() > before_disable).then_some(()) },
+            Duration::from_secs(5),
+        )
+        .await;
+        // The rejection attempts collapsed into ONE history row with an
+        // attempts count — the bounded history never floods with one row per
+        // 2 s retry.
+        let history = harness.mirroring.status_history(10).await.unwrap();
+        let rejection = history
+            .iter()
+            .find(|entry| entry.error_code == "mirror_unavailable")
+            .expect("the rejection is recorded");
+        assert!(!rejection.applied);
+        assert_eq!(
+            rejection.attempts, 3,
+            "every retry updates the one row: {}",
+            rejection.attempts
+        );
+        assert_eq!(
+            history.len(),
+            1,
+            "one rejection row, never one row per retry: {history:?}"
+        );
+        harness.shutdown().await;
     }
 }

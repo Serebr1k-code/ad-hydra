@@ -3345,12 +3345,20 @@ components:
       - error_code
       - error_message
       - at_ms
+      - attempts
       properties:
         applied:
           type: boolean
         at_ms:
           type: integer
           format: int64
+        attempts:
+          type: integer
+          format: int64
+          description: |-
+            Identical consecutive rejections update one history row: how many
+            attempts that row represents (1 for successes and fresh rejections).
+          minimum: 0
         error_code:
           type: string
         error_message:

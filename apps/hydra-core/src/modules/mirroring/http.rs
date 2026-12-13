@@ -145,6 +145,9 @@ pub struct HistoryEntryView {
     pub error_code: String,
     pub error_message: String,
     pub at_ms: i64,
+    /// Identical consecutive rejections update one history row: how many
+    /// attempts that row represents (1 for successes and fresh rejections).
+    pub attempts: u64,
 }
 
 impl From<StatusEntry> for HistoryEntryView {
@@ -155,6 +158,7 @@ impl From<StatusEntry> for HistoryEntryView {
             error_code: entry.error_code,
             error_message: entry.error_message,
             at_ms: entry.at_ms,
+            attempts: entry.attempts,
         }
     }
 }

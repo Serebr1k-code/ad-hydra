@@ -85,6 +85,11 @@ pub struct ReconcileConfig {
     /// Upper bound on the retry delay: a failing apply is retried with bounded
     /// backoff, never as a hot loop.
     pub backoff_max: Duration,
+    /// Minimum spacing between mirror-apply attempts after a mirror
+    /// rejection (e.g. `mirror_unavailable`): the Guard mirror engine is
+    /// often unavailable by configuration, and a per-tick retry would churn
+    /// history and Guard RPCs forever.
+    pub mirror_retry: Duration,
 }
 
 impl Default for ReconcileConfig {
@@ -93,6 +98,7 @@ impl Default for ReconcileConfig {
             tick: Duration::from_secs(2),
             backoff_initial: Duration::from_secs(2),
             backoff_max: Duration::from_secs(30),
+            mirror_retry: Duration::from_secs(60),
         }
     }
 }
@@ -107,6 +113,19 @@ pub fn backoff_delay(config: &ReconcileConfig, attempts: u32) -> Duration {
         .checked_mul(1u32 << shift)
         .unwrap_or(config.backoff_max)
         .min(config.backoff_max)
+}
+
+/// What one mirror-apply attempt did, for the bounded retry in [`run_loop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorApplyOutcome {
+    /// The Guard acked the exact revision: converged, any backoff clears.
+    Applied,
+    /// The apply was attempted and rejected (or the RPC failed): the next
+    /// attempt waits at least `ReconcileConfig::mirror_retry`.
+    Failed,
+    /// Nothing was attempted (Guard unreachable, mirroring disabled by
+    /// configuration, already applied at this revision): no backoff change.
+    Skipped,
 }
 
 /// Supervise the Guard connection until shutdown (production timings).
@@ -181,6 +200,13 @@ pub async fn run_loop(
     // failure up to `backoff_max`.
     let mut backoff_until: Option<Instant> = None;
     let mut backoff_attempts: u32 = 0;
+    // Bounded mirror-apply retry: after a mirror rejection (e.g. the Guard
+    // mirror engine unavailable by configuration) the next attempt waits at
+    // least `config.mirror_retry`. While the Guard reports mirroring disabled
+    // the apply is skipped entirely. Identical consecutive rejections update
+    // ONE history row (repository `record_status`), so a long outage never
+    // floods the bounded apply history.
+    let mut mirror_backoff_until: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -240,8 +266,16 @@ pub async fn run_loop(
         drop(current);
         // Mirror configuration is applied after services so a service is never observed
         // before its mirror policy exists. A mirror apply failure is recorded in history
-        // and never blocks service reconcile.
-        let _ = apply_mirror(&socket, &mirroring).await;
+        // (one deduplicated rejection row) and never blocks service reconcile.
+        if mirror_backoff_until.is_none_or(|until| Instant::now() >= until) {
+            match apply_mirror(&socket, &mirroring).await {
+                MirrorApplyOutcome::Failed => {
+                    mirror_backoff_until = Some(Instant::now() + config.mirror_retry);
+                }
+                MirrorApplyOutcome::Applied => mirror_backoff_until = None,
+                MirrorApplyOutcome::Skipped => {}
+            }
+        }
     }
 }
 
@@ -250,10 +284,14 @@ pub async fn run_loop(
 /// The sent snapshot's global revision and exact membership are captured here and carried to the
 /// acknowledgement, so Core records applied state for **exactly what was transmitted** — never a
 /// recomputed current snapshot (review C2). Core never claims the Guard applied anything it did not.
+///
+/// Returns what the attempt did so [`run_loop`] can apply the bounded mirror
+/// retry: a rejection waits at least `mirror_retry` before the next attempt,
+/// and a Guard that reports mirroring disabled is never attempted at all.
 pub async fn apply_mirror(
     socket: &std::path::Path,
     mirroring: &crate::modules::mirroring::Mirroring,
-) -> anyhow::Result<()> {
+) -> MirrorApplyOutcome {
     // `snapshot.revision` is the global revision of *exactly* these rows (one read transaction,
     // review I1). It is the sole identity used for the send, the needs-apply decision and the
     // acknowledgement — there is no second, later revision read that could stamp a newer number on
@@ -265,29 +303,38 @@ pub async fn apply_mirror(
             // failure: no RPC is sent. Record a sanitized status row keyed by the *known* desired
             // revision (never a fabricated 0) so the operator can correlate it.
             record_snapshot_error(mirroring, &error).await;
-            return Ok(());
+            return MirrorApplyOutcome::Failed;
         }
     };
     let channel = match super::connect(socket).await {
         Ok(channel) => channel,
-        Err(_) => return Ok(()), // Guard not installed / not reachable: nothing to apply.
+        Err(_) => return MirrorApplyOutcome::Skipped, // Guard not installed / not reachable.
     };
     let status = match super::status(channel.clone()).await {
         Ok(status) => status,
-        Err(_) => return Ok(()),
+        Err(_) => return MirrorApplyOutcome::Skipped,
     };
+    // Mirroring disabled on the Guard (no engine, or disabled by configuration):
+    // never attempted, never retried, no apply-history row.
+    if !status.mirror_enabled {
+        return MirrorApplyOutcome::Skipped;
+    }
     // A running Guard upgraded from the old scheme can hold a higher applied revision (review I2).
     // Advance Core's desired revision once so the next send is a full current-config snapshot the
     // Guard accepts, then re-read the atomic snapshot so revision and content stay consistent.
     let (snapshot, omitted) = if status.applied_mirror_revision > snapshot.revision {
-        mirroring
+        if let Err(error) = mirroring
             .adopt_guard_applied(status.applied_mirror_revision)
-            .await?;
+            .await
+        {
+            tracing::debug!(%error, "mirror applied-revision adoption failed");
+            return MirrorApplyOutcome::Failed;
+        }
         match mirroring.snapshot_with_omitted().await {
             Ok(pair) => pair,
             Err(error) => {
                 record_snapshot_error(mirroring, &error).await;
-                return Ok(());
+                return MirrorApplyOutcome::Failed;
             }
         }
     } else {
@@ -297,7 +344,7 @@ pub async fn apply_mirror(
     // The global revision only advances on a real mutation, so "already at this revision" is a
     // stable no-op: no per-tick churn (fixes the empty-config churn, review m2).
     if !needs_apply(status.applied_mirror_revision, revision) {
-        return Ok(());
+        return MirrorApplyOutcome::Skipped;
     }
     // While an apply is pending, surface any recognized allowlist suspension explicitly (sanitized),
     // deduped by revision+code so a persistent suspension does not flood history (review B3). It sits
@@ -336,13 +383,22 @@ pub async fn apply_mirror(
             } else {
                 (result.error_code, result.error_message)
             };
-            mirroring
+            if let Err(error) = mirroring
                 .record_apply_result(revision, sent, omitted, acked_exact, code, message)
-                .await?;
+                .await
+            {
+                tracing::debug!(%error, "mirror apply-result recording failed");
+                return MirrorApplyOutcome::Failed;
+            }
+            if acked_exact {
+                MirrorApplyOutcome::Applied
+            } else {
+                MirrorApplyOutcome::Failed
+            }
         }
         Err(error) => {
             tracing::debug!(%error, "mirror apply request failed");
-            mirroring
+            if let Err(record_error) = mirroring
                 .record_apply_result(
                     revision,
                     sent,
@@ -351,10 +407,13 @@ pub async fn apply_mirror(
                     "mirror_apply_failed".into(),
                     "guard apply request failed".into(),
                 )
-                .await?;
+                .await
+            {
+                tracing::debug!(%record_error, "mirror apply-result recording failed");
+            }
+            MirrorApplyOutcome::Failed
         }
     }
-    Ok(())
 }
 
 /// Whether a mirror apply is needed: the Guard's applied revision differs from Core's desired.
