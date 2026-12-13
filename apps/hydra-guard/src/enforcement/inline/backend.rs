@@ -436,6 +436,10 @@ pub(crate) mod fake {
         pub removed: usize,
         pub unavailable: bool,
         pub queued: std::collections::VecDeque<QueuedPacket>,
+        /// Names of the owned tables currently installed by this fake. Models
+        /// the kernel's real table state so tests can assert "exactly one
+        /// owned table" (lab defect B) and none after deactivation.
+        pub tables: std::collections::BTreeSet<String>,
         /// Fail the next N `install_selectors` calls (then succeed again).
         pub fail_installs: usize,
         /// Fail the next N `verdict` calls (then succeed again).
@@ -455,6 +459,9 @@ pub(crate) mod fake {
     pub struct FakeBackend {
         pub state: Arc<Mutex<FakeState>>,
         pub facts: Option<QueueFacts>,
+        /// The instance name this handle's table is named after. Tests that
+        /// assert table ownership set it to the lifecycle's instance.
+        pub instance: String,
     }
 
     impl FakeBackend {
@@ -466,7 +473,22 @@ pub(crate) mod fake {
             Self {
                 state: Arc::default(),
                 facts: Some(facts),
+                instance: String::new(),
             }
+        }
+
+        /// A handle whose owned table is named after `instance`, so table
+        /// bookkeeping can assert ownership by name.
+        pub fn named(instance: &str, facts: QueueFacts) -> Self {
+            Self {
+                instance: instance.to_owned(),
+                ..Self::with_facts(facts)
+            }
+        }
+
+        /// The table name this handle owns.
+        fn table(&self) -> String {
+            super::super::ruleset::table_name(&self.instance)
         }
 
         fn gate(&self) -> Result<(), InlineError> {
@@ -518,6 +540,7 @@ pub(crate) mod fake {
                     ));
                 }
                 state.installed_plans.push(plan.clone());
+                state.tables.insert(plan.table_name());
                 state.queue_held = true;
                 state.events.push("bind");
             }
@@ -561,6 +584,7 @@ pub(crate) mod fake {
             self.gate()?;
             let mut state = self.state.lock().unwrap();
             state.installed_plans.clear();
+            state.tables.remove(&self.table());
             state.removed += 1;
             state.events.push("table_removed");
             Ok(())
@@ -584,6 +608,7 @@ pub(crate) mod fake {
                 state.events.push("release");
             }
             state.installed_plans.clear();
+            state.tables.clear();
             state.removed += 1;
             state.events.push("table_removed");
             Ok(())

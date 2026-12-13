@@ -226,6 +226,14 @@ impl GuardControl for Rpc {
     ) -> Result<Response<ApplyResult>, Status> {
         let snapshot = request.into_inner();
         check_provenance(snapshot.actor.as_ref(), &snapshot.request_id)?;
+        // The applied revision before this snapshot: if a later activation
+        // stage (relay listeners, INLINE packet path) fails, the snapshot as a
+        // whole is NOT applied, and the revision is restored to this value so
+        // Core's reconcile keeps retrying (lab defect A). The kernel apply
+        // below advances the revision before those stages run; without the
+        // restore a single failed activation would be reported as current and
+        // the Guard would sit unenforced until an unrelated desired change.
+        let previous_revision = self.state.applied_services_revision();
         self.state.set_desired_services_revision(snapshot.revision);
         let validated = match validate_request(&snapshot, self.inline_enabled) {
             Ok(validated) => validated,
@@ -316,8 +324,9 @@ impl GuardControl for Rpc {
                     MAX_APPLY_ERROR_BYTES,
                 );
                 self.state.set_error(Some(message.clone()));
+                self.restore_previous_revision(previous_revision, error.code);
                 return Ok(Response::new(ApplyResult {
-                    applied_revision: self.state.applied_services_revision(),
+                    applied_revision: previous_revision,
                     applied: false,
                     error_code: error.code.into(),
                     error_message: message,
@@ -325,8 +334,9 @@ impl GuardControl for Rpc {
                 }));
             }
         } else if !relay_plan.is_empty() {
+            self.restore_previous_revision(previous_revision, "relay_unavailable");
             return Ok(Response::new(ApplyResult {
-                applied_revision: self.state.applied_services_revision(),
+                applied_revision: previous_revision,
                 applied: false,
                 error_code: "relay_unavailable".into(),
                 error_message: "the relay manager is not available".into(),
@@ -341,21 +351,33 @@ impl GuardControl for Rpc {
             let scopes =
                 crate::enforcement::inline::InlineScope::from_plan(&validated.plan.services);
             match inline.update(&scopes) {
-                Ok(_facts) => {}
+                Ok(_facts) if !scopes.is_empty() => {
+                    tracing::info!(
+                        services = scopes.len(),
+                        "inline activation applied as part of the service snapshot"
+                    );
+                }
+                Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "inline activation failed");
+                    tracing::warn!(
+                        code = %error.code,
+                        "inline activation failed as part of the service snapshot"
+                    );
                     // The kernel scope applied, but the packet decision path
                     // did not activate. The live state must say so: record the
-                    // failure where `get_status` surfaces it, and report
-                    // `applied: false` with the actually applied revision
-                    // (never the rejected request's).
+                    // failure where `get_status` surfaces it, restore the
+                    // previously applied revision (Core retries the snapshot
+                    // while the applied revision lags the desired one), and
+                    // report `applied: false` with that revision (never the
+                    // rejected request's).
                     let message = crate::state::runtime::bounded_error_text(
                         error.to_string(),
                         MAX_APPLY_ERROR_BYTES,
                     );
                     self.state.set_error(Some(message.clone()));
+                    self.restore_previous_revision(previous_revision, error.code);
                     return Ok(Response::new(inline_activation_failure(
-                        self.state.applied_services_revision(),
+                        previous_revision,
                         "inline_activation_failed",
                         &message,
                     )));

@@ -124,19 +124,14 @@ impl SelectorPlan {
     }
 }
 
+/// The product-owned prefix of every INLINE table name. Only Guard creates
+/// tables under this prefix, so a startup sweep may remove all of them.
+pub const TABLE_PREFIX: &str = "hydra_inline_";
+
 /// `hydra_inline_<instance>`, sanitized to characters nft accepts.
 pub fn table_name(instance: &str) -> String {
-    let sanitized: String = instance
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("hydra_inline_{sanitized}")
+    let sanitized = sanitize_instance(instance);
+    format!("{TABLE_PREFIX}{sanitized}")
 }
 
 fn sanitize_instance(instance: &str) -> String {
@@ -307,6 +302,46 @@ pub fn plan_batch(plan: &SelectorPlan) -> Value {
         }));
     }
     json!({"nftables": operations})
+}
+
+/// Every installed table whose name is under the product-owned
+/// `hydra_inline_` prefix: this product's own tables only, from this or any
+/// previous Guard process. Foreign tables are never listed.
+pub fn owned_inline_tables() -> Result<Vec<String>, InlineError> {
+    let output = std::process::Command::new("nft")
+        .arg("-j")
+        .arg("list")
+        .arg("tables")
+        .output()
+        .map_err(|error| InlineError::new("nft_unavailable", format!("executing nft: {error}")))?;
+    if !output.status.success() {
+        return Err(InlineError::new(
+            "nft_failed",
+            format!(
+                "nft list tables: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let document: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| InlineError::new("nft_parse_failed", format!("list output: {error}")))?;
+    let mut names = Vec::new();
+    for entry in document
+        .get("nftables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = entry
+            .get("table")
+            .and_then(|table| table.get("name"))
+            .and_then(Value::as_str)
+            && name.starts_with(TABLE_PREFIX)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// The startup stale-table cleanup batch: exactly one operation, the delete

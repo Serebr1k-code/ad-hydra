@@ -303,10 +303,11 @@ pub async fn build_with_kernel_factory(
         if let Some(rules) = rpc.rules.as_ref() {
             lifecycle.set_rules(rules.clone());
         }
-        // A SIGKILLed previous process leaves the owned table behind; remove
-        // it BEFORE the first activation so the fresh install is exactly one
-        // rule set, never rules stacked on a crashed process's leftovers.
-        if let Err(error) = lifecycle.cleanup_stale_table() {
+        // Any previous Guard process's owned tables are removed BEFORE the
+        // first activation (lab defect B): a crashed or renamed previous
+        // instance would otherwise stack its rules under the fresh install and
+        // queue every packet twice. Foreign tables are never touched.
+        if let Err(error) = lifecycle.cleanup_stale_tables() {
             tracing::warn!(%error, "inline stale-table cleanup failed; continuing");
         }
         crate::enforcement::inline::lifecycle::spawn_worker(lifecycle.clone());
@@ -325,6 +326,97 @@ pub async fn build_with_kernel_factory(
             .map(|persisted| persisted.relay_redirect_ports.clone())
             .unwrap_or_default(),
     })
+}
+
+/// Restore capture, INLINE and relay from the startup snapshot (a configured
+/// `[snapshot]` or the last-known-good plan).
+///
+/// The last-known-good state keeps the applied services revision, so Core's
+/// reconcile sees nothing to re-apply after a restart; every data-plane piece
+/// of that snapshot must therefore be re-activated here (lab defect A, test 2):
+///
+/// * the kernel capture scope, through the supervisor;
+/// * the INLINE packet decision path, from the same plan's inline services;
+/// * the relay listeners, from the same plan's relay services.
+///
+/// Each restore is independent and best-effort: a failure is reported in
+/// status and never faked as applied. The rule snapshot is not restored here;
+/// it arrives from Core (whose reconcile pushes it because the fresh process
+/// reports an empty rule revision) and until then packets fail open, counted
+/// as `unavailable_allow`.
+pub async fn restore_startup_plan(runtime: &Runtime) {
+    if let (Some(supervisor), Some(startup)) =
+        (runtime.supervisor.as_ref(), runtime.startup.clone())
+    {
+        match supervisor.apply(&startup).await {
+            Ok(report) => tracing::info!(
+                revision = report.revision,
+                started = report.started,
+                "guard capture started from startup snapshot"
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code,
+                    detail = %error.message,
+                    "startup capture did not attach; Guard serves control only"
+                );
+                runtime.state.set_error(Some(error.to_string()));
+            }
+        }
+    }
+    // Re-activate INLINE from the same last-good plan. Without this the
+    // enforced queues would stay unbound until the next revision change.
+    if let (Some(inline), Some(startup)) = (runtime.rpc.inline.as_ref(), runtime.startup.clone()) {
+        let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
+        match inline.update(&scopes) {
+            Ok(facts) if facts.bound => {
+                tracing::info!(
+                    queue = facts.queue_num,
+                    services = scopes.len(),
+                    "inline re-activated from last-good plan"
+                )
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                code = %error.code,
+                "inline startup activation failed"
+            ),
+        }
+    }
+
+    // Stale owned relay tables from a crashed or renamed run are removed at
+    // startup whether or not anything is about to be restored (DECISIONS067).
+    if let Some(relay) = runtime.relay.as_ref()
+        && let Err(error) = relay.cleanup_stale_tables().await
+    {
+        tracing::warn!(%error, "relay stale-table cleanup failed; continuing");
+    }
+
+    // Restore the relay listeners from the same last-known-good plan (the
+    // relay plan is part of last-known-good configuration). A relay-only
+    // restore does not need the kernel supervisor.
+    if let (Some(relay), Some(startup)) = (runtime.relay.as_ref(), runtime.startup.clone()) {
+        let persisted_ports = runtime.persisted_relay_redirect_ports.clone();
+        let specs =
+            crate::relay::RelaySpec::from_plan(&startup.plan, relay.ports(), &persisted_ports);
+        if !specs.is_empty() {
+            let pattern = runtime.state.relay().1;
+            match relay
+                .apply(
+                    specs,
+                    Some(pattern.as_str()).filter(|p| !p.is_empty()),
+                    startup.revision,
+                )
+                .await
+            {
+                Ok(()) => tracing::info!("relay listeners restored from last-good plan"),
+                Err(error) => {
+                    tracing::warn!(%error, "relay restore failed; Guard serves control only");
+                    runtime.state.set_error(Some(error.to_string()));
+                }
+            }
+        }
+    }
 }
 
 /// Configured collector socket addresses Guard owns, for origin-based mirror
@@ -368,45 +460,7 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
 
     // Start capture from the startup snapshot. A failure is reported in status
     // and never faked as applied.
-    if let (Some(supervisor), Some(startup)) =
-        (runtime.supervisor.as_ref(), runtime.startup.clone())
-    {
-        match supervisor.apply(&startup).await {
-            Ok(report) => tracing::info!(
-                revision = report.revision,
-                started = report.started,
-                "guard capture started from startup snapshot"
-            ),
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code,
-                    detail = %error.message,
-                    "startup capture did not attach; Guard serves control only"
-                );
-                runtime.state.set_error(Some(error.to_string()));
-            }
-        }
-        // Re-activate INLINE from the same last-good plan. The last-known-good
-        // state keeps the applied services revision, so Core's reconcile sees
-        // nothing to re-apply and without this the enforced queues would stay
-        // unbound until the next revision change. The rule snapshot is not
-        // restored here; it arrives from Core (whose reconcile pushes it
-        // because the fresh process reports an empty rule revision) and until
-        // then packets fail open, counted as `unavailable_allow`.
-        if let Some(inline) = runtime.rpc.inline.as_ref() {
-            let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
-            match inline.update(&scopes) {
-                Ok(facts) if facts.bound => {
-                    tracing::info!(
-                        queue = facts.queue_num,
-                        "inline re-activated from last-good plan"
-                    )
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "inline startup activation failed"),
-            }
-        }
-    }
+    restore_startup_plan(&runtime).await;
 
     // Stale owned relay tables from a crashed or renamed run are removed at
     // startup whether or not anything is about to be restored (DECISIONS067).
@@ -656,6 +710,146 @@ mod tests {
         assert_eq!(error.code, "kernel_unavailable");
         assert_eq!(runtime.state.applied_services_revision(), 0);
         std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// A lease fake without nft, for the startup-restore test.
+    #[derive(Default)]
+    #[cfg(feature = "inline")]
+    struct FakeLease {
+        held_until: std::sync::Mutex<Option<u64>>,
+    }
+
+    #[cfg(feature = "inline")]
+    impl crate::enforcement::inline::lifecycle::LeaseStore for FakeLease {
+        fn expiry(
+            &self,
+            _instance: &str,
+        ) -> Result<Option<u64>, crate::enforcement::inline::backend::InlineError> {
+            Ok(*self.held_until.lock().unwrap())
+        }
+        fn write(
+            &self,
+            _instance: &str,
+            expiry: u64,
+            _refresh: u64,
+        ) -> Result<(), crate::enforcement::inline::backend::InlineError> {
+            *self.held_until.lock().unwrap() = Some(expiry);
+            Ok(())
+        }
+    }
+
+    /// The startup restore from a last-known-good/configured plan activates
+    /// INLINE without any further desired change (lab defect A, test 2): the
+    /// persisted applied revision makes Core's reconcile skip the snapshot, so
+    /// the restore must bring the packet path up itself.
+    #[tokio::test]
+    #[cfg(feature = "inline")]
+    async fn startup_restore_from_last_known_good_activates_inline() {
+        let directory = std::env::temp_dir().join(format!(
+            "hydra-guard-app-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = Config {
+            instance_id: Some("instance-a".into()),
+            ..Config::default()
+        };
+        config.capture.enabled = true;
+        config.capture.spool_path = directory.join("spool");
+        config.state_file = directory.join("state.json");
+        config.inline.enabled = true;
+        // A real, resolvable non-loopback interface: the startup capture
+        // attach goes through the real interface resolver.
+        let interface = std::fs::read_dir("/sys/class/net")
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .find(|name| name != "lo")
+            .expect("a non-loopback interface for the startup attach");
+        config.snapshot = hydra_domain::ServiceSnapshot {
+            revision: 4,
+            services: vec![hydra_domain::Service {
+                backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+                    interfaces: vec![interface.clone()],
+                    local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                    service_ports: vec![21080],
+                    inspection_mode: Some(hydra_domain::InspectionMode::Inline),
+                    on_unavailable: Default::default(),
+                }),
+                id: "svc".into(),
+                transport: hydra_domain::Transport::Tcp,
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                framing: None,
+                relay: None,
+            }],
+        };
+        let counters = Arc::new(crate::capture::testing::FakeCounters::default());
+        let factory: crate::capture::supervisor::KernelFactory = Arc::new(move || {
+            Box::new(crate::capture::testing::FakeKernel::new(
+                counters.clone(),
+                crate::capture::testing::FakeScript::ok(Vec::new()),
+            ))
+        });
+        let inline_config = config.inline.clone();
+        let mut runtime = build_with_kernel_factory(config, Some(factory))
+            .await
+            .unwrap();
+        // The build wired the REAL NFQUEUE lifecycle; tests have no queue
+        // privileges, so swap in a fake-backed lifecycle (same instance name)
+        // before driving the restore. The restore path under test is
+        // lifecycle-agnostic. The real lifecycle's worker is a blocking task
+        // the test runtime would wait for at drop, so it is shut down first.
+        let real_lifecycle = runtime.rpc.inline.take().expect("real inline lifecycle");
+        real_lifecycle.shutdown();
+        let fake_backend = crate::enforcement::inline::backend::fake::FakeBackend::named(
+            "instance-a",
+            crate::enforcement::inline::backend::QueueFacts {
+                queue_num: 100,
+                reply_queue_num: 101,
+                bound: true,
+                queue_max_len: 128,
+                copy_range_bytes: 4096,
+            },
+        );
+        let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::with_lease(
+            "instance-a",
+            inline_config,
+            Box::new(move || {
+                Box::new(fake_backend.clone())
+                    as Box<dyn crate::enforcement::inline::backend::InlineBackend>
+            }),
+            Arc::new(FakeLease::default()),
+        );
+        runtime.rpc.inline = Some(lifecycle);
+        // Before the restore the lifecycle is idle: this is the deferred state
+        // the defect reports.
+        assert!(
+            !runtime
+                .rpc
+                .inline
+                .as_ref()
+                .expect("inline lifecycle built")
+                .is_live()
+        );
+        restore_startup_plan(&runtime).await;
+        assert!(
+            runtime
+                .rpc
+                .inline
+                .as_ref()
+                .expect("inline lifecycle built")
+                .is_live(),
+            "the startup restore must activate INLINE without any further change"
+        );
+        assert_eq!(runtime.state.applied_services_revision(), 4);
+        std::fs::remove_dir_all(directory).ok();
+        drop(real_lifecycle);
     }
 
     #[tokio::test]

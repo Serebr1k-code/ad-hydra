@@ -46,6 +46,31 @@ impl LeaseStore for NftLease {
     }
 }
 
+/// The installed `hydra_inline_*` tables, as the startup sweep sees them.
+/// Production reads the real nft state; tests inject a fake so the sweep is
+/// verifiable without host privileges.
+pub trait TableInventory: Send + Sync {
+    /// Every installed table name under the product-owned
+    /// `hydra_inline_` prefix — this product's own tables only, from this or
+    /// any previous Guard process. Foreign tables are never listed.
+    fn owned_tables(&self) -> Result<Vec<String>, InlineError>;
+    /// Remove one owned table by its instance suffix. Idempotent.
+    fn remove_table(&self, instance: &str) -> Result<(), InlineError>;
+}
+
+/// Production inventory over the real nft state.
+pub struct NftTables;
+
+impl TableInventory for NftTables {
+    fn owned_tables(&self) -> Result<Vec<String>, InlineError> {
+        ruleset::owned_inline_tables()
+    }
+
+    fn remove_table(&self, instance: &str) -> Result<(), InlineError> {
+        ruleset::remove_plan(instance)
+    }
+}
+
 struct InlineState {
     active: bool,
     queue_num: u16,
@@ -76,6 +101,9 @@ pub struct InlineLifecycle {
     queue_cfg: InlineConfig,
     backend_factory: Box<dyn Fn() -> Box<dyn InlineBackend> + Send + Sync>,
     lease: Arc<dyn LeaseStore>,
+    /// The installed-table inventory the startup sweep uses. Set at
+    /// construction; tests may replace it before the first sweep.
+    tables: std::sync::OnceLock<Arc<dyn TableInventory>>,
     /// Rule snapshot source. Attached by the app after construction (the
     /// coordinator is created with `Rpc`); an engine built before it is set
     /// fail-opens per packet with `unavailable_allow`, which the status
@@ -146,9 +174,23 @@ impl InlineLifecycle {
             rules: std::sync::OnceLock::new(),
             backend_factory: factory,
             lease,
+            tables: std::sync::OnceLock::new(),
             failed_updates: AtomicU64::new(0),
             activations: AtomicU64::new(0),
         })
+    }
+
+    /// Injection point for tests: replace the nft table inventory the startup
+    /// sweep reads. Must be called before the first `cleanup_stale_tables`.
+    pub fn set_table_inventory(self: &Arc<Self>, inventory: Arc<dyn TableInventory>) {
+        let _ = self.tables.set(inventory);
+    }
+
+    fn inventory(&self) -> Arc<dyn TableInventory> {
+        self.tables
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(NftTables))
     }
 
     /// Attach the rule snapshot source. Idempotent; the first coordinator wins.
@@ -183,9 +225,19 @@ impl InlineLifecycle {
             ));
         }
         if scopes.is_empty() {
+            tracing::info!(
+                queue = self.queue_cfg.queue_start,
+                "inline deactivation requested"
+            );
             let _teardown = self.deactivate_locked(&mut state);
             return Ok(self.idle_facts());
         }
+        tracing::info!(
+            services = scopes.len(),
+            queue = self.queue_cfg.queue_start,
+            reply_queue = self.queue_cfg.queue_start.saturating_add(1),
+            "inline activation requested"
+        );
         // Preflight 2: lease steal check. A lease we wrote ourselves is ours
         // (the refresh rewrites the same expiry), anything else live is a
         // foreign holder.
@@ -205,7 +257,10 @@ impl InlineLifecycle {
             // A failing read here is not fatal on its own: the install below
             // performs the real permission and availability check.
             Err(error) => {
-                tracing::debug!(%error, "inline lease read failed; continuing to install");
+                tracing::debug!(
+                    code = %error.code,
+                    "inline lease read failed; continuing to install"
+                );
             }
         }
 
@@ -220,11 +275,21 @@ impl InlineLifecycle {
         // (d) bind the new socket and install the new plan.
         if let Some(mut previous) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Err(error) = previous.release_queue() {
-                tracing::warn!(%error, "previous inline queue release failed");
+                tracing::warn!(code = %error.code, "previous inline queue release failed");
+            } else {
+                tracing::info!(queue = self.queue_cfg.queue_start, "inline queue released");
             }
             if let Err(error) = previous.remove_table() {
-                tracing::warn!(%error, "previous inline table removal failed; retrying");
+                tracing::warn!(
+                    code = %error.code,
+                    "previous inline table removal failed; retrying"
+                );
                 let _ = self.remove_table_best_effort();
+            } else {
+                tracing::info!(
+                    instance = %self.instance,
+                    "inline table removed"
+                );
             }
             // `previous` drops here: its sockets close, and the kernel
             // releases the queue instance. The new bind below retries
@@ -252,7 +317,9 @@ impl InlineLifecycle {
             .write(&self.instance, expiry, state.refresh_count)
         {
             Ok(()) => state.last_lease_expiry = Some(expiry),
-            Err(error) => tracing::warn!(%error, "initial inline lease write failed"),
+            Err(error) => {
+                tracing::warn!(code = %error.code, "initial inline lease write failed")
+            }
         }
 
         // Commit: the old engine is fully torn down and the new plan (table
@@ -264,6 +331,12 @@ impl InlineLifecycle {
         state.next_lease_refresh = Some(SystemTime::now());
         state.degraded = None;
         self.activations.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            services = scopes.len(),
+            queue = self.queue_cfg.queue_start,
+            reply_queue = self.queue_cfg.queue_start.saturating_add(1),
+            "inline activation live"
+        );
         Ok(self.idle_facts_bound())
     }
 
@@ -351,16 +424,68 @@ impl InlineLifecycle {
         cleaner.remove_table()
     }
 
-    /// Startup cleanup: remove a leftover owned table
-    /// `hydra_inline_<instance>` from a previous crashed process BEFORE the
-    /// first activation (lab defect 2). One atomic nft batch that deletes
-    /// the owned table only — a missing table is tolerated, foreign tables
-    /// (`hydra_relay_*`, anything else) are never touched. Without it a
-    /// crashed Guard's table would survive and the fresh process would
-    /// install its rules on top, producing duplicate queue rules (packets
-    /// enqueued twice, reply-direction echo lost).
+    /// Startup cleanup: remove EVERY Guard-owned `hydra_inline_*` table left
+    /// by any previous Guard process (lab defect B). One removal per table;
+    /// a missing table is tolerated, foreign tables (`hydra_relay_*`,
+    /// anything else) are never listed. A previous process may have run under
+    /// a different instance id (a crashed first boot that never persisted its
+    /// identity), so sweeping by owned prefix — not by this process's own
+    /// name — is what guarantees the invariant "never two owned tables".
+    /// Bounded, non-secret logging records removed / none and every failure.
+    pub fn cleanup_stale_tables(&self) -> Result<(), InlineError> {
+        let inventory = self.inventory();
+        let names = match inventory.owned_tables() {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(
+                    code = %error.code,
+                    "inline startup stale-table cleanup: owned tables could not be listed"
+                );
+                return Err(error);
+            }
+        };
+        if names.is_empty() {
+            tracing::info!("inline startup stale-table cleanup: none");
+            return Ok(());
+        }
+        let mut removed = 0usize;
+        let mut first_error: Option<InlineError> = None;
+        for name in names {
+            let instance = name
+                .strip_prefix(ruleset::TABLE_PREFIX)
+                .unwrap_or(&name)
+                .to_owned();
+            match inventory.remove_table(&instance) {
+                Ok(()) => {
+                    removed += 1;
+                    tracing::info!(table = %name, "inline startup stale-table cleanup: removed");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        code = %error.code,
+                        table = %name,
+                        "inline startup stale-table cleanup: remove failed"
+                    );
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        tracing::info!(removed, "inline startup stale-table cleanup done");
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Startup cleanup of THIS process's own table (kept for the narrow case
+    /// where only the owned name must be dropped). Idempotent.
     pub fn cleanup_stale_table(&self) -> Result<(), InlineError> {
-        self.remove_table_best_effort()
+        let result = self.remove_table_best_effort();
+        match &result {
+            Ok(()) => tracing::info!(instance = %self.instance, "inline table removed"),
+            Err(error) => tracing::warn!(
+                code = %error.code,
+                "inline startup own-table cleanup failed"
+            ),
+        }
+        result
     }
 
     /// Tear the current engine down and clear it. Idempotent and best-effort:
@@ -377,8 +502,14 @@ impl InlineLifecycle {
             None => self.remove_table_best_effort(),
         };
         if let Err(error) = &result {
-            tracing::warn!(%error, "inline teardown failed; retrying remove is safe");
+            tracing::warn!(
+                code = %error.code,
+                "inline teardown failed; retrying remove is safe"
+            );
             let _ = self.remove_table_best_effort();
+        } else {
+            tracing::info!(queue = self.queue_cfg.queue_start, "inline queue released");
+            tracing::info!(instance = %self.instance, "inline table removed");
         }
         result
     }
@@ -389,6 +520,10 @@ impl InlineLifecycle {
         let result = self.teardown_engine_locked(state);
         if let Err(error) = &result {
             state.degraded = Some(error.clone());
+            tracing::warn!(
+                code = %error.code,
+                "inline deactivation failed; the lifecycle is degraded until the next update"
+            );
         }
         result
     }
@@ -424,7 +559,10 @@ impl InlineLifecycle {
                     Some(SystemTime::now() + Duration::from_millis(LEASE_REFRESH_MS));
             }
             Err(error) => {
-                tracing::warn!(%error, "inline lease refresh failed; deactivating");
+                tracing::warn!(
+                    code = %error.code,
+                    "inline lease refresh failed; deactivating"
+                );
                 let _ = self.deactivate_locked(&mut state);
             }
         }
@@ -967,6 +1105,197 @@ mod tests {
             verdicts,
             vec![(2, super::super::backend::InlineVerdict::Accept)],
             "ticket 1 was dropped exactly once, ticket 2 submitted exactly once"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Lab defect B: the Guard must never leave two owned `hydra_inline_*`
+    // tables. Table ownership is by name, so tests observe the fake's table
+    // set and the startup sweep through an injected inventory.
+    // -------------------------------------------------------------------------
+
+    /// A fake inventory of the installed `hydra_inline_*` tables: the
+    /// startup sweep's list and removal, recorded for assertions.
+    struct FakeInventory {
+        installed: StdMutex<Vec<String>>,
+        removed: StdMutex<Vec<String>>,
+    }
+
+    impl FakeInventory {
+        fn with(installed: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                installed: StdMutex::new(installed.iter().map(|s| s.to_string()).collect()),
+                removed: StdMutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl super::TableInventory for FakeInventory {
+        fn owned_tables(&self) -> Result<Vec<String>, InlineError> {
+            Ok(self.installed.lock().unwrap().clone())
+        }
+        fn remove_table(&self, instance: &str) -> Result<(), InlineError> {
+            let name = super::super::ruleset::table_name(instance);
+            self.installed.lock().unwrap().retain(|n| *n != name);
+            self.removed.lock().unwrap().push(instance.to_owned());
+            Ok(())
+        }
+    }
+
+    /// A previous process that ran under a DIFFERENT instance id (a crashed
+    /// first boot that never persisted its identity) leaves its table behind.
+    /// The startup sweep must remove every Guard-owned table — including the
+    /// foreign-instance one — so at most one owned table ever exists.
+    #[test]
+    fn startup_sweep_removes_every_owned_table_from_previous_processes() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        let inventory = FakeInventory::with(&["hydra_inline_previous-uuid", "hydra_inline_inst1"]);
+        lc.set_table_inventory(inventory.clone());
+        lc.cleanup_stale_tables().expect("sweep succeeded");
+        assert!(
+            inventory.installed.lock().unwrap().is_empty(),
+            "every owned table must be removed at startup"
+        );
+        let removed = inventory.removed.lock().unwrap().clone();
+        assert!(removed.contains(&"previous-uuid".to_string()));
+        assert!(removed.contains(&"inst1".to_string()));
+    }
+
+    /// Two applies whose service sets differ leave exactly one owned table:
+    /// the previous instance's table is removed before the new one installs.
+    #[test]
+    fn two_applies_with_different_service_sets_leave_exactly_one_owned_table() {
+        let backend = FakeBackend::named("inst1", facts());
+        let lease = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("first activation");
+        lc.update(&[inline_scope("b")]).expect("second activation");
+        let state = backend.state.lock().unwrap();
+        assert_eq!(
+            state.tables.len(),
+            1,
+            "exactly one owned table must survive a service-set change, got {:?}",
+            state.tables
+        );
+        assert_eq!(state.tables.iter().next().unwrap(), "hydra_inline_inst1");
+    }
+
+    /// Deactivation leaves no owned table behind.
+    #[test]
+    fn deactivate_leaves_no_owned_table() {
+        let backend = FakeBackend::named("inst1", facts());
+        let lease = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("activation");
+        assert_eq!(backend.state.lock().unwrap().tables.len(), 1);
+        lc.deactivate();
+        assert!(
+            backend.state.lock().unwrap().tables.is_empty(),
+            "deactivation must leave no owned table"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Lab defect C: the lifecycle is observable. Bounded, non-secret info
+    // lines cover activation requested/live, queue released, table removed
+    // and every failure with its typed code.
+    // -------------------------------------------------------------------------
+
+    /// A test-only recorded event vector: a minimal subscriber that records
+    /// every event's message and fields into a shared vector, immune to
+    /// cross-test dispatcher interference and to formatting changes.
+    #[derive(Default, Clone)]
+    struct RecordedEvents(Arc<StdMutex<Vec<String>>>);
+
+    struct RecordedVisitor(Arc<StdMutex<Vec<String>>>);
+
+    impl tracing::field::Visit for RecordedVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={:?}", field.name(), value));
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={}", field.name(), value));
+        }
+    }
+
+    impl tracing::Subscriber for RecordedEvents {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.level() <= &tracing::Level::INFO
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let shared = self.0.clone();
+            let mut visitor = RecordedVisitor(shared);
+            event.record(&mut visitor);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+        fn register_callsite(
+            &self,
+            meta: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if self.enabled(meta) {
+                tracing::subscriber::Interest::always()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+    }
+
+    /// The lifecycle logs activation requested/live, queue released, table
+    /// removed and the typed failure code — at info/warn, never silent.
+    #[test]
+    fn lifecycle_logs_activation_release_removal_and_failures() {
+        let backend = FakeBackend::named("inst1", facts());
+        let lease = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        let recorded = RecordedEvents::default();
+        // Install the recorder as the process-wide default dispatcher: callsite
+        // interest is cached globally per process, so a thread-local
+        // dispatcher races against the other tests' plain threads and loses.
+        // As the global default it re-registers every callsite once, making
+        // the recording deterministic.
+        let _ = tracing::subscriber::set_global_default(recorded.clone());
+        tracing::callsite::rebuild_interest_cache();
+        {
+            lc.update(&[inline_scope("a")])
+                .expect("first activation logged");
+            lc.update(&[inline_scope("b")])
+                .expect("re-activation logged");
+            backend.state.lock().unwrap().fail_binds = 1;
+            let error = lc.update(&[inline_scope("c")]).expect_err("failure logged");
+            assert_eq!(error.code, "queue_bind_failed");
+            lc.deactivate();
+        }
+        let text = recorded.0.lock().unwrap().join("\n");
+        for expected in [
+            "inline activation requested",
+            "inline activation live",
+            "inline queue released",
+            "inline table removed",
+            "queue_bind_failed",
+        ] {
+            assert!(
+                text.contains(expected),
+                "log must contain {expected:?}, got:\n{text}"
+            );
+        }
+        // Non-secret: the service scope addresses never appear in the log.
+        assert!(
+            !text.contains("10.213.77.1"),
+            "the activation log must not carry scope addresses"
         );
     }
 }

@@ -9,6 +9,7 @@ use crate::capture::kernel::UnavailableKernel;
 use crate::capture::supervisor::{CaptureSupervisor, KernelFactory, fixed_resolver};
 use crate::capture::testing::{FakeCounters, FakeKernel, FakeScript, ScriptedFactory, record};
 use crate::flows::{TCP_FLAG_ACK, TCP_FLAG_SYN, Transport};
+use crate::relay::{RedirectPorts, RelayError, RelayManager, RelayNft};
 use crate::state::State;
 use crate::state::ids::{DeterministicIdentity, IdSource};
 use crate::telemetry::encode::ClockAnchor;
@@ -302,6 +303,182 @@ async fn status_is_honest_on_an_objectless_build() {
     assert!(!capture.cleanup_verified);
     assert!(capture.attachments.is_empty());
     assert!(capture.kernel_object_sha256.is_empty());
+}
+
+/// A service snapshot request with one Guard service whose inspection mode and
+/// optional relay destination are chosen by the caller.
+fn guard_service_mode(
+    revision: u64,
+    mode: v1::InspectionMode,
+    relay: Option<v1::RelayConfig>,
+) -> v1::ApplyServiceSnapshotRequest {
+    v1::ApplyServiceSnapshotRequest {
+        revision,
+        actor: Some(actor()),
+        request_id: "apply-1".into(),
+        flag_pattern: String::new(),
+        services: vec![v1::ServiceConfig {
+            id: "svc".into(),
+            transport: v1::Transport::Tcp as i32,
+            enabled: true,
+            protocol_id: "raw".into(),
+            backend: Some(v1::ServiceBackend {
+                kind: v1::BackendKind::Guard as i32,
+                inspection_mode: mode as i32,
+                guard: Some(v1::GuardScope {
+                    interfaces: vec!["lab0".into()],
+                    local_addresses: vec!["10.213.77.1".into()],
+                    service_ports: vec![21080],
+                    on_unavailable: v1::UnavailablePolicy::Allow as i32,
+                }),
+            }),
+            relay,
+            ..Default::default()
+        }],
+    }
+}
+
+/// A second service carrying a relay destination, so a snapshot exercises both
+/// the kernel/INLINE plane and the relay listeners in one apply.
+fn relay_service(revision: u64) -> v1::ApplyServiceSnapshotRequest {
+    let mut request = guard_service_mode(revision, v1::InspectionMode::Observe, None);
+    let mut service = request.services.pop().unwrap();
+    service.id = "relay-svc".into();
+    if let Some(backend) = service.backend.as_mut()
+        && let Some(guard) = backend.guard.as_mut()
+    {
+        guard.service_ports = vec![21090];
+    }
+    service.relay = Some(v1::RelayConfig {
+        host: "192.0.2.10".into(),
+        port: 21081,
+        substitute: v1::FlagSubstitution::None as i32,
+    });
+    let mut inline = guard_service_mode(revision, v1::InspectionMode::Inline, None);
+    let inline_service = inline.services.pop().unwrap();
+    request.services = vec![inline_service, service];
+    request
+}
+
+/// A lease fake without nft: expiry bookkeeping in memory.
+#[derive(Default)]
+struct StatusFakeLease {
+    held_until: std::sync::Mutex<Option<u64>>,
+}
+
+impl crate::enforcement::inline::lifecycle::LeaseStore for StatusFakeLease {
+    fn expiry(
+        &self,
+        _instance: &str,
+    ) -> Result<Option<u64>, crate::enforcement::inline::backend::InlineError> {
+        Ok(*self.held_until.lock().unwrap())
+    }
+    fn write(
+        &self,
+        _instance: &str,
+        expiry: u64,
+        _refresh: u64,
+    ) -> Result<(), crate::enforcement::inline::backend::InlineError> {
+        *self.held_until.lock().unwrap() = Some(expiry);
+        Ok(())
+    }
+}
+
+/// A relay nft fake without nft: batches recorded, scripted failures. The
+/// apply flow issues a tolerated `remove` batch before every install, so a
+/// scripted failure targets batches after `fail_from` (1 = the install).
+#[derive(Default)]
+struct StatusFakeRelayNft {
+    fail_from: std::sync::atomic::AtomicUsize,
+    batches: std::sync::Mutex<Vec<serde_json::Value>>,
+}
+
+impl RelayNft for std::sync::Arc<StatusFakeRelayNft> {
+    fn install(&self, batch: &serde_json::Value) -> Result<(), RelayError> {
+        let count = {
+            let mut batches = self.batches.lock().unwrap();
+            batches.push(batch.clone());
+            batches.len()
+        };
+        if self
+            .fail_from
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .checked_sub(1)
+            .is_some_and(|allowed| count > allowed)
+        {
+            return Err(RelayError {
+                code: "relay_nft_failed",
+                message: "scripted nft failure".into(),
+            });
+        }
+        Ok(())
+    }
+    fn remove_table(&self, _instance: &str) -> Result<(), RelayError> {
+        Ok(())
+    }
+    fn owned_tables(&self) -> Result<Vec<String>, RelayError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A supervised rpc that also carries a fake-backed INLINE lifecycle and a
+/// fake-nft relay manager: the production composition minus the host effects.
+fn full_rpc(
+    inline_fail_binds: usize,
+    relay_fail_from: usize,
+    redirect_port_min: u16,
+) -> (
+    Rpc,
+    crate::enforcement::inline::backend::fake::FakeBackend,
+    Arc<StatusFakeRelayNft>,
+) {
+    let (mut rpc, _pipeline, dir) = supervised_rpc(FakeScript::ok(Vec::new()));
+    let backend = crate::enforcement::inline::backend::fake::FakeBackend::with_facts(
+        crate::enforcement::inline::backend::QueueFacts {
+            queue_num: 100,
+            reply_queue_num: 101,
+            bound: true,
+            queue_max_len: 128,
+            copy_range_bytes: 4096,
+        },
+    );
+    let inline_backend = backend.clone();
+    let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::with_lease(
+        "guard-instance",
+        crate::config::InlineConfig {
+            enabled: true,
+            ..crate::config::InlineConfig::default()
+        },
+        Box::new(move || {
+            Box::new(inline_backend.clone())
+                as Box<dyn crate::enforcement::inline::backend::InlineBackend>
+        }),
+        Arc::new(StatusFakeLease::default()),
+    );
+    if inline_fail_binds > 0 {
+        backend.state.lock().unwrap().fail_binds = inline_fail_binds;
+    }
+    rpc.inline = Some(lifecycle);
+    rpc.inline_enabled = true;
+    let nft = Arc::new(StatusFakeRelayNft::default());
+    if relay_fail_from > 0 {
+        nft.fail_from
+            .store(relay_fail_from, std::sync::atomic::Ordering::SeqCst);
+    }
+    rpc.relay = Some(RelayManager::new(
+        crate::telemetry::relay::RelayTelemetry::default(),
+        CancellationToken::new(),
+        rpc.state.clone(),
+        None,
+        Box::new(nft.clone()),
+        "guard-instance",
+        RedirectPorts {
+            min: redirect_port_min,
+            max: redirect_port_min.saturating_add(63),
+        },
+    ));
+    let _ = dir;
+    (rpc, backend, nft)
 }
 
 #[tokio::test]
@@ -1095,4 +1272,99 @@ async fn a_second_concurrent_telemetry_consumer_is_still_refused() {
     drop(first);
     shutdown.cancel();
     std::fs::remove_dir_all(dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// INLINE lifecycle apply honesty (lab defect A): the first apply on a fresh
+// lifecycle activates inline and relay, and a failed activation must be
+// retried by Core, which requires the Guard to report the snapshot as NOT
+// applied (the applied revision restored), never as current.
+// ---------------------------------------------------------------------------
+
+/// The first apply on a fresh lifecycle activates INLINE and the relay
+/// listeners immediately: no further desired change is needed.
+#[tokio::test]
+async fn first_apply_activates_inline_and_relay_without_further_change() {
+    let (rpc, backend, _nft) = full_rpc(0, 0, 31000);
+    let result = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(result.applied, "the first apply must apply: {result:?}");
+    let lifecycle = rpc.inline.as_ref().expect("inline lifecycle attached");
+    assert!(
+        lifecycle.is_live(),
+        "the first apply must activate inline immediately"
+    );
+    assert_eq!(
+        backend.state.lock().unwrap().installed_plans.len(),
+        1,
+        "exactly one activation"
+    );
+    let rows = rpc.relay_rows().await;
+    assert!(
+        rows.iter().any(|row| row.state == "running"),
+        "the relay listener must be running after the first apply, got {rows:?}"
+    );
+    let status = rpc
+        .get_status(tonic::Request::new(GuardStatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        status.supported_inspection_modes,
+        vec![
+            v1::InspectionMode::Observe as i32,
+            v1::InspectionMode::Inline as i32
+        ]
+    );
+    assert!(status.inline_counters.is_some());
+}
+
+/// A failed INLINE activation after the kernel scope applied must NOT leave
+/// the snapshot reported as applied: Core's reconcile retries only while the
+/// applied revision lags the desired one, so the applied revision is restored.
+#[tokio::test]
+async fn a_failed_inline_activation_reports_the_snapshot_as_not_applied() {
+    let (rpc, _backend, _nft) = full_rpc(1, 0, 31100);
+    let result = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!result.applied);
+    assert_eq!(result.error_code, "inline_activation_failed");
+    assert_ne!(
+        result.applied_revision, 1,
+        "a failed apply must never carry the requested revision: Core would never retry"
+    );
+    assert_eq!(
+        rpc.state.applied_services_revision(),
+        0,
+        "the applied revision must be restored so the snapshot is retried"
+    );
+}
+
+/// A failed relay activation after the kernel scope applied behaves the same:
+/// the snapshot is not applied and the applied revision is restored.
+#[tokio::test]
+async fn a_failed_relay_activation_reports_the_snapshot_as_not_applied() {
+    let (rpc, _backend, _nft) = full_rpc(0, 1, 31200);
+    let result = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!result.applied);
+    assert_eq!(result.error_code, "relay_nft_failed");
+    assert_ne!(
+        result.applied_revision, 1,
+        "a failed apply must never carry the requested revision"
+    );
+    assert_eq!(
+        rpc.state.applied_services_revision(),
+        0,
+        "the applied revision must be restored so the snapshot is retried"
+    );
 }
