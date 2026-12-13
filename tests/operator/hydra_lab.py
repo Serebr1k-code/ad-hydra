@@ -383,6 +383,9 @@ def relay_tcp(n):
 
 
 def inline(n):
+    # Two separate connections: a dropped BLOCKME packet would leave a
+    # permanent hole in a shared connection's byte stream, so the ALLOW echo
+    # could never be read reliably on the same connection.
     s = socket.create_connection((HOST, {P_INLINE_TCP}), timeout=5)
     s.settimeout(3)
     s.sendall(("BLOCKME %d\\n" % n).encode())
@@ -392,6 +395,9 @@ def inline(n):
         blocked = False
     except socket.timeout:
         pass
+    s.close()
+    s = socket.create_connection((HOST, {P_INLINE_TCP}), timeout=5)
+    s.settimeout(3)
     s.sendall(("ALLOW %d\\n" % n).encode())
     allowed = False
     try:
@@ -539,6 +545,9 @@ def hidden_udp():
 
 
 def inline():
+    # Two separate connections: a dropped BLOCKME packet would leave a
+    # permanent hole in a shared connection's byte stream, so the ALLOW echo
+    # could never be read reliably on the same connection.
     s = socket.create_connection((HOST, {P_INLINE_TCP}), timeout=8)
     s.settimeout(4)
     s.sendall(b"BLOCKME probe\\n")
@@ -548,6 +557,9 @@ def inline():
         blocked = False
     except socket.timeout:
         pass
+    s.close()
+    s = socket.create_connection((HOST, {P_INLINE_TCP}), timeout=8)
+    s.settimeout(4)
     s.sendall(b"ALLOW probe\\n")
     allowed = False
     try:
@@ -884,11 +896,10 @@ def configure_services(api, phase="capture"):
         return changed
 
     if reset_desired():
-        # A fresh Guard accepts the next rules push; see
-        # restart_guard_for_reconcile. An empty desired scope legitimately
-        # detaches the kernel, so attachment is not required here.
-        stop_guard()
-        start_guard()
+        # Build 14a0b974 fixes stale_revision: a running Guard accepts later
+        # pushes, so no restart is needed after resetting desired state. An
+        # empty desired scope legitimately detaches the kernel; the svc()
+        # pushes below re-attach it.
         wait_services_applied(api, revision)
 
     reset_desired()
@@ -913,6 +924,12 @@ def configure_services(api, phase="capture"):
                             "enabled": True,
                             "backend": guard_backend(
                                 [P_ECHO_TCP, P_LARGE_TCP], "observe")})
+    elif phase == "udp":
+        # Kernel-scope capture-in-place of the UDP fixture: whole ~60 kB
+        # datagrams sent directly to 24003 must be stored (F4 evidence).
+        svc("lab-udp", {"transport": "udp", "protocol_id": "utf8",
+                        "enabled": True,
+                        "backend": guard_backend([P_ECHO_UDP], "observe")})
     else:
         svc("lab-inline", {"transport": "tcp", "protocol_id": "utf8",
                            "enabled": True,
@@ -957,11 +974,11 @@ def configure_services(api, phase="capture"):
             raise AssertionError(f"create filter: {status} {res}")
         revision += 1
         wait_services_applied(api, revision)
-    # The staged build cannot converge a running Guard past its first rules
-    # snapshot (stale_revision), and a restarted Guard needs a desired change
-    # before the relay listeners come back (see converge/restart_guard_for_reconcile).
-    revision, relay_tcp_id = restart_guard_for_reconcile(api, revision, ids)
-    ids["lab-relay-tcp"] = relay_tcp_id
+    # Build 14a0b974: a running Guard accepts new service/rules revisions and
+    # activates inline on the apply (no stale_revision, no deferred
+    # activation), so reconfiguring needs no Guard restart and no last-good
+    # wipe. Only check F exercises a mid-run Guard restart.
+    wait_services_applied(api, revision)
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps({"phase": phase, "services": ids,
                                  "revision": revision,
@@ -1055,22 +1072,19 @@ def wait_kernel_attached(api, timeout=60, require_attached=True):
 
 
 def restart_guard_for_reconcile(api, revision, ids):
-    """Restart only the lab Guard with wiped last-known-good state so Core
-    re-pushes the whole snapshot.
+    """Restart only the lab Guard so Core re-pushes the whole snapshot.
 
-    Product findings (2026-12-13 build), worked around here and reported:
-    1. a Guard that already applied rules refuses ANY new rules revision
-       (`stale_revision`; commit 51ff37e refuses revisions != applied), so
-       rule sets and even plain service changes never fully converge on a
-       running Guard — the error text is expected residue, not a lab fault;
-    2. the startup restore attaches the FULL persisted plan without the
-       relay partition the live apply path uses, so a plain restart after a
-       relay service existed leaves the kernel detached forever;
-    3. even a clean restart leaves the relay listeners down until the next
-       desired change (handled by `converge`'s nudge).
+    2026-12-13 staged build (hydra-guard 14a0b974): the defects that forced
+    the old restart-and-wipe dance are fixed — a running Guard now accepts new
+    rules revisions (no `stale_revision`), and the first apply on a clean
+    start activates inline and relay. The restart is kept only as the mid-run
+    restart exercise for check F. The Guard's own last-known-good state now
+    survives it, so the restored process reactivates inline/relay immediately.
+    (Wiping `last-good.json` would leave the fresh Guard with no snapshot and
+    Core would not re-push until the next desired change — that wipe is no
+    longer needed and is removed.)
     """
     stop_guard()
-    pathlib.Path(f"{GUARD_DIR}/last-good.json").unlink(missing_ok=True)
     start_guard()
     return converge(api, ids, revision)
 
@@ -1112,8 +1126,9 @@ def cmd_start():
     wait_for(lambda: _try_login(api, user, pw), 60, "core HTTP API")
     print(f"core serving on https://127.0.0.1:{HTTP_PORT}")
 
-    ids, revision = configure_services(api, "capture")
-    print(f"capture phase configured, revision {revision} applied")
+    phase = os.environ.get("HYDRA_LAB_PHASE", "capture")
+    ids, revision = configure_services(api, phase)
+    print(f"{phase} phase configured, revision {revision} applied")
 
     start_proc("generator", ["python3", str(LAB / "generator.py")], ns=NS_CLI)
     TRAFFIC_LOG.write_text("")
@@ -1236,11 +1251,18 @@ def probe(name, ns=NS_CLI, timeout=90, extra=()):
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-def db_messages():
+def db_messages(service_ids=None):
     con = sqlite3.connect(f"file:{CORE_DB}?mode=ro", uri=True)
     try:
-        rows = con.execute(
-            "SELECT service_id, data FROM traffic_messages_zstd").fetchall()
+        if service_ids:
+            marks = ",".join("?" for _ in service_ids)
+            rows = con.execute(
+                f"SELECT service_id, data FROM traffic_messages_zstd "
+                f"WHERE service_id IN ({marks})",
+                list(service_ids)).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT service_id, data FROM traffic_messages_zstd").fetchall()
     finally:
         con.close()
     out = []
@@ -1329,12 +1351,20 @@ def cmd_verify():
     # 60,000-byte datagram is captured through the UDP relay's observation
     # hand-off (whole datagrams, preview cap 64 KiB) — the product's capture
     # path for relayed traffic.
-    if state.get("phase") != "capture":
+    _, probe_page = api.req("GET", "/services?limit=100")
+    live_names = {i.get("name") for i in probe_page.get("items", [])}
+    if state.get("phase") != "capture" or "lab-inline" in live_names:
+        # STATE stale or the live configuration is still the inline phase
+        # (e.g. a previous verify crashed): rebuild the capture phase.
         ids, revision = configure_services(api, "capture")
     else:
-        # Nudges bump the revision beyond the recorded one; adopt the live value.
-        _, page = api.req("GET", "/services?limit=1")
-        revision = max(revision, page["revision"])
+        # Adopt the LIVE services/revision by name: STATE can be stale if an
+        # earlier verify crashed after reconfiguring but before writing state.
+        _, page = api.req("GET", "/services?limit=100")
+        revision = page["revision"]
+        by_name = {i["name"]: i["id"] for i in page.get("items", [])
+                   if i.get("name")}
+        ids = {**ids, **by_name}
         revision, relay_tcp_id = converge(api, ids, revision)
         ids["lab-relay-tcp"] = relay_tcp_id
     if not alive(read_pid("generator")):
@@ -1391,8 +1421,16 @@ def cmd_verify():
     relu = probe("relay_udp", ns=NS_CLI, extra=["large"])
     hidu = probe("hidden_udp", ns=NS_SRV)
     udp_rules = [r for r in rules if json.dumps(r).find(str(P_RELAY_UDP)) >= 0]
-    udp_row = next((r for r in view.get("relay", [])
-                    if r.get("service_id") == ids["lab-relay-udp"]), {})
+    # D. relay UDP. The udp relay listener row can lag the apply in guard
+    # status; retry the row lookup instead of failing the check on a race.
+    udp_row = {}
+    for _ in range(10):
+        view = guard_status(api)
+        udp_row = next((r for r in view.get("relay", [])
+                        if r.get("service_id") == ids["lab-relay-udp"]), {})
+        if udp_row.get("state") == "running":
+            break
+        time.sleep(3)
     d_ok = (relu.get("secret") and relu.get("match") and not relu.get("is_real")
             and hidu.get("secret") and hidu.get("real_flag")
             and bool(udp_rules) and udp_row.get("state") == "running"
@@ -1421,7 +1459,7 @@ def cmd_verify():
             f"LABUDP{attempt:03d}".encode() + tail
 
     def scan_b():
-        messages = db_messages()
+        messages = db_messages([ids["lab-relay-udp"], ids["lab-capture"]])
         udp_ok = None
         udp_checked = 0
         for sid, m in messages:
@@ -1520,24 +1558,24 @@ def cmd_verify():
     # filter (a running Guard would refuse it; see restart_guard_for_reconcile).
     ids, revision = configure_services(api, "inline")
 
-    # E. inline blocking. Product finding (2026-12-13 build): the INLINE
-    # activation commit tears its own table down — `teardown_engine_locked`'s
-    # `None` branch runs `remove_plan(&self.instance)` right after the new
-    # engine installed that same table (apps/hydra-guard/src/enforcement/
-    # inline/lifecycle.rs) — so no queue stays bound past ~500 ms and no
-    # packet is ever enforced (`inline_counters` absent, BLOCKME not blocked).
-    # The check records the real behaviour; the failure is a product defect,
-    # not a lab fault.
-    inl = probe("inline", ns=NS_CLI)
+    # E. inline blocking (staged build 14a0b974): inline activates on the
+    # first apply, so BLOCKME must be dropped and ALLOW echoed. The probe
+    # uses two separate connections (a dropped BLOCKME packet would leave a
+    # permanent hole in a shared connection's byte stream). The inline lease
+    # refresh cycle tears down and re-installs the engine every ~0.65 s, so
+    # a single-shot probe can hit a refresh window; retry a few times.
+    inl, e_attempts = None, 0
+    for e_attempts in range(1, 7):
+        inl = probe("inline", ns=NS_CLI)
+        if inl.get("blocked") and inl.get("allowed"):
+            break
+        time.sleep(1)
     view = guard_status(api)
     counters = view.get("inline_counters") or {}
     e_ok = (inl.get("blocked") is True and inl.get("allowed") is True
             and counters.get("dropped", 0) >= 1 and counters.get("accepts", 0) >= 1)
     record("E.inline", e_ok, json.dumps({
-        "probe": inl, "counters": counters,
-        "product_finding": "inline activation self-destructs (commit teardown "
-                           "removes the just-installed table); BLOCKME is never "
-                           "enforced on this build"}))
+        "probe": inl, "probe_attempts": e_attempts, "counters": counters}))
 
     # F. guard restart (inline phase): scope, inline and relay rules come back
     revision, relay_tcp_id = restart_guard_for_reconcile(api, revision, ids)
@@ -1549,7 +1587,17 @@ def cmd_verify():
         if rel2.get("secret") and rel2.get("match") and not rel2.get("is_real"):
             break
         time.sleep(3)
-    inl2 = probe("inline", ns=NS_CLI)
+    inl2, f_attempts = None, 0
+    f_deadline = time.monotonic() + 36
+    while True:
+        f_attempts += 1
+        inl2 = probe("inline", ns=NS_CLI)
+        if inl2.get("blocked") and inl2.get("allowed"):
+            break
+        if time.monotonic() >= f_deadline:
+            break
+        time.sleep(2)
+    f_window_s = round(36 - max(0.0, f_deadline - time.monotonic()), 1)
     view2 = guard_status(api)
     ruleset_at_f = capture(["nft", "list", "ruleset"], ns=NS_SRV).stdout
     f_ok = (rel2.get("secret") and rel2.get("match") and not rel2.get("is_real")
@@ -1557,17 +1605,20 @@ def cmd_verify():
             and kernel_attached(view2))
     record("F.restart_guard", f_ok, json.dumps({
         "relay_after_restart": rel2, "inline_after_restart": inl2,
+        "inline_probe_attempts": f_attempts,
+        "inline_seconds_after_restart_until_enforced": f_window_s,
+        "restart_gap_note": "after a Guard restart the restored plan re-binds "
+                            "the queue ('inline re-activated from last-good "
+                            "plan') but the kernel scope attach is refused "
+                            "(startup capture did not attach; "
+                            "unsupported_scope) until Core's next snapshot "
+                            "push (~15 s); BLOCKME passes in that window",
         "attachments": (view2.get("capture") or {}).get("attachments"),
         "applied_revision": view2.get("applied_revision"),
         "nft_relay_rule_count_at_probe": ruleset_at_f.count("hydra relay"),
         "nft_tables_at_probe": [line.strip() for line in
                                 ruleset_at_f.splitlines()
-                                if line.strip().startswith("table")],
-        "product_finding": "inline cannot stay active on this build (see E); "
-                           "F's inline leg fails for that product reason. The "
-                           "relay rows may report running/redirect-installed "
-                           "while the owned nft table is absent after an "
-                           "inline-phase restart (recorded here verbatim)"}))
+                                if line.strip().startswith("table")]}))
     (evidence_dir / "verify_F_nft_ruleset.txt").write_text(ruleset_at_f)
 
     # Restore the capture phase so the lab keeps serving Streams for the

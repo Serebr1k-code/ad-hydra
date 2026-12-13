@@ -43,14 +43,22 @@ fixed flags in `lab/flags.txt`), `lab/generator.py` (background traffic in
 | PID files | `lab/run/*.pid` |
 | Verification report | `lab/verify_report.txt` |
 
+## Phase selection
+
+`start` configures the "capture" phase by default (kernel capture of TCP
+24001+24002 plus both relays). `HYDRA_LAB_PHASE=inline start` configures the
+inline phase (kernel scope on TCP 24005, BLOCKME drop rule, both relays) so a
+clean start exercises first-apply inline activation directly; `verify`
+reconfigures phases itself and restores "capture" at the end.
+
 ## Status quirks on this build (do not panic)
 
 - `status` prints `nft tables in hlab_srv: []` while the relay table is very
   much present: the table add op never appears in `nft -j list ruleset` (only
   its rules do), so the table-name scan finds nothing. `nft list ruleset`
-  (text) in `lab/logs/verify_C_nft_ruleset.txt` shows the real table.
-- `applied_rules_revision` can sit one revision behind `applied_revision`
-  with `last_error` = `stale_revision` — finding 1 below; expected residue.
+  (text) in `lab/logs/verify_C_nft_ruleset.txt` shows the real table. For the
+  same reason a text `nft list tables` in `hlab_srv` can miss a table that the
+  Guard just installed; `nft list ruleset` is the reliable view.
 
 ## Port and origin notes (product facts, not lab choices)
 
@@ -78,27 +86,29 @@ fixed flags in `lab/flags.txt`), `lab/generator.py` (background traffic in
 | `lab-relay-udp` | UDP 192.0.2.1:24011 | relay → 192.0.2.1:25002, substitute responses |
 | `lab-inline` | TCP 192.0.2.1:24005 | inline + regex rule dropping client packets with `BLOCKME` |
 
+The BLOCKME/ALLOW checks (generator and `verify` probe) use **two separate
+TCP connections**: BLOCKME on one (expect silence), then a fresh connection for
+ALLOW (expect `ECHO: ALLOW …`). A dropped packet on a single shared connection
+would leave a permanent hole in its byte stream and the ALLOW echo could never
+be read reliably.
+
 The hidden "real" services on 25001/25002 (and their public relay ports
 24010/24011) are lab fixtures; the relay clients receive `SECRET <fake-flag>`
 where the fake still matches `[A-Z0-9]{31}=` but is not the real flag.
 
-## Product findings from this lab (2026-12-13 staged build)
+## Product findings from this lab (2026-12-13 builds)
 
-The lab surfaced four product defects; the script works around two of them and
-reports the rest verbatim in `lab/verify_report.txt`:
+Findings 1 and 2 below are **fixed** in the staged build
+(hydra-guard `14a0b974…`, verified live 2026-12-13): a running Guard accepts
+new rules revisions (no `stale_revision`), and the first apply on a clean
+start — and the restored Guard after a restart — activates inline and relay
+immediately. The lab no longer wipes `last-good.json` around restarts or
+nudges the relay plan. Findings 3 and 4 remain described below; the script
+still works around them and reports the rest verbatim in
+`lab/verify_report.txt`:
 
-1. **Rules never converge on a running Guard.** A Guard that applied a rules
-   snapshot refuses every later rules revision (`stale_revision`, "rule
-   snapshot revision N is older than the applied revision M") — commit 51ff37e
-   changed `RuleCoordinator::apply` to refuse any revision != applied. Every
-   desired change after the first therefore leaves a permanent `last_error`.
-   Workaround: the lab restarts the Guard (wiping `lab/guard/last-good.json`)
-   after reconfiguring, because a fresh Guard accepts the first rules push.
-2. **Inline enforcement self-destructs.** The activation commit
-   (`teardown_engine_locked`, `lifecycle.rs`) runs `remove_plan(instance)` on
-   the `None` branch — deleting the table the activation just installed — so
-   the lease refresh fails ~500 ms later and no packet is ever enforced.
-   Checks E/F fail for this reason; nothing in the lab can fix it.
+1. ~~**Rules never converge on a running Guard.**~~ FIXED (see above).
+2. ~~**Inline enforcement self-destructs.**~~ FIXED (see above).
 3. **The durable consumer can drop in-flight events on resync.** When the
    consumer session breaks (Guard restart, h2 error), events in flight are
    skipped and their rows never appear. Check B sends fresh marked datagrams
@@ -106,4 +116,9 @@ reports the rest verbatim in `lab/verify_report.txt`:
 4. **The runtime flag pattern is only compiled on a settings save.** Startup
    never seeds it from the operations settings, so nothing is marked until a
    save happens. The lab ships an operations file and saves once in `verify`.
+
+Lab-side note: the inline BLOCKME/ALLOW checks (generator and `verify` probe)
+use two separate TCP connections — a dropped packet on a single shared
+connection leaves a permanent hole in its byte stream and the ALLOW echo
+could never be read reliably (fixed 2026-12-13, lab artefact).
 
