@@ -896,7 +896,9 @@ async fn search_frame_flow_scope_and_messages_frame_flags() {
     assert_eq!(items.len(), 3, "only the scoped flow's messages: {page}");
     assert!(items.iter().all(|v| v["flow_id"] == "flow-a"));
     assert!(
-        items.iter().all(|v| v["stream_sequence"].as_i64().is_some()),
+        items
+            .iter()
+            .all(|v| v["stream_sequence"].as_i64().is_some()),
         "message hits carry stream_sequence: {page}"
     );
 

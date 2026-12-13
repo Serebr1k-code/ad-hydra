@@ -1083,7 +1083,10 @@ async fn flow_scoped_search_excludes_other_flow_reports_stream_sequence_and_page
         .await
         .unwrap();
     assert_eq!(ids(&flow_scope), vec!["flow-b"]);
-    assert_eq!(flow_scope.items[0]["stream_sequence"], serde_json::Value::Null);
+    assert_eq!(
+        flow_scope.items[0]["stream_sequence"],
+        serde_json::Value::Null
+    );
 
     // Paging in reverse: one hit per request walks the scoped flow newest→oldest.
     let mut page = t
