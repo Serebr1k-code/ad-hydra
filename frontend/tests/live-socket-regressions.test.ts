@@ -101,6 +101,35 @@ afterAll(() => {
   }
 })
 
+test('history paging direction and visibility survive tab suspension and reconnect', async () => {
+  const { live } = await connect()
+  socket().serverOpen()
+  socket().serverSend(ready)
+  live.select('a')
+  live.pause()
+  live.messages('a', 603, 25, { newest_first: true, include_blocked: true })
+  live.resume()
+  const expected = { flow_id: 'a', after: 603, limit: 25, newest_first: true, include_blocked: true }
+  expect(socket().framesOfType('messages').at(-1)).toMatchObject(expected)
+  socket().serverClose(1013, 'slow consumer')
+  clock.advance(1000)
+  socket().serverOpen()
+  socket().serverSend(ready)
+  expect(socket().framesOfType('messages').at(-1)).toMatchObject(expected)
+  live.close()
+})
+
+test('superseded search errors do not replace the new query results', async () => {
+  const { live, frames } = await connect()
+  socket().serverOpen()
+  socket().serverSend(ready)
+  const old = live.search({ q: 'one' })
+  live.search({ q: 'two', flow_id: 'f', scope: 'messages' })
+  socket().serverSend({ type: 'error', request_id: old, code: 'invalid_query' })
+  expect(frames.filter(frame => frame.type === 'error')).toHaveLength(0)
+  live.close()
+})
+
 test('resuming after a reconnect that happened while paused replays the query and selection, then sends the real resume frame', async () => {
   const { live, frames } = await connect()
   const first = socket()

@@ -34,6 +34,7 @@ export type SearchMode = 'text' | 'regex' | 'hex'
 
 export interface SearchQuery {
   q: string
+  flow_id?: string
   mode?: SearchMode
   scope?: SearchScope
   service_id?: string | null
@@ -48,6 +49,7 @@ export interface SearchItem {
   kind: string
   flow_id: string
   message_id?: string
+  stream_sequence?: number
   service_id: string
   occurred_ms: number
   direction?: number
@@ -88,7 +90,17 @@ export interface WorkspaceStreamSource {
   messageCursor?: number | null
   onMore?: () => void
   onRefresh?: () => void
+  older?: boolean
+  newer?: boolean
+  following?: boolean
+  focusHit?: SearchItem
+  historyNotice?: string
+  onMove?: (direction: 'older' | 'newer' | 'first' | 'latest') => void
+  onFind?: () => void
 }
+
+type MessageOptions = { newest_first?: boolean; include_blocked?: boolean }
+type MessageRequest = { flowId: string; after?: number; limit: number; options?: MessageOptions }
 
 export interface ReadyFrame { type: 'ready'; protocol?: number; connection_id?: string; actor?: string; expires_in_ms?: number; server_time_ms?: number }
 export interface SnapshotFrame { type: 'snapshot'; request_id?: string; generation?: number; items: Array<Record<string, unknown>>; next_cursor?: number | null; query?: LiveQuery }
@@ -121,7 +133,7 @@ export interface LiveSocket {
   subscribe(query?: LiveQuery): void
   page(after: number, limit?: number): void
   select(flowId: string | null): void
-  messages(flowId: string, after?: number, limit?: number): void
+  messages(flowId: string, after?: number, limit?: number, options?: MessageOptions): void
   search(query: SearchQuery): string
   resync(): void
   pause(): void
@@ -282,9 +294,9 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   let needsSelect = false
   let needsDeselect = false
   let subscribed = false
-  let pendingMessages: { flowId: string; after?: number; limit: number; requestId: string } | null = null
+  let pendingMessages: (MessageRequest & { requestId: string }) | null = null
   /** Last conversation request, re-issued exactly once when a fresh connection becomes ready (V8/R41). */
-  let lastMessages: { flowId: string; after?: number; limit: number } | null = null
+  let lastMessages: MessageRequest | null = null
   /** The last search request; a retryable `search_busy` re-sends it verbatim. */
   let lastSearch: SearchQuery | null = null
   /** Automatic `search_busy` retries used by the current search chain. */
@@ -326,7 +338,13 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
    * reconnect/retry path handles it — and its request id is expired so a late
    * answer can never be applied to a superseded or hung request.
    */
+  function expire(id: string) {
+    expired.add(id)
+    if (expired.size > 256) expired.delete(expired.values().next().value!)
+  }
+
   function armRequestTimeout(kind: string, requestId: string, ms: number): void {
+    for (const [id, active] of timerKinds) if (active === kind) expire(id)
     clearRequestTimer(kind)
     requestTimers.set(
       kind,
@@ -336,7 +354,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
           if (mapped === kind) timerKinds.delete(requestId)
         }
         if (latest.get(kind) === requestId) latest.delete(kind)
-        expired.add(requestId)
+        expire(requestId)
         opts.onFrame({
           type: 'error',
           request_id: requestId,
@@ -394,7 +412,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     pendingMessages = null
     latest.set('messages_page', pending.requestId)
     armRequestTimeout('messages_page', pending.requestId, MESSAGES_TIMEOUT_MS)
-    send({ type: 'messages', request_id: pending.requestId, flow_id: pending.flowId, after: pending.after ?? null, limit: pending.limit })
+    send({ type: 'messages', request_id: pending.requestId, flow_id: pending.flowId, after: pending.after ?? null, limit: pending.limit, ...pending.options })
     return true
   }
 
@@ -404,7 +422,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     const request_id = newRequestId()
     latest.set('messages_page', request_id)
     armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
-    send({ type: 'messages', request_id, flow_id: lastMessages.flowId, after: lastMessages.after ?? null, limit: lastMessages.limit })
+    send({ type: 'messages', request_id, flow_id: lastMessages.flowId, after: lastMessages.after ?? null, limit: lastMessages.limit, ...lastMessages.options })
   }
 
   function scheduleReauth(): void {
@@ -608,7 +626,11 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     page(after, limit = 100) { const request_id = newRequestId(); latest.set('flows_page', request_id); send({ type: 'page', request_id, after, limit }) },
     select(flowId) {
       selected = flowId ? { id: flowId } : null
-      if (!flowId) lastMessages = null
+      if (lastMessages?.flowId !== flowId) {
+        lastMessages = null
+        pendingMessages = null
+        clearRequestTimer('messages_page')
+      }
       if (paused) {
         needsSelect = flowId !== null
         needsDeselect = flowId === null
@@ -618,12 +640,12 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       needsDeselect = false
       sendSelectFrame(flowId)
     },
-    messages(flowId, after, limit = 100) {
+    messages(flowId, after, limit = 100, options) {
       const request_id = newRequestId(); latest.set('messages_page', request_id)
-      lastMessages = { flowId, after, limit }
-      if (paused) { pendingMessages = { flowId, after, limit, requestId: request_id }; return }
+      lastMessages = { flowId, after, limit, options }
+      if (paused) { pendingMessages = { ...lastMessages, requestId: request_id }; return }
       armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
-      send({ type: 'messages', request_id, flow_id: flowId, after: after ?? null, limit })
+      send({ type: 'messages', request_id, flow_id: flowId, after: after ?? null, limit, ...options })
     },
     search(value) {
       // A new user search cancels any pending busy retry and starts with a
