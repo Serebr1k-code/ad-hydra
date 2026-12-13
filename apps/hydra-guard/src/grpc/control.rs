@@ -5,7 +5,7 @@
 //! handler fabricates an applied revision or a connected backend.
 
 use super::Rpc;
-use super::snapshot::{Rejection, validate_request};
+use super::snapshot::{Rejection, services_fingerprint, validate_request};
 use crate::capture::KernelCounters;
 use crate::capture::mirroring::stats::MirrorHealth;
 use crate::capture::task::LiveSnapshot;
@@ -244,6 +244,39 @@ impl GuardControl for Rpc {
                 )));
             }
         };
+        // O1 idempotency: a snapshot re-sent at the applied revision is compared
+        // by canonical content. Identical content is a no-op for the kernel
+        // scope, INLINE and relay (only a flag-pattern change still takes
+        // effect, without cycling the inline engine); different content under
+        // the applied revision is a typed `revision_conflict`, never a silent
+        // re-apply or teardown. A newer revision falls through and applies as
+        // today.
+        if snapshot.revision != 0 && snapshot.revision == self.state.applied_services_revision() {
+            match services_fingerprint(&validated.plan) {
+                Ok(fingerprint)
+                    if self.state.applied_services_fingerprint().as_deref()
+                        == Some(fingerprint.as_slice()) =>
+                {
+                    return Ok(self
+                        .reapply_identical_snapshot(&snapshot, &validated.plan, validated.revision)
+                        .await);
+                }
+                Ok(_) if self.state.applied_services_fingerprint().is_some() => {
+                    return Ok(Response::new(ApplyResult {
+                        applied_revision: self.state.applied_services_revision(),
+                        applied: false,
+                        error_code: "revision_conflict".into(),
+                        error_message:
+                            "service snapshot revision is already applied with different services"
+                                .into(),
+                        applied_at: Some(super::now()),
+                    }));
+                }
+                // No recorded fingerprint (applied before this change): fall
+                // through and apply as before rather than guessing identity.
+                _ => {}
+            }
+        }
         // Relay plan (DECISIONS065): services carrying a relay destination are
         // served by the relay listeners, not by the kernel capture scope. The
         // flag pattern arrives on every snapshot and is also updatable at an
@@ -382,6 +415,23 @@ impl GuardControl for Rpc {
                         &message,
                     )));
                 }
+            }
+        }
+        // The applied content is recorded so a later identical re-apply of
+        // this revision is recognised as idempotent (O1). A canonicalisation
+        // failure must never silently enable a later teardown: the fingerprint
+        // is cleared and the next same-revision apply falls through to a full
+        // apply.
+        match services_fingerprint(&validated.plan) {
+            Ok(fingerprint) => self
+                .state
+                .set_applied_services_fingerprint(Some(fingerprint)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the applied services content could not be fingerprinted"
+                );
+                self.state.set_applied_services_fingerprint(None);
             }
         }
         Ok(Response::new(ApplyResult {
@@ -643,6 +693,61 @@ fn inline_activation_failure(
         error_code: code.into(),
         error_message: message.to_owned(),
         applied_at: Some(super::now()),
+    }
+}
+
+impl Rpc {
+    /// An `ApplyServiceSnapshotRequest` whose revision equals the applied one
+    /// and whose canonical services/relay/framing content is identical. The
+    /// kernel scope, INLINE and relay are NOT torn down or re-bound; only a
+    /// changed flag pattern still takes effect, through the relay's diff apply
+    /// (kept listeners keep running) and without touching INLINE.
+    async fn reapply_identical_snapshot(
+        &self,
+        snapshot: &v1::ApplyServiceSnapshotRequest,
+        plan: &crate::config::scope::ScopePlan,
+        revision: u64,
+    ) -> Response<ApplyResult> {
+        let applied_pattern = self.state.relay().1;
+        let pattern = Some(snapshot.flag_pattern.as_str()).filter(|p| !p.is_empty());
+        if pattern != Some(applied_pattern.as_str())
+            && let Some(relay) = self.relay.as_ref()
+        {
+            tracing::info!(
+                revision,
+                "flag pattern changed at an unchanged services revision; updating the relay \
+                 substitution without touching the applied scope or INLINE"
+            );
+            let (_kernel_plan, relay_plan) = crate::relay::RelaySpec::partition(
+                plan,
+                relay.ports(),
+                &std::collections::BTreeMap::new(),
+            );
+            if let Err(error) = relay.apply(relay_plan, pattern, revision).await {
+                // The substitution update failed; the applied services plan is
+                // untouched and stays live. Report it honestly without
+                // resetting the applied revision (nothing was torn down).
+                let message = crate::state::runtime::bounded_error_text(
+                    error.to_string(),
+                    MAX_APPLY_ERROR_BYTES,
+                );
+                self.state.set_error(Some(message.clone()));
+                return Response::new(ApplyResult {
+                    applied_revision: self.state.applied_services_revision(),
+                    applied: false,
+                    error_code: error.code.into(),
+                    error_message: message,
+                    applied_at: Some(super::now()),
+                });
+            }
+        }
+        Response::new(ApplyResult {
+            applied_revision: revision,
+            applied: true,
+            error_code: String::new(),
+            error_message: String::new(),
+            applied_at: Some(super::now()),
+        })
     }
 }
 

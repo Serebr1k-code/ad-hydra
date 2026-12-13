@@ -54,6 +54,11 @@ pub struct State {
     /// pattern it substitutes with. Recorded on a successful relay apply so the
     /// last-known-good file restores the listeners on restart.
     relay: Mutex<(Vec<RelaySpec>, String)>,
+    /// Exact canonical content of the applied services snapshot (services,
+    /// relay and framing). Recorded on a fully successful apply so an
+    /// identical re-apply of the applied revision is recognised as idempotent
+    /// and a different snapshot reusing the revision is a typed conflict.
+    applied_services_fingerprint: Mutex<Option<Vec<u8>>>,
 }
 
 impl State {
@@ -70,6 +75,7 @@ impl State {
             plan: Mutex::new(None),
             last_error: Mutex::new(None),
             relay: Mutex::new((Vec::new(), String::new())),
+            applied_services_fingerprint: Mutex::new(None),
         }
     }
 
@@ -126,6 +132,23 @@ impl State {
             .store(revision, Ordering::Release);
     }
 
+    /// Record the canonical content fingerprint of the applied services
+    /// snapshot (`None` clears it — nothing is applied).
+    pub fn set_applied_services_fingerprint(&self, fingerprint: Option<Vec<u8>>) {
+        *self
+            .applied_services_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fingerprint;
+    }
+
+    /// The canonical content fingerprint of the applied services snapshot.
+    pub fn applied_services_fingerprint(&self) -> Option<Vec<u8>> {
+        self.applied_services_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn set_plan(&self, plan: Option<ScopePlan>) {
         *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
     }
@@ -147,23 +170,39 @@ impl State {
     /// The full applied plan: kernel capture services plus relay services
     /// reconstructed from the relay specs. Relay-only plans have no kernel
     /// scope, so the relay specs are the only record of those services.
+    ///
+    /// Relay specs are one per service port; the reconstruction groups them
+    /// back into one service per service id with the sorted port set, exactly
+    /// the shape `validate_scope` produced (so a restart round-trips the same
+    /// plan the snapshot carried, which the applied-content fingerprint
+    /// compares).
     fn full_plan(&self) -> ScopePlan {
         let mut plan = self.plan().unwrap_or_default();
         let (relay_specs, _) = self.relay();
+        let mut relay_ports: std::collections::BTreeMap<&str, Vec<u16>> =
+            std::collections::BTreeMap::new();
         for spec in &relay_specs {
-            if plan
-                .services
+            relay_ports
+                .entry(spec.service_id.as_str())
+                .or_default()
+                .push(spec.listen.port());
+        }
+        for (service_id, ports) in relay_ports {
+            let mut ports = ports;
+            ports.sort_unstable();
+            ports.dedup();
+            let Some(spec) = relay_specs
                 .iter()
-                .any(|service| service.service_id == spec.service_id)
-            {
+                .find(|spec| spec.service_id == service_id)
+            else {
                 continue;
-            }
+            };
             plan.services.push(crate::config::scope::ScopeService {
                 service_id: spec.service_id.clone(),
                 transport: spec.transport,
                 interface: spec.interface.clone(),
                 local_address: spec.listen.ip(),
-                ports: vec![spec.listen.port()],
+                ports,
                 inspection_mode: hydra_domain::InspectionMode::Observe,
                 on_unavailable: hydra_domain::UnavailablePolicy::Allow,
                 decoder: None,

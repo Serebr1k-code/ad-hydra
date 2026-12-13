@@ -141,6 +141,80 @@ pub fn single_attach(
     })
 }
 
+/// Canonical content fingerprint of an applied services plan (services, relay
+/// and framing). It distinguishes an idempotent re-apply of the applied
+/// revision from a different snapshot reusing that revision (the rule
+/// snapshot's `revision_conflict` behaviour, applied to services).
+///
+/// Services are sorted by id and ports normalised so order never matters.
+/// Relay services are normalised to the shape the last-known-good restore
+/// reconstructs them with (`validate_scope` already fixes their mode to
+/// observe; the fail policy is not part of relay enforcement) so the
+/// fingerprint is identical across a restart.
+pub fn services_fingerprint(plan: &ScopePlan) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct FingerprintRelay {
+        host: String,
+        port: u16,
+        substitute: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct FingerprintService {
+        service_id: String,
+        transport: String,
+        interface: String,
+        local_address: String,
+        ports: Vec<u16>,
+        inspection_mode: String,
+        on_unavailable: String,
+        decoder: Option<hydra_domain::DecoderSpec>,
+        relay: Option<FingerprintRelay>,
+    }
+    let mut services: Vec<FingerprintService> = plan
+        .services
+        .iter()
+        .map(|service| {
+            let relay = service.relay.as_ref().map(|relay| FingerprintRelay {
+                host: relay.host.clone(),
+                port: relay.port,
+                substitute: match relay.substitute {
+                    hydra_domain::RelaySubstitution::None => "none",
+                    hydra_domain::RelaySubstitution::Responses => "responses",
+                    hydra_domain::RelaySubstitution::Both => "both",
+                },
+            });
+            let mut ports = service.ports.clone();
+            ports.sort_unstable();
+            ports.dedup();
+            FingerprintService {
+                service_id: service.service_id.clone(),
+                transport: service.transport.as_str().into(),
+                interface: service.interface.clone(),
+                local_address: service.local_address.to_string(),
+                ports,
+                inspection_mode: if service.is_relay() {
+                    hydra_domain::InspectionMode::Observe.as_str().into()
+                } else {
+                    service.inspection_mode.as_str().into()
+                },
+                on_unavailable: if service.is_relay() {
+                    "allow".into()
+                } else {
+                    match service.on_unavailable {
+                        hydra_domain::UnavailablePolicy::Allow => "allow",
+                        hydra_domain::UnavailablePolicy::Deny => "deny",
+                    }
+                    .into()
+                },
+                decoder: service.decoder.clone(),
+                relay,
+            }
+        })
+        .collect();
+    services.sort_by(|a, b| a.service_id.cmp(&b.service_id));
+    serde_json::to_vec(&services).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1346,6 +1346,123 @@ async fn a_failed_inline_activation_reports_the_snapshot_as_not_applied() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Service-snapshot idempotency (lab defect O1): an identical snapshot
+// re-applied must be a no-op for kernel scope, INLINE and relay; a same-
+// revision snapshot with different content is a typed conflict; a flag-
+// pattern-only update at the same revision takes effect without cycling the
+// inline engine.
+// ---------------------------------------------------------------------------
+
+/// An identical snapshot re-applied is a no-op: no inline release/rebind and
+/// no relay churn, `applied: true` with the applied revision.
+#[tokio::test]
+async fn identical_snapshot_reapply_is_a_no_op() {
+    let (rpc, backend, _nft) = full_rpc(0, 0, 31300);
+    let first = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.applied, "the first apply must apply: {first:?}");
+    let events_before = backend.state.lock().unwrap().events.clone();
+    let plans_before = backend.state.lock().unwrap().installed_plans.len();
+    let second = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        second.applied,
+        "an identical re-apply replies applied: {second:?}"
+    );
+    assert_eq!(
+        second.applied_revision, 1,
+        "the applied revision is unchanged"
+    );
+    assert_eq!(
+        backend.state.lock().unwrap().events,
+        events_before,
+        "an identical re-apply must not release/rebind the inline queue"
+    );
+    assert_eq!(
+        backend.state.lock().unwrap().installed_plans.len(),
+        plans_before,
+        "an identical re-apply must not rebind the inline engine"
+    );
+    let rows = rpc.relay_rows().await;
+    assert!(
+        rows.iter().all(|row| row.state == "running"),
+        "the relay listeners keep running untouched, got {rows:?}"
+    );
+}
+
+/// A same-revision snapshot with different content is refused with the typed
+/// `revision_conflict` code (mirrors the rule-snapshot behaviour).
+#[tokio::test]
+async fn same_revision_with_different_content_is_rejected() {
+    let (rpc, _backend, _nft) = full_rpc(0, 0, 31400);
+    let first = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.applied, "the first apply must apply: {first:?}");
+    let mut changed = relay_service(1);
+    changed.services[0]
+        .backend
+        .as_mut()
+        .unwrap()
+        .guard
+        .as_mut()
+        .unwrap()
+        .local_addresses = vec!["10.213.77.2".into()];
+    let second = rpc
+        .apply_service_snapshot(tonic::Request::new(changed))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!second.applied, "different content must not re-apply");
+    assert_eq!(second.error_code, "revision_conflict", "{second:?}");
+    assert_eq!(second.applied_revision, 1);
+}
+
+/// A flag-pattern-only update at the same revision takes effect without
+/// cycling the inline engine.
+#[tokio::test]
+async fn flag_pattern_update_at_same_revision_applies_without_inline_churn() {
+    let (rpc, backend, _nft) = full_rpc(0, 0, 31500);
+    let first = rpc
+        .apply_service_snapshot(tonic::Request::new(relay_service(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.applied, "the first apply must apply: {first:?}");
+    let events_before = backend.state.lock().unwrap().events.clone();
+    let mut update = relay_service(1);
+    update.flag_pattern = "FLAG_[0-9]{4}".into();
+    let second = rpc
+        .apply_service_snapshot(tonic::Request::new(update))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(second.applied, "the pattern update must apply: {second:?}");
+    assert_eq!(second.applied_revision, 1);
+    assert_eq!(
+        backend.state.lock().unwrap().events,
+        events_before,
+        "a flag-pattern update must not cycle the inline engine"
+    );
+    assert_eq!(
+        rpc.relay
+            .as_ref()
+            .expect("relay manager attached")
+            .pattern_source()
+            .await,
+        "FLAG_[0-9]{4}",
+        "the new flag pattern must be live for the relay substitution"
+    );
+}
 /// A failed relay activation after the kernel scope applied behaves the same:
 /// the snapshot is not applied and the applied revision is restored.
 #[tokio::test]

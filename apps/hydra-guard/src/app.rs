@@ -24,7 +24,7 @@ use crate::capture::supervisor::{CaptureSupervisor, InterfaceResolver, KernelFac
 use crate::config::Config;
 use crate::enforcement::KernelBackend;
 use crate::grpc::Rpc;
-use crate::grpc::snapshot::{ValidatedSnapshot, validate_domain};
+use crate::grpc::snapshot::{ValidatedSnapshot, services_fingerprint, validate_domain};
 use crate::history::{HistoryConfig, HistoryStore};
 use crate::state::State;
 use crate::state::StateStore;
@@ -345,45 +345,6 @@ pub async fn build_with_kernel_factory(
 /// reports an empty rule revision) and until then packets fail open, counted
 /// as `unavailable_allow`.
 pub async fn restore_startup_plan(runtime: &Runtime) {
-    if let (Some(supervisor), Some(startup)) =
-        (runtime.supervisor.as_ref(), runtime.startup.clone())
-    {
-        match supervisor.apply(&startup).await {
-            Ok(report) => tracing::info!(
-                revision = report.revision,
-                started = report.started,
-                "guard capture started from startup snapshot"
-            ),
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code,
-                    detail = %error.message,
-                    "startup capture did not attach; Guard serves control only"
-                );
-                runtime.state.set_error(Some(error.to_string()));
-            }
-        }
-    }
-    // Re-activate INLINE from the same last-good plan. Without this the
-    // enforced queues would stay unbound until the next revision change.
-    if let (Some(inline), Some(startup)) = (runtime.rpc.inline.as_ref(), runtime.startup.clone()) {
-        let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
-        match inline.update(&scopes) {
-            Ok(facts) if facts.bound => {
-                tracing::info!(
-                    queue = facts.queue_num,
-                    services = scopes.len(),
-                    "inline re-activated from last-good plan"
-                )
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(
-                code = %error.code,
-                "inline startup activation failed"
-            ),
-        }
-    }
-
     // Stale owned relay tables from a crashed or renamed run are removed at
     // startup whether or not anything is about to be restored (DECISIONS067).
     if let Some(relay) = runtime.relay.as_ref()
@@ -392,18 +353,84 @@ pub async fn restore_startup_plan(runtime: &Runtime) {
         tracing::warn!(%error, "relay stale-table cleanup failed; continuing");
     }
 
-    // Restore the relay listeners from the same last-known-good plan (the
-    // relay plan is part of last-known-good configuration). A relay-only
-    // restore does not need the kernel supervisor.
-    if let (Some(relay), Some(startup)) = (runtime.relay.as_ref(), runtime.startup.clone()) {
-        let persisted_ports = runtime.persisted_relay_redirect_ports.clone();
-        let specs =
-            crate::relay::RelaySpec::from_plan(&startup.plan, relay.ports(), &persisted_ports);
-        if !specs.is_empty() {
+    let startup = runtime.startup.clone();
+    if let Some(startup) = startup.as_ref() {
+        // D1: the kernel scope must be built exactly like the live apply path
+        // (`grpc/control.rs::apply_service_snapshot`): relay services are
+        // served by the relay listeners and contribute NO kernel scope.
+        // Passing the full plan to the supervisor is refused with
+        // `unsupported_scope`, leaving inline unenforced until Core's next
+        // snapshot re-attached the scope (~15-21 s after every restart).
+        let ports = runtime
+            .relay
+            .as_ref()
+            .map_or_else(crate::relay::RedirectPorts::default, |relay| relay.ports());
+        let (kernel_plan, relay_specs) = crate::relay::RelaySpec::partition(
+            &startup.plan,
+            ports,
+            &runtime.persisted_relay_redirect_ports,
+        );
+        // The first stage failure, by typed code. Any failed stage means the
+        // services snapshot as a whole is NOT applied (D2).
+        let mut failure: Option<String> = None;
+        // Kernel capture scope first, from the partitioned plan.
+        if let Some(supervisor) = runtime.supervisor.as_ref() {
+            let kernel_snapshot = ValidatedSnapshot {
+                revision: startup.revision,
+                plan: kernel_plan,
+            };
+            match supervisor.apply(&kernel_snapshot).await {
+                Ok(report) => tracing::info!(
+                    revision = report.revision,
+                    started = report.started,
+                    "guard capture started from startup snapshot"
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code,
+                        detail = %error.message,
+                        "startup capture did not attach; Guard serves control only"
+                    );
+                    failure = Some(error.code.to_string());
+                }
+            }
+        }
+        // Re-activate INLINE from the same last-good plan. Without this the
+        // enforced queues would stay unbound until the next revision change.
+        if failure.is_none()
+            && let Some(inline) = runtime.rpc.inline.as_ref()
+        {
+            let scopes = crate::enforcement::inline::InlineScope::from_plan(&startup.plan.services);
+            match inline.update(&scopes) {
+                Ok(facts) if facts.bound => {
+                    tracing::info!(
+                        queue = facts.queue_num,
+                        services = scopes.len(),
+                        "inline re-activated from last-good plan"
+                    )
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        code = %error.code,
+                        "inline startup activation failed"
+                    );
+                    failure = Some(error.code.to_string());
+                }
+            }
+        }
+
+        // Restore the relay listeners from the same last-known-good plan (the
+        // relay plan is part of last-known-good configuration). A relay-only
+        // restore does not need the kernel supervisor.
+        if failure.is_none()
+            && let Some(relay) = runtime.relay.as_ref()
+            && !relay_specs.is_empty()
+        {
             let pattern = runtime.state.relay().1;
             match relay
                 .apply(
-                    specs,
+                    relay_specs,
                     Some(pattern.as_str()).filter(|p| !p.is_empty()),
                     startup.revision,
                 )
@@ -412,7 +439,39 @@ pub async fn restore_startup_plan(runtime: &Runtime) {
                 Ok(()) => tracing::info!("relay listeners restored from last-good plan"),
                 Err(error) => {
                     tracing::warn!(%error, "relay restore failed; Guard serves control only");
-                    runtime.state.set_error(Some(error.to_string()));
+                    failure = Some(error.code.to_string());
+                }
+            }
+        }
+
+        if let Some(code) = failure {
+            // D2: a failed startup activation must be reported as NOT applied.
+            // Core's reconcile retries only while the applied revision lags the
+            // desired one; leaving the persisted revision in place would make
+            // the Guard look current and the dead inline path would never be
+            // re-activated. The in-memory applied revision is reset (the
+            // last-known-good file stays intact so the next restart can try
+            // again), with a typed error surfaced in status. A later successful
+            // apply clears it as usual.
+            runtime.state.set_applied_services_revision(0);
+            runtime.state.set_applied_services_fingerprint(None);
+            runtime
+                .state
+                .set_error(Some(format!("startup_activation_failed: {code}")));
+        } else {
+            // The full plan is live: record its canonical content so an
+            // identical re-apply of this revision after the restart is
+            // recognised as idempotent (O1).
+            match services_fingerprint(&startup.plan) {
+                Ok(fingerprint) => runtime
+                    .state
+                    .set_applied_services_fingerprint(Some(fingerprint)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the restored services content could not be fingerprinted"
+                    );
+                    runtime.state.set_applied_services_fingerprint(None);
                 }
             }
         }
@@ -461,40 +520,6 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
     // Start capture from the startup snapshot. A failure is reported in status
     // and never faked as applied.
     restore_startup_plan(&runtime).await;
-
-    // Stale owned relay tables from a crashed or renamed run are removed at
-    // startup whether or not anything is about to be restored (DECISIONS067).
-    if let Some(relay) = runtime.relay.as_ref()
-        && let Err(error) = relay.cleanup_stale_tables().await
-    {
-        tracing::warn!(%error, "relay stale-table cleanup failed; continuing");
-    }
-
-    // Restore the relay listeners from the same last-known-good plan (the
-    // relay plan is part of last-known-good configuration). A relay-only
-    // restore does not need the kernel supervisor.
-    if let (Some(relay), Some(startup)) = (runtime.relay.as_ref(), runtime.startup.clone()) {
-        let persisted_ports = runtime.persisted_relay_redirect_ports.clone();
-        let specs =
-            crate::relay::RelaySpec::from_plan(&startup.plan, relay.ports(), &persisted_ports);
-        if !specs.is_empty() {
-            let pattern = runtime.state.relay().1;
-            match relay
-                .apply(
-                    specs,
-                    Some(pattern.as_str()).filter(|p| !p.is_empty()),
-                    startup.revision,
-                )
-                .await
-            {
-                Ok(()) => tracing::info!("relay listeners restored from last-good plan"),
-                Err(error) => {
-                    tracing::warn!(%error, "relay restore failed; Guard serves control only");
-                    runtime.state.set_error(Some(error.to_string()));
-                }
-            }
-        }
-    }
 
     // Control-path history eviction timer. It never runs on the packet path and
     // is cancelled with the process.
@@ -848,6 +873,330 @@ mod tests {
             "the startup restore must activate INLINE without any further change"
         );
         assert_eq!(runtime.state.applied_services_revision(), 4);
+        std::fs::remove_dir_all(directory).ok();
+        drop(real_lifecycle);
+    }
+
+    /// A relay nft fake without nft, for the startup-restore tests.
+    #[derive(Default)]
+    #[cfg(feature = "inline")]
+    struct FakeRelayNft;
+
+    #[cfg(feature = "inline")]
+    impl crate::relay::RelayNft for FakeRelayNft {
+        fn install(&self, _batch: &serde_json::Value) -> Result<(), crate::relay::RelayError> {
+            Ok(())
+        }
+        fn remove_table(&self, _instance: &str) -> Result<(), crate::relay::RelayError> {
+            Ok(())
+        }
+        fn owned_tables(&self) -> Result<Vec<String>, crate::relay::RelayError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The lab plan: one INLINE service on one interface plus one relay
+    /// service. The startup restore must build the kernel scope exactly like
+    /// the live apply path — relay services partitioned OUT — and activate
+    /// kernel scope, INLINE and relay from the same plan. Passing the full
+    /// plan to the kernel scope is refused (`unsupported_scope`), leaving a
+    /// 15-21 s inline enforcement gap after every restart (lab defect D1).
+    #[tokio::test]
+    #[cfg(feature = "inline")]
+    async fn startup_restore_with_a_relay_and_an_inline_service_attaches_the_kernel_scope() {
+        let directory = std::env::temp_dir().join(format!(
+            "hydra-guard-app-restore-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = Config {
+            instance_id: Some("instance-a".into()),
+            ..Config::default()
+        };
+        config.capture.enabled = true;
+        config.capture.spool_path = directory.join("spool");
+        config.state_file = directory.join("state.json");
+        config.inline.enabled = true;
+        let interface = std::fs::read_dir("/sys/class/net")
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .find(|name| name != "lo")
+            .expect("a non-loopback interface for the startup attach");
+        config.snapshot = hydra_domain::ServiceSnapshot {
+            revision: 4,
+            services: vec![
+                hydra_domain::Service {
+                    backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+                        interfaces: vec![interface.clone()],
+                        local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                        service_ports: vec![21080],
+                        inspection_mode: Some(hydra_domain::InspectionMode::Inline),
+                        on_unavailable: Default::default(),
+                    }),
+                    id: "svc".into(),
+                    transport: hydra_domain::Transport::Tcp,
+                    protocol_id: "raw".into(),
+                    enabled: true,
+                    retain_history: true,
+                    framing: None,
+                    relay: None,
+                },
+                hydra_domain::Service {
+                    backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+                        interfaces: vec!["lab0".into()],
+                        local_addresses: vec!["10.213.77.2".parse().unwrap()],
+                        service_ports: vec![21090],
+                        inspection_mode: Some(hydra_domain::InspectionMode::Observe),
+                        on_unavailable: Default::default(),
+                    }),
+                    id: "relay-svc".into(),
+                    transport: hydra_domain::Transport::Tcp,
+                    protocol_id: "raw".into(),
+                    enabled: true,
+                    retain_history: true,
+                    framing: None,
+                    relay: Some(hydra_domain::RelayConfig {
+                        host: "127.0.0.1".into(),
+                        port: 21081,
+                        substitute: hydra_domain::RelaySubstitution::None,
+                    }),
+                },
+            ],
+        };
+        let counters = Arc::new(crate::capture::testing::FakeCounters::default());
+        let factory: crate::capture::supervisor::KernelFactory = Arc::new(move || {
+            Box::new(crate::capture::testing::FakeKernel::new(
+                counters.clone(),
+                crate::capture::testing::FakeScript::ok(Vec::new()),
+            ))
+        });
+        let inline_config = config.inline.clone();
+        let mut runtime = build_with_kernel_factory(config, Some(factory))
+            .await
+            .unwrap();
+        // Swap in a fake-backed INLINE lifecycle (no queue privileges in tests).
+        let real_lifecycle = runtime.rpc.inline.take().expect("real inline lifecycle");
+        real_lifecycle.shutdown();
+        let fake_backend = crate::enforcement::inline::backend::fake::FakeBackend::named(
+            "instance-a",
+            crate::enforcement::inline::backend::QueueFacts {
+                queue_num: 100,
+                reply_queue_num: 101,
+                bound: true,
+                queue_max_len: 128,
+                copy_range_bytes: 4096,
+            },
+        );
+        let inline_backend = fake_backend.clone();
+        let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::with_lease(
+            "instance-a",
+            inline_config,
+            Box::new(move || {
+                Box::new(inline_backend.clone())
+                    as Box<dyn crate::enforcement::inline::backend::InlineBackend>
+            }),
+            Arc::new(FakeLease::default()),
+        );
+        runtime.rpc.inline = Some(lifecycle);
+        // Swap in a fake-nft relay manager (no nft privileges in tests).
+        let relay = crate::relay::RelayManager::new(
+            crate::telemetry::relay::RelayTelemetry::default(),
+            CancellationToken::new(),
+            runtime.state.clone(),
+            None,
+            Box::new(FakeRelayNft),
+            "instance-a",
+            crate::relay::RedirectPorts {
+                min: 32000,
+                max: 32063,
+            },
+        );
+        runtime.relay = Some(relay.clone());
+        runtime.rpc.relay = Some(relay.clone());
+        restore_startup_plan(&runtime).await;
+        assert_eq!(
+            runtime.state.applied_services_revision(),
+            4,
+            "the kernel scope must attach from the restored plan (relay partitioned out)"
+        );
+        let plan = runtime.state.plan().expect("kernel plan applied");
+        assert_eq!(
+            plan.services.len(),
+            1,
+            "only the inline service contributes kernel scope, got {plan:?}"
+        );
+        assert_eq!(plan.services[0].service_id, "svc");
+        assert!(
+            runtime
+                .rpc
+                .inline
+                .as_ref()
+                .expect("inline lifecycle")
+                .is_live(),
+            "inline must be live from the same plan"
+        );
+        let rows = relay.status_rows().await;
+        assert!(
+            rows.iter().any(|row| row.state == "running"),
+            "the relay listener must be restored from the same plan, got {rows:?}"
+        );
+        assert!(
+            runtime.state.last_error().is_empty(),
+            "a successful restore must not report an error, got {:?}",
+            runtime.state.last_error()
+        );
+        std::fs::remove_dir_all(directory).ok();
+        drop(real_lifecycle);
+    }
+
+    /// A startup-restore activation failure must report services as NOT
+    /// applied: the applied services revision resets to 0 with a typed
+    /// `last_error`, so Core's reconcile re-sends the snapshot and the next
+    /// apply activates everything (lab defect D2). The last-good file stays
+    /// intact for the next restart.
+    #[tokio::test]
+    #[cfg(feature = "inline")]
+    async fn startup_restore_failure_reports_services_as_not_applied() {
+        use hydra_wire::guard::guard_control_server::GuardControl;
+        use hydra_wire::v1;
+
+        let directory = std::env::temp_dir().join(format!(
+            "hydra-guard-app-restore-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = Config {
+            instance_id: Some("instance-a".into()),
+            ..Config::default()
+        };
+        config.capture.enabled = true;
+        config.capture.spool_path = directory.join("spool");
+        config.state_file = directory.join("state.json");
+        config.inline.enabled = true;
+        let interface = std::fs::read_dir("/sys/class/net")
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .find(|name| name != "lo")
+            .expect("a non-loopback interface for the startup attach");
+        config.snapshot = hydra_domain::ServiceSnapshot {
+            revision: 4,
+            services: vec![hydra_domain::Service {
+                backend: hydra_domain::Backend::Guard(hydra_domain::GuardBackend {
+                    interfaces: vec![interface.clone()],
+                    local_addresses: vec!["10.213.77.1".parse().unwrap()],
+                    service_ports: vec![21080],
+                    inspection_mode: Some(hydra_domain::InspectionMode::Inline),
+                    on_unavailable: Default::default(),
+                }),
+                id: "svc".into(),
+                transport: hydra_domain::Transport::Tcp,
+                protocol_id: "raw".into(),
+                enabled: true,
+                retain_history: true,
+                framing: None,
+                relay: None,
+            }],
+        };
+        let counters = Arc::new(crate::capture::testing::FakeCounters::default());
+        let factory: crate::capture::supervisor::KernelFactory = Arc::new(move || {
+            Box::new(crate::capture::testing::FakeKernel::new(
+                counters.clone(),
+                crate::capture::testing::FakeScript::ok(Vec::new()),
+            ))
+        });
+        let inline_config = config.inline.clone();
+        let mut runtime = build_with_kernel_factory(config, Some(factory))
+            .await
+            .unwrap();
+        let real_lifecycle = runtime.rpc.inline.take().expect("real inline lifecycle");
+        real_lifecycle.shutdown();
+        // The queue bind fails on the first (startup-restore) attempt only.
+        let fake_backend = crate::enforcement::inline::backend::fake::FakeBackend::named(
+            "instance-a",
+            crate::enforcement::inline::backend::QueueFacts {
+                queue_num: 100,
+                reply_queue_num: 101,
+                bound: true,
+                queue_max_len: 128,
+                copy_range_bytes: 4096,
+            },
+        );
+        fake_backend.state.lock().unwrap().fail_binds = 1;
+        let inline_backend = fake_backend.clone();
+        let lifecycle = crate::enforcement::inline::lifecycle::InlineLifecycle::with_lease(
+            "instance-a",
+            inline_config,
+            Box::new(move || {
+                Box::new(inline_backend.clone())
+                    as Box<dyn crate::enforcement::inline::backend::InlineBackend>
+            }),
+            Arc::new(FakeLease::default()),
+        );
+        runtime.rpc.inline = Some(lifecycle);
+        restore_startup_plan(&runtime).await;
+        assert_eq!(
+            runtime.state.applied_services_revision(),
+            0,
+            "a failed startup activation must report services as NOT applied so Core retries"
+        );
+        assert!(
+            runtime
+                .state
+                .last_error()
+                .starts_with("startup_activation_failed:"),
+            "the failure must carry a typed last_error, got {:?}",
+            runtime.state.last_error()
+        );
+        // The last-good file must stay intact (the restore may be retried on
+        // the next restart), and a later successful apply clears the error.
+        let request = v1::ApplyServiceSnapshotRequest {
+            revision: 4,
+            actor: Some(v1::Actor {
+                r#type: 1,
+                user_id: "core".into(),
+                username: "core".into(),
+                initiated_by_user_id: String::new(),
+                request_id: String::new(),
+            }),
+            request_id: "reconcile-1".into(),
+            flag_pattern: String::new(),
+            services: vec![v1::ServiceConfig {
+                id: "svc".into(),
+                transport: v1::Transport::Tcp as i32,
+                enabled: true,
+                protocol_id: "raw".into(),
+                backend: Some(v1::ServiceBackend {
+                    kind: v1::BackendKind::Guard as i32,
+                    inspection_mode: v1::InspectionMode::Inline as i32,
+                    guard: Some(v1::GuardScope {
+                        interfaces: vec![interface],
+                        local_addresses: vec!["10.213.77.1".into()],
+                        service_ports: vec![21080],
+                        on_unavailable: v1::UnavailablePolicy::Allow as i32,
+                    }),
+                }),
+                ..Default::default()
+            }],
+        };
+        let result = runtime
+            .rpc
+            .apply_service_snapshot(tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(result.applied, "the retry must apply: {result:?}");
+        assert_eq!(runtime.state.applied_services_revision(), 4);
+        assert!(runtime.state.last_error().is_empty());
         std::fs::remove_dir_all(directory).ok();
         drop(real_lifecycle);
     }
