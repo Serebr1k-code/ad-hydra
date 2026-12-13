@@ -35,7 +35,7 @@ const modeHint = computed(() => {
   switch (mode.value) {
     case 'regex': return 'Rust regex (bounded, no backreferences or lookaround); matching is case-sensitive. An invalid pattern is rejected.'
     case 'hex': return 'Hex byte pairs with optional single spaces (e.g. 00 ff 1a). Matches the original retained bytes of a message; never joins across TCP gaps, directions or datagrams.'
-    default: return 'Literal, case-insensitive text.'
+    default: return 'Literal, case-insensitive text. Searches the saved traffic of every retained stream — decoded fields and the stored capture bytes — so a text needle finds what the same bytes find in Hex mode.'
   }
 })
 const placeholder = computed(() => {
@@ -101,6 +101,7 @@ onUnmounted(() => clearTimeout(timer))
     <p v-if="tooShort" class="text-xs text-muted-foreground">Enter at least {{ minChars }} characters.</p>
     <p class="text-xs text-muted-foreground">Searches decoded traffic still retained by Core. Guard raw spool bytes outside the retained window are not searched. {{ modeHint }}</p>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
+    <p v-if="error && q.length >= minChars"><Button size="sm" variant="outline" data-search-retry @click="submit()">Retry search</Button></p>
     <p v-if="loading" role="status" class="text-xs text-muted-foreground">Searching retained traffic…</p>
     <p v-if="partial" role="status" class="text-xs text-amber-500">Partial results — more available. This scan did not cover every retained row yet.</p>
     <div v-if="result" class="flex flex-wrap gap-3 text-xs text-muted-foreground">
@@ -108,7 +109,7 @@ onUnmounted(() => clearTimeout(timer))
       <span>{{ coverage?.scanned ?? 0 }} rows scanned</span>
       <span v-if="coverage?.undecodable">· {{ coverage.undecodable }} undecodable rows skipped</span>
       <span v-if="coverage?.byte_unavailable">· {{ coverage.byte_unavailable }} rows without retained original bytes (not byte-searched)</span>
-      <span v-if="coverage?.raw_history_searched === false">· raw capture not searched</span>
+      <span v-if="coverage?.raw_history_searched === false">· raw bytes are only searched in Hex mode</span>
     </div>
     <ul v-if="items.length" class="space-y-2" aria-label="Search results">
       <li v-for="item in items" :key="item.kind + ':' + (item.message_id ?? item.flow_id)" class="rounded-sm border p-3">

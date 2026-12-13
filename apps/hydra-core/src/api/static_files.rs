@@ -12,6 +12,9 @@ pub fn router() -> Router {
     Router::new()
         .route("/", get(asset))
         .route("/assets/{*path}", get(asset))
+        // Favicons are requested at the root by browsers on every page load.
+        .route("/favicon.svg", get(asset))
+        .route("/favicon.ico", get(asset))
 }
 
 async fn asset(OriginalUri(uri): OriginalUri) -> Response {
@@ -130,6 +133,29 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()["content-security-policy"],
+                "frame-ancestors 'none'",
+                "{path}"
+            );
+        }
+    }
+
+    /// Favicons answer at the root with an image type and the same security
+    /// headers — never a 404 on every page load.
+    #[tokio::test]
+    async fn favicons_are_served_with_security_headers() {
+        for (path, mime) in [
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.ico", "image/x-icon"),
+        ] {
+            let response = router()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()["content-type"], mime, "{path}");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
             assert_eq!(
                 response.headers()["content-security-policy"],
                 "frame-ancestors 'none'",

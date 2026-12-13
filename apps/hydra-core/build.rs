@@ -132,7 +132,10 @@ fn main() {
             .to_str()
             .expect("UTF-8 asset name");
         assert!(
-            relative == "index.html" || relative.starts_with("assets/"),
+            relative == "index.html"
+                || relative.starts_with("assets/")
+                || relative == "favicon.svg"
+                || relative == "favicon.ico",
             "Unexpected frontend dist file: {relative}"
         );
         let url = if relative == "index.html" {

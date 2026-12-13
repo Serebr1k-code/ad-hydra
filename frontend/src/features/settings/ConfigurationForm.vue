@@ -5,8 +5,13 @@ import { Label } from '@/components/ui/label'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/select'
 import CheckerSettings from './CheckerSettings.vue'
-import { storageSummary } from './storageSummary'
-const props = defineProps<{ used_bytes?: number }>()
+import { storageSummary, storageUsedMib } from './storageSummary'
+// The prop is camelCase on purpose: the Settings page passes `:used-bytes`,
+// and Vue resolves kebab-case attributes to camelCase props. A snake_case
+// prop name (`used_bytes`) would never receive the value and the form would
+// always read the usage as 0 while the running-configuration table shows the
+// real figure from the same `traffic_storage_used_bytes` view field.
+const props = defineProps<{ usedBytes?: number }>()
 const model = defineModel<EditableConfig>({ required: true })
 function hostRuntime(value: boolean | 'indeterminate') {
   model.value.host_runtime = value ? { uv: '/usr/local/bin/uv', python_runtime: 'uv', system_python: '/usr/bin/python3', work_dir: '/var/lib/hydra-core/farm-host' } : null
@@ -14,7 +19,7 @@ function hostRuntime(value: boolean | 'indeterminate') {
 </script>
 <template>
   <div class="space-y-4">
-    <fieldset class="space-y-2 rounded-md border p-4"><legend class="px-1 font-medium">Traffic history</legend><Label for="settings-storage-limit">Space for saved traffic (MiB)</Label><Input id="settings-storage-limit" type="number" min="64" max="65536" step="1" required :model-value="model.traffic_storage_mib??1024" @update:model-value="model.traffic_storage_mib=Number($event)" /><p class="text-sm text-muted-foreground">{{ storageSummary(props.used_bytes, model.traffic_storage_mib??1024) }}</p><Label for="settings-compression-level">Zstandard compression level (1–19)</Label><Input id="settings-compression-level" type="number" min="1" max="19" step="1" required :model-value="model.traffic_history_compression_level??1" @update:model-value="model.traffic_history_compression_level=Number($event)" /><p class="text-sm text-muted-foreground">Default level 1 favors speed; higher levels use more CPU to reduce storage. The level applies live to new traffic archives, farm logs, and submitter diagnostics. Existing gzip records remain readable. Saved traffic is stored zstd-compressed, and the space limit above is the only retention limit; flagged streams keep their first and last 512 KiB until everything else is gone.</p></fieldset>
+    <fieldset class="space-y-2 rounded-md border p-4"><legend class="px-1 font-medium">Traffic history</legend><Label for="settings-storage-limit">Space for saved traffic (MiB)</Label><Input id="settings-storage-limit" type="number" min="64" max="65536" step="1" required :model-value="model.traffic_storage_mib??1024" @update:model-value="model.traffic_storage_mib=Number($event)" /><p class="text-sm text-muted-foreground">{{ storageSummary(props.usedBytes, model.traffic_storage_mib??1024) }}</p><Label for="settings-compression-level">Zstandard compression level (1–19)</Label><Input id="settings-compression-level" type="number" min="1" max="19" step="1" required :model-value="model.traffic_history_compression_level??1" @update:model-value="model.traffic_history_compression_level=Number($event)" /><p class="text-sm text-muted-foreground">Default level 1 favors speed; higher levels use more CPU to reduce storage. The level applies live to new traffic archives, farm logs, and submitter diagnostics. Existing gzip records remain readable. Saved traffic is stored zstd-compressed, and the space limit above is the only retention limit; flagged streams keep their first and last 512 KiB until everything else is gone.</p></fieldset>
 
     <div><Label for="settings-pattern">Flag regex</Label><Input id="settings-pattern" :model-value="model.flag_pattern || ''" @update:model-value="model.flag_pattern = String($event) || null" maxlength="4096" placeholder="[A-Z0-9]{31}=" /><p class="text-sm text-muted-foreground">Default ForcAD format: 31 uppercase letters or digits followed by =. Clear the field to disable flag matching.</p></div>
     <div class="flex items-center gap-2"><Checkbox id="settings-auto-submit" :model-value="model.auto_submit_captured" @update:model-value="model.auto_submit_captured = $event === true" /><Label for="settings-auto-submit">Automatically submit captured flags</Label></div>

@@ -138,6 +138,28 @@ const MAX_FRAME_CHARS = 2 * 1024 * 1024
 const MESSAGES_TIMEOUT_MS = 10_000
 /** Search may take longer server-side (bounded scan + job timeout). */
 const SEARCH_TIMEOUT_MS = 15_000
+/** A retryable `search_busy` is retried automatically after this delay. */
+export const SEARCH_BUSY_RETRY_MS = 300
+/** At most this many automatic `search_busy` retries per search, then surface. */
+export const MAX_SEARCH_BUSY_RETRIES = 5
+
+/**
+ * User-safe meaning for a server error frame's code. Core's wire message is a
+ * generic "Streams request failed"; the sentence the page shows comes from
+ * here, and the page appends the short code and a Retry action.
+ */
+export function errorCodeText(code: string | undefined, retryable?: boolean): string {
+  switch (code) {
+    case 'search_busy': return 'The search engine is busy with another search; it was retried automatically and is still busy.'
+    case 'search_timeout': return 'The search took too long and was stopped; retry it.'
+    case 'client_timeout': return 'The request did not answer in time; it was timed out client-side. Retrying.'
+    case 'invalid_query': return 'The search query was rejected as invalid; shorten it or use a simpler pattern.'
+    case 'search_failed': return 'The search failed; retry it.'
+    case 'audit_unavailable': return 'The result could not be recorded in the audit log, so it is withheld; retry shortly.'
+    case 'not_subscribed': return 'The live subscription is not active yet; retry in a moment.'
+    default: return retryable ? 'The live traffic request failed; retry it.' : 'The live traffic request failed.'
+  }
+}
 
 
 /** http(s) API base -> ws(s) socket URL; the access token is never part of this URL. */
@@ -263,6 +285,11 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   let pendingMessages: { flowId: string; after?: number; limit: number; requestId: string } | null = null
   /** Last conversation request, re-issued exactly once when a fresh connection becomes ready (V8/R41). */
   let lastMessages: { flowId: string; after?: number; limit: number } | null = null
+  /** The last search request; a retryable `search_busy` re-sends it verbatim. */
+  let lastSearch: SearchQuery | null = null
+  /** Automatic `search_busy` retries used by the current search chain. */
+  let searchBusyRetries = 0
+  let searchBusyTimer: ReturnType<typeof setTimeout> | undefined
   /** connection_id of the currently live server session; distinguishes re-auth acks from new sessions. */
   let connectionId: string | undefined
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -325,6 +352,15 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   function send(frame: Record<string, unknown>): void {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
     socket.send(JSON.stringify(frame))
+  }
+
+  /** One search request on the wire: fresh request id, armed client timeout. */
+  function sendSearchRequest(value: SearchQuery): string {
+    const request_id = newRequestId()
+    latest.set('search_page', request_id)
+    armRequestTimeout('search_page', request_id, SEARCH_TIMEOUT_MS)
+    send({ type: 'search', request_id, ...value })
+    return request_id
   }
 
   function sendAuth(): void {
@@ -463,7 +499,38 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       if (expected === frameRequestId) {
         // The outstanding request answered: its waiter is no longer needed.
         clearRequestTimer(key)
+        if (key === 'search_page') {
+          // A real page cancels any pending busy retry and restores the
+          // full retry budget for the next search.
+          clearTimeout(searchBusyTimer); searchBusyTimer = undefined
+          searchBusyRetries = 0
+        }
       }
+    }
+    if (frame.type === 'error' && frame.code === 'search_busy' && frame.retryable && frameRequestId) {
+      const superseded = latest.get('search_page') !== undefined && frameRequestId !== latest.get('search_page')
+      if (!superseded && lastSearch && searchBusyRetries < MAX_SEARCH_BUSY_RETRIES) {
+        // Bounded automatic retry: the still-current search is re-sent after
+        // a short delay with a fresh request id (which supersedes the busy
+        // one). Nothing surfaces to the page while the retry is pending.
+        searchBusyRetries++
+        clearRequestTimer('search_page')
+        clearTimeout(searchBusyTimer)
+        searchBusyTimer = setTimeout(() => {
+          searchBusyTimer = undefined
+          if (closed || !ready || paused || !lastSearch) return
+          sendSearchRequest(lastSearch)
+        }, SEARCH_BUSY_RETRY_MS)
+        return
+      }
+      // Budget exhausted (or nothing retryable left): surface a readable
+      // sentence with the code and keep the retryable flag for the page's
+      // Retry action.
+      frame.message = errorCodeText(frame.code, frame.retryable)
+    } else if (frame.type === 'error' && frame.message === 'Streams request failed') {
+      // Every Core error frame carries the same generic message; the readable
+      // sentence comes from the code.
+      frame.message = errorCodeText(frame.code, frame.retryable)
     }
     if (frame.type === 'selected' && frameGeneration !== undefined) {
       // Bound to the matching select request id; a stale generation must not overwrite newer metadata.
@@ -520,6 +587,9 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
         subscribed = false
         socket = undefined
         clearTimers()
+        // A pending busy retry belongs to the dead connection: the page's
+        // timeout/error state owns recovery from here.
+        clearTimeout(searchBusyTimer); searchBusyTimer = undefined
         if (!closed) {
           const code = event?.code ?? 1006
           if (code !== 1000 && code !== 1005) opts.onNotice?.(closeCodeText(code))
@@ -556,10 +626,12 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       send({ type: 'messages', request_id, flow_id: flowId, after: after ?? null, limit })
     },
     search(value) {
-      const request_id = newRequestId(); latest.set('search_page', request_id)
-      armRequestTimeout('search_page', request_id, SEARCH_TIMEOUT_MS)
-      send({ type: 'search', request_id, ...value, after: value.after ?? null })
-      return request_id
+      // A new user search cancels any pending busy retry and starts with a
+      // full retry budget.
+      clearTimeout(searchBusyTimer); searchBusyTimer = undefined
+      searchBusyRetries = 0
+      lastSearch = { ...value, after: value.after ?? null }
+      return sendSearchRequest(lastSearch)
     },
     resync() { const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resync', request_id, reason: 'loss' }) },
     pause() { paused = true; send({ type: 'pause' }) },
@@ -590,7 +662,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       if (!resuming) return
       const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resume', request_id })
     },
-    close() { closed = true; clearTimers(); for (const kind of [...requestTimers.keys()]) clearRequestTimer(kind); connection++; try { socket?.close(1000) } catch { /* already closed */ } socket = undefined; opts.onState('retrying') },
+    close() { closed = true; clearTimers(); clearTimeout(searchBusyTimer); for (const kind of [...requestTimers.keys()]) clearRequestTimer(kind); connection++; try { socket?.close(1000) } catch { /* already closed */ } socket = undefined; opts.onState('retrying') },
   }
 }
 

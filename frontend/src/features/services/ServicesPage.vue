@@ -65,7 +65,7 @@ const coloring = ref<Service>()
 const colors = computed(() => resolveServiceColors(data.value?.items ?? []))
 const formRevision = ref(0)
 const formGeneration = ref(0)
-const columns = [{key:'name',label:'Name'},{ key: 'color', label: 'Color' }, { key: 'transport', label: 'Transport' }, { key: 'scope', label: 'Guard scope' }, { key: 'protocol_id', label: 'Decoder' }, { key: 'actions', label: 'Buttons' }]
+const columns = [{key:'name',label:'Name'},{ key: 'color', label: 'Color' }, { key: 'transport', label: 'Transport' }, { key: 'scope', label: 'Guard scope' }, { key: 'protocol_id', label: 'Decoder' }, { key: 'actions', label: '', aria: 'Row actions' }]
 async function load(generation = retryGeneration) {
   busy.value = true
   error.value = ''

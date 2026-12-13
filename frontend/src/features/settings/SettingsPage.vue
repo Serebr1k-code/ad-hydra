@@ -5,6 +5,7 @@ import { api, errorMessage } from '@/shared/api/client'
 import ConfigurationForm from './ConfigurationForm.vue'
 import DataTable from '@/components/DataTable.vue'
 import { yesNoLabel, onOffLabel } from '@/shared/labels'
+import { storageUsedMib } from './storageSummary'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 const settings = ref<SettingsView>()
@@ -21,7 +22,7 @@ async function checkHistory(){
 }
 const rows = computed(() => settings.value ? [
   { key:'Applied farm log zstd level in Core',value:String(settings.value.core_compression_level_applied) },
-  { key: 'Space for saved traffic', value: `${Math.ceil((settings.value.traffic_storage_used_bytes||0)/(1024*1024))} of ${settings.value.editable_config.traffic_storage_mib??1024} MiB used` },
+  { key: 'Space for saved traffic', value: `${storageUsedMib(settings.value.traffic_storage_used_bytes)} of ${settings.value.editable_config.traffic_storage_mib??1024} MiB used` },
   { key: 'Flag format', value: settings.value.flag_pattern || 'Not configured' },
   { key: 'Automatic captured submission', value: onOffLabel(settings.value.automatic_submission) },
   { key: 'Checker', value: settings.value.checker_adapter || 'Not configured' },
