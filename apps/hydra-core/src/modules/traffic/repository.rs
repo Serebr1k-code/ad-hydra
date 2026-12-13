@@ -167,10 +167,6 @@ pub struct Page {
     pub items: Vec<Value>,
     pub next_cursor: Option<i64>,
 }
-/// One batch of slack above the hard per-service cap: overshoot is bounded by a
-/// single precise batch and never accumulates across passes.
-const MAX_BATCH_BYTES: i64 = 256 * 1024;
-
 #[derive(Default)]
 pub struct IngestResult {
     pub accepted: usize,
@@ -179,11 +175,12 @@ pub struct IngestResult {
     pub rejected: usize,
     /// Capture revisions older than the stored revision.
     pub stale: usize,
-    /// Capture refused by the per-service admission gate (protected rows could
-    /// not free space). Distinct from poison: the data is valid, just refused.
+    /// Capture refused by the storage admission gate (the total stored size is
+    /// at its limit and the remaining rows are protected). Distinct from
+    /// poison: the data is valid, just refused.
     pub refused: usize,
-    /// Set when a service cannot free protected rows; only that service's new
-    /// data is refused, and the durable cursor still advances.
+    /// Set when the store cannot free protected rows; new capture data is
+    /// refused until a later pass fits, and the durable cursor still advances.
     pub quota_exhausted: Option<String>,
 }
 impl Traffic {
@@ -211,6 +208,17 @@ impl Traffic {
             .migrate(
                 28,
                 include_str!("../../../../../migrations/0028_capture_spool_state.sql"),
+            )
+            .await?;
+        // Whole-packet capture (DECISIONS066): raise the zstd-table row CHECK so
+        // one row can hold a whole packet (original bytes as preview_hex plus
+        // text). Data-preserving rebuild of the three tables created by 25, so
+        // it is registered here, strictly after 25 — an earlier startup run
+        // would see no zstd tables to rebuild.
+        auth.db
+            .migrate(
+                38,
+                include_str!("../../../../../migrations/0038_traffic_full_packets.sql"),
             )
             .await?;
         // Tombstones carry the epoch/sequence proof that replay is checked against.
@@ -429,12 +437,12 @@ impl Traffic {
                     }
                 }
                 // Bounded maintenance, not an unbounded per-batch rotation: only a
-                // service over the hard cap plus one batch of slack is touched, at
-                // most `VICTIMS_PER_PASS` rows per pass. A service whose remaining
+                // store over the configured total storage limit is touched, at
+                // most `VICTIMS_PER_PASS` rows per pass. A store whose remaining
                 // rows are all protected is reported instead of failing the batch.
-                let admission = super::retention::SERVICE_BYTES + MAX_BATCH_BYTES;
+                let limit = super::retention::storage_limit_i64();
                 if let super::retention::QuotaDisposition::QuotaExhausted { service_id, .. } =
-                    super::retention::enforce_bounded(&tx, admission, "")?
+                    super::retention::enforce_bounded(&tx, limit, "")?
                 {
                     result.quota_exhausted = Some(service_id);
                 }
@@ -1073,9 +1081,13 @@ pub(super) fn convert(event: proto::Event) -> anyhow::Result<Row> {
     );
     object.insert("kind".into(), kind.into());
     let data = serde_json::to_string(&data)?;
-    // Aligned with `hydra_zstd`'s 65,536-byte input cap and the base-table CHECK.
-    // This is the *complete* stored text, so nothing added later can grow it.
-    anyhow::ensure!(data.len() <= 65536, "event row exceeds 64 KiB");
+    // Aligned with `hydra_zstd`'s input cap (`RECORD_MAX_BYTES`) and the
+    // base-table CHECK. This is the *complete* stored text, so nothing added
+    // later can grow it.
+    anyhow::ensure!(
+        data.len() <= super::ingest::projection::MAX_ROW_BYTES,
+        "event row exceeds the row cap"
+    );
     Ok(Row {
         event_id: event.event_id,
         flow_id: event.flow_id,
@@ -1123,7 +1135,7 @@ fn ingest_legacy(
     // A row that cannot fit is poison for *itself*: rejecting it here keeps a
     // single malformed event from failing the batch (and from reaching
     // `hydra_zstd`'s input cap, which would abort the transaction).
-    if row.data.len() > 65536 {
+    if row.data.len() > super::ingest::projection::MAX_ROW_BYTES {
         result.rejected += 1;
         return Ok(None);
     }
@@ -1486,7 +1498,11 @@ pub(super) const SQLITE_CONSTRAINT_CHECK: i32 = 275;
 fn is_encoder_oversize(error: &rusqlite::Error) -> bool {
     match error {
         rusqlite::Error::UserFunctionError(inner) => {
-            inner.to_string() == "decoded record exceeds 64 KiB"
+            inner.to_string()
+                == format!(
+                    "decoded record exceeds {} bytes",
+                    hydra_compression::RECORD_MAX_BYTES
+                )
         }
         _ => false,
     }
@@ -2154,10 +2170,11 @@ impl Traffic {
                     }
                 }
                 // Maintenance runs in the same transaction as the rows it trims,
-                // so the floor and the eviction are atomic.
-                let admission = super::retention::SERVICE_BYTES + MAX_BATCH_BYTES;
+                // so the floor and the eviction are atomic. The limit is the
+                // total stored size (compressed bytes).
+                let limit = super::retention::storage_limit_i64();
                 if let super::retention::QuotaDisposition::QuotaExhausted { service_id, .. } =
-                    super::retention::enforce_bounded(&tx, admission, &epoch)?
+                    super::retention::enforce_bounded(&tx, limit, &epoch)?
                 {
                     result.quota_exhausted = Some(service_id);
                 }

@@ -10,9 +10,14 @@
 use hydra_wire::v1;
 use std::collections::BTreeMap;
 
-/// Default window bounds (design §9.10: 256 events / 512 KiB).
+/// Default window bounds (design §9.10). The byte bound is raised for
+/// whole-packet capture (DECISIONS066): one ABI v3 event can carry a ~65 KiB
+/// payload, so the old 512 KiB window would have held only ~7 full-packet
+/// events and started dropping *contiguous* heads under a burst. 16 MiB keeps
+/// the window an explicit RAM bound (256 events x ~65 KiB) without turning a
+/// burst of large packets into capture loss.
 pub const DEFAULT_MAX_EVENTS: usize = 256;
-pub const DEFAULT_MAX_BYTES: usize = 512 * 1024;
+pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// What happened to one pushed event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -17,10 +17,10 @@ const MAX_MS: u128 = 750;
 const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 /// Small chunk so one `Database::run` call yields quickly.
 const CHUNK_ROWS: usize = 100;
-/// Per-row decoded bound; matches the retained 64 KiB row CHECK.
-const MAX_ROW_BYTES: usize = 65_536;
-/// Per-row retained-byte bound for hex decoding (a 4/3-encoded 64 KiB row).
-const MAX_ROW_RAW_BYTES: usize = 65_536;
+/// Per-row decoded bound; matches the widened (DECISIONS066, 512 KiB) row cap.
+const MAX_ROW_BYTES: usize = super::ingest::projection::MAX_ROW_BYTES;
+/// Per-row retained-byte bound for hex decoding (a 2/1-encoded 512 KiB row).
+const MAX_ROW_RAW_BYTES: usize = super::ingest::projection::MAX_ROW_BYTES;
 /// Compiled-regex resource caps (pattern bytes are separately capped).
 const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;

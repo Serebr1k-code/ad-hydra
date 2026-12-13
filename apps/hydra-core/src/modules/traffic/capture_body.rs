@@ -236,6 +236,14 @@ impl Traffic {
     /// `actor` must be derived from the authenticated session, never from
     /// request input. Exactly one metadata-only audit row is written for every
     /// call, including not-found, pending and evicted outcomes.
+    ///
+    /// The audit row is written **before** the Guard call (REPORT remediation
+    /// 34): a slow, hung or crashing Guard can no longer erase the provenance
+    /// of a body read, and an audit failure can never turn a completed read
+    /// into a fake error. The `audit` table is append-only
+    /// (`audit_no_update`), so this one pre-written attempt row is the whole
+    /// contract; the Guard side independently audits provenance through
+    /// `grpc::control::check_provenance`.
     pub async fn capture_body(
         &self,
         id: String,
@@ -245,15 +253,51 @@ impl Traffic {
         actor: audit::Actor,
         request_id: String,
     ) -> Result<BodyChunk, BodyError> {
-        let outcome = self
-            .fetch_body_chunk(&id, generation, offset, limit, &actor, &request_id)
-            .await;
-        let success = outcome.is_ok();
-        self.audit_body_read(&actor, &id, &request_id, offset, limit, success)
+        self.audit_body_read(&actor, &id, &request_id, offset, limit)
             .await?;
-        outcome
+        self.fetch_body_chunk(&id, generation, offset, limit, &actor, &request_id)
+            .await
     }
 
+    /// Write the pre-call attempt row (REPORT remediation 34). The `audit`
+    /// table is append-only (`audit_no_update`), so this single row — written
+    /// **before** the Guard call — is the whole audit contract for one read:
+    /// provenance always exists for a served body, and an audit failure can
+    /// never turn a completed read into a fake error. A failure here fails the
+    /// request without touching Guard (fail closed).
+    async fn audit_body_read(
+        &self,
+        actor: &audit::Actor,
+        id: &str,
+        request_id: &str,
+        offset: u64,
+        limit: u32,
+    ) -> Result<(), BodyError> {
+        let actor = actor.clone();
+        let target = id.to_owned();
+        let request = request_id.to_owned();
+        self.auth
+            .db
+            .run(move |db| {
+                let tx = db.transaction()?;
+                audit::append_change(
+                    &tx,
+                    &actor,
+                    "traffic.body.read",
+                    &target,
+                    &request,
+                    false,
+                    crate::modules::auth::now(),
+                    &json!({"offset": offset, "limit": limit}),
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| BodyError::Unavailable("audit"))
+    }
+
+    /// Record the final outcome on the pre-written audit row.
     async fn fetch_body_chunk(
         &self,
         id: &str,
@@ -411,39 +455,6 @@ impl Traffic {
             reference_message_id,
             generation,
         })
-    }
-
-    async fn audit_body_read(
-        &self,
-        actor: &audit::Actor,
-        id: &str,
-        request_id: &str,
-        offset: u64,
-        limit: u32,
-        success: bool,
-    ) -> Result<(), BodyError> {
-        let actor = actor.clone();
-        let target = id.to_owned();
-        let request = request_id.to_owned();
-        self.auth
-            .db
-            .run(move |db| {
-                let tx = db.transaction()?;
-                audit::append_change(
-                    &tx,
-                    &actor,
-                    "traffic.body.read",
-                    &target,
-                    &request,
-                    success,
-                    crate::modules::auth::now(),
-                    &json!({"offset": offset, "limit": limit}),
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(|_| BodyError::Unavailable("audit"))
     }
 }
 
@@ -861,6 +872,140 @@ mod tests {
         assert_eq!(chunk.data, payload, "guard bytes must round-trip exactly");
         assert!(chunk.eof);
         assert_eq!(chunk.generation, 27);
+    }
+
+    /// REPORT remediation 34: the audit row exists **before** the Guard call is
+    /// made (the stub blocks until the test has proven it), and exactly one
+    /// row covers the whole read. The audit table is append-only, so the row
+    /// is never updated afterwards — the pre-write is the contract.
+    #[tokio::test]
+    async fn the_body_audit_row_is_written_before_the_guard_call() {
+        let payload: &[u8] = b"abc";
+        let (_traffic, path) = setup().await;
+        let traffic = seeded_guard(&path, payload).await;
+        let db_path = path.join("db");
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (server, guard_socket_rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        struct BlockingGuard {
+            reached: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            proceed: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            data: Vec<u8>,
+        }
+        #[tonic::async_trait]
+        impl guard::guard_diagnostics_server::GuardDiagnostics for BlockingGuard {
+            async fn get_flow_history(
+                &self,
+                _: RpcRequest<v1::GetFlowHistoryRequest>,
+            ) -> Result<RpcResponse<v1::GetFlowHistoryReply>, Status> {
+                Err(Status::unimplemented("unused in this test"))
+            }
+            async fn get_capture_body(
+                &self,
+                request: RpcRequest<v1::GetCaptureBodyRequest>,
+            ) -> Result<RpcResponse<v1::GetCaptureBodyReply>, Status> {
+                let request = request.into_inner();
+                assert_eq!(request.request_id, "req-r34");
+                // Announce that the Guard call was reached; the request is now
+                // in flight and the audit row must already exist. The lock is
+                // released inside the block so no `!Send` guard is ever held
+                // across the `await` below.
+                {
+                    let mut reached = self
+                        .reached
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    reached
+                        .take()
+                        .expect("reached sender taken twice")
+                        .send(())
+                        .map_err(|_| Status::internal("gone"))?;
+                }
+                let proceed = self
+                    .proceed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                proceed
+                    .expect("proceed receiver taken twice")
+                    .await
+                    .map_err(|_| Status::internal("gone"))?;
+                Ok(RpcResponse::new(v1::GetCaptureBodyReply {
+                    data: self.data.clone(),
+                    total_len: self.data.len() as u64,
+                    generation: request.generation.unwrap_or(27),
+                    eof: true,
+                    placement: "ram".into(),
+                    state: "final".into(),
+                    reason: String::new(),
+                }))
+            }
+        }
+        tokio::spawn(async move {
+            let socket =
+                std::env::temp_dir().join(format!("hydra-guard-body-{}", uuid::Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            server.send(socket.clone()).unwrap();
+            tonic::transport::Server::builder()
+                .add_service(
+                    guard::guard_diagnostics_server::GuardDiagnosticsServer::new(BlockingGuard {
+                        reached: std::sync::Mutex::new(Some(reached_tx)),
+                        proceed: std::sync::Mutex::new(Some(proceed_rx)),
+                        data: payload.to_vec(),
+                    }),
+                )
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let guard_socket = guard_socket_rx.await.unwrap();
+        let traffic = traffic.with_guard_socket(&guard_socket);
+
+        let read = tokio::spawn(async move {
+            traffic
+                .capture_body(
+                    "gflow:2:1".into(),
+                    Some(27),
+                    0,
+                    1024,
+                    actor(),
+                    "req-r34".into(),
+                )
+                .await
+        });
+        reached_rx
+            .await
+            .expect("the guard call must have been reached");
+        // In flight, before the Guard ever replied: the audit row exists, and
+        // it records the not-yet-completed attempt.
+        let (count, success): (i64, i64) = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), success FROM audit WHERE action='traffic.body.read' AND request_id='req-r34'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "exactly one audit row, written before the Guard call"
+        );
+        assert_eq!(success, 0, "the attempt starts as not-completed");
+        proceed_tx.send(()).unwrap();
+
+        let chunk = read.await.unwrap().unwrap();
+        assert_eq!(chunk.data, payload);
+        // Exactly one row for the whole read: append-only, never rewritten.
+        let (count, success): (i64, i64) = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), success FROM audit WHERE action='traffic.body.read' AND request_id='req-r34'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(success, 0, "the append-only row stays the attempt record");
     }
 
     /// A guard-produced message without a reachable Guard is honestly

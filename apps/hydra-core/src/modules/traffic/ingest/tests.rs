@@ -101,6 +101,82 @@ fn batch(events: Vec<proto::Event>) -> proto::EventBatch {
     }
 }
 
+/// Whole-packet capture (DECISIONS066): a 60 KiB payload must be stored in one
+/// row with its full `preview_hex` and no truncation, under the widened row cap.
+#[tokio::test]
+async fn a_whole_60kib_packet_is_stored_without_truncation_under_the_new_row_cap() {
+    use crate::modules::traffic::ingest::projection::MAX_ROW_BYTES;
+    let (traffic, path) = setup().await;
+    let payload_len = 60 * 1024usize;
+    let preview: Vec<u8> = (0..payload_len).map(|index| (index % 251) as u8).collect();
+    let message_id = "flow:2:1";
+    let message = proto::CaptureMessage {
+        message_id: message_id.into(),
+        flow_id: "flow".into(),
+        direction: 2,
+        // Exactly the shape Guard's telemetry encoder produces for a raw
+        // tcp_segment observation: the whole packet is the retained prefix.
+        protocol_id: "raw".into(),
+        message_type: "tcp_segment".into(),
+        state: 1,
+        revision: 1,
+        generation: payload_len as u64,
+        prefix_len: payload_len as u64,
+        ordinal: 1,
+        preview_mode: 2,
+        preview: preview.clone(),
+        body_ref: Some(proto::CaptureBodyRef {
+            store_id: "guard-capture".into(),
+            message_id: message_id.into(),
+            generation: payload_len as u64,
+            prefix_len: payload_len as u64,
+            placement: "ram".into(),
+        }),
+        body_bytes_seen: payload_len as u64,
+        body_length: payload_len as u64,
+        coverage: Some(proto::CaptureCoverage {
+            state: proto::CaptureCoverageState::CompleteForScope as i32,
+            truncated_bytes: 0,
+            records_truncated: 0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let started = traffic
+        .ingest(batch(vec![capture_event("e1", "flow", "svc", message)]))
+        .await
+        .unwrap();
+    assert_eq!((started.accepted, started.rejected), (1, 0));
+
+    let row = traffic.message(message_id.into()).await.unwrap().unwrap();
+    assert_eq!(row["preview_truncated"], false, "no truncation at all");
+    assert_eq!(row["coverage_state"], "complete_for_scope");
+    assert_eq!(row["packet_size"], payload_len as i64);
+    let hex = row["preview_hex"].as_str().expect("preview_hex stored");
+    assert_eq!(hex.len(), 2 * payload_len, "the whole payload is stored");
+    assert!(hex.starts_with("000102"), "prefix bytes match");
+    assert!(
+        hex.ends_with(&format!(
+            "{:02x}{:02x}{:02x}",
+            (payload_len - 3) % 251,
+            (payload_len - 2) % 251,
+            (payload_len - 1) % 251
+        )),
+        "tail bytes match"
+    );
+
+    // The stored row is under the widened cap and above the old one: the cap
+    // actually moved.
+    let stored = serde_json::to_vec(&row).unwrap();
+    assert!(stored.len() <= MAX_ROW_BYTES, "row fits the new cap");
+    assert!(
+        stored.len() > 65_536,
+        "a 60 KiB packet row cannot exist under the old 64 KiB cap"
+    );
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[tokio::test]
 async fn capture_progress_updates_one_row_and_writes_one_terminal_event() {
     let (traffic, path) = setup().await;
@@ -274,7 +350,7 @@ async fn a_poison_event_is_counted_and_never_discards_healthy_neighbours() {
         service_id: "svc".into(),
         payload: Some(Payload::Message(proto::ParsedMessage {
             message_id: "m".into(),
-            protocol_id: "x".repeat(70_000),
+            protocol_id: "x".repeat(530_000),
             ..Default::default()
         })),
         ..Default::default()
@@ -320,7 +396,7 @@ async fn a_poison_row_is_an_error_and_never_a_duplicate() {
             "parse_state": "final",
             "revision": 1,
             "occurred_ms": 0,
-            "preview": "x".repeat(70_000),
+            "preview": "x".repeat(530_000),
         }),
         truncation: TruncationFlags::default(),
     };
@@ -547,7 +623,7 @@ fn the_measured_legacy_text_already_contains_occurred_at() {
     let stored: serde_json::Value = serde_json::from_str(row.stored_text()).unwrap();
     assert_eq!(stored["occurred_at"], "2023-11-14T22:13:20.000Z");
     // The stored text is what the encoder will see: it is already complete.
-    assert!(row.stored_text().len() <= 65_536);
+    assert!(row.stored_text().len() <= crate::modules::traffic::ingest::projection::MAX_ROW_BYTES);
 }
 
 /// A row that cannot fit is poison for itself on the live path: the batch still
@@ -560,7 +636,7 @@ async fn an_unfittable_legacy_row_is_poison_and_never_aborts_the_batch() {
         flow_id: "flow-bad".into(),
         service_id: "svc".into(),
         payload: Some(Payload::RuleHit(proto::RuleHit {
-            rule_id: "r".repeat(70_000),
+            rule_id: "r".repeat(530_000),
             ..Default::default()
         })),
         ..Default::default()
@@ -604,13 +680,13 @@ async fn a_row_that_only_overflows_after_the_spool_stamp_is_poison() {
             flow_id: "flow-bad".into(),
             service_id: "svc".into(),
             payload: Some(Payload::RuleHit(proto::RuleHit {
-                rule_id: "r".repeat(65_000 + extra),
+                rule_id: "r".repeat(520_000 + extra),
                 ..Default::default()
             })),
             ..Default::default()
         };
         if crate::modules::traffic::repository::convert(event).is_ok() {
-            fits = Some(65_000 + extra);
+            fits = Some(520_000 + extra);
             break;
         }
     }
@@ -867,24 +943,19 @@ async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
     let (traffic, path) = setup().await;
     let cap = crate::modules::traffic::ingest::projection::MAX_ROW_BYTES;
 
-    // 16 headers of equal value length: each unit of `value_len` moves the
-    // projected row by exactly 16 bytes. Scan upward to the first size that no
-    // longer fits, so the fixture lands within 16 bytes of the cap — smaller than
-    // the spool stamp, which is the whole point of the regression.
-    let build = |value_len: usize| {
+    // A preview of 0x01 bytes grows the projected row by exactly 8 bytes per
+    // payload byte (a 6-char `"\u0001"` in the text preview plus 2 hex chars in
+    // `preview_hex`), so the maximal fitting row is within 8 bytes of the cap —
+    // smaller than the spool stamp, which is the whole point of the regression.
+    let build = |preview_len: usize| {
         let mut message = capture_message("flow", 4, 1);
-        message.headers = (0..16)
-            .map(|index| proto::HeaderField {
-                name: format!("x-header-{index:02}"),
-                value: "x".repeat(value_len),
-            })
-            .collect();
+        message.preview = vec![0x01u8; preview_len];
         message
     };
     // `(serialized length, truncated?)`: truncation is the signal that the row no
     // longer fits, because a truncated row is small again.
-    let measure = |value_len: usize| -> (usize, bool) {
-        let message = build(value_len);
+    let measure = |preview_len: usize| -> (usize, bool) {
+        let message = build(preview_len);
         let event = capture_event("e", "flow", "svc", message.clone());
         match project_capture(&event, &message) {
             Ok(projected) => (
@@ -894,20 +965,26 @@ async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
             Err(_) => (usize::MAX, true),
         }
     };
-    // The first size that truncates marks the boundary; one below is maximal and
-    // therefore within one 16-byte step of the cap.
-    let mut value_len = 0usize;
-    while value_len < 4096 && !measure(value_len + 1).1 {
-        value_len += 1;
+    // Binary search the first truncating size; one below is maximal.
+    let mut lo = 0usize;
+    let mut hi = 65_537; // one above the ABI v3 capture window
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if measure(mid).1 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
     }
-    let (projected_len, truncated) = measure(value_len);
+    let preview_len = lo - 1;
+    let (projected_len, truncated) = measure(preview_len);
     assert!(!truncated, "the maximal fitting row must not be truncated");
     assert!(
         projected_len + 64 > cap,
         "the fixture must land within 64 bytes of the cap (was {projected_len} of {cap})"
     );
 
-    let mut event = capture_event("near", "flow", "svc", build(value_len));
+    let mut event = capture_event("near", "flow", "svc", build(preview_len));
     event.capture_sequence = 1;
     event.spool_epoch_id = "e".repeat(128);
     let mut healthy = capture_event("good", "flow2", "svc", capture_message("flow2", 4, 1));
@@ -945,7 +1022,7 @@ async fn a_near_cap_capture_row_never_wedges_the_durable_cursor() {
     }
 
     // The update path must also survive: a higher revision of the same row.
-    let mut event = capture_event("near-2", "flow", "svc", build(value_len));
+    let mut event = capture_event("near-2", "flow", "svc", build(preview_len));
     event.capture_sequence = 3;
     event.spool_epoch_id = "e".repeat(128);
     let outcome = traffic
@@ -1070,10 +1147,12 @@ async fn an_equal_revision_terminal_applies_the_producer_state() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-/// A protected service's new capture is refused at admission, so repeated batches
-/// cannot grow the ceiling.
+/// A store whose rows are all protected refuses new capture at admission while
+/// it is over its limit, and automatically resumes once a pass fits again: the
+/// exhaustion flag is store-wide (the total stored size is the only limit) and
+/// never wedges the ingest path permanently.
 #[tokio::test]
-async fn a_protected_service_refuses_new_capture_instead_of_growing() {
+async fn a_protected_service_refuses_new_capture_while_over_its_limit_then_resumes() {
     let (traffic, path) = setup().await;
     // Pin one flow so its bytes can never be freed.
     traffic
@@ -1100,46 +1179,75 @@ async fn a_protected_service_refuses_new_capture_instead_of_growing() {
                 "INSERT INTO traffic_favorites(flow_id,raw_history_state) VALUES('pinned','saved')",
                 [],
             )?;
-            let used: i64 = db.query_row(
-                "SELECT bytes FROM traffic_service_budget WHERE service_id='svc'",
-                [],
-                |r| r.get(0),
-            )?;
+            let total: i64 =
+                db.query_row("SELECT bytes FROM traffic_budget WHERE id=1", [], |r| {
+                    r.get(0)
+                })?;
             // A pass below the current usage can only free the pinned row, which
-            // is refused, so the service is marked exhausted.
+            // is refused, so the whole store is marked exhausted.
             let tx = db.transaction()?;
-            super::super::retention::enforce_bounded(&tx, used - 1, "epoch")?;
+            super::super::retention::enforce_bounded(&tx, total - 1, "epoch")?;
             tx.commit()?;
             Ok(())
         })
         .await
         .unwrap();
 
-    // Two more batches of capture for that service are refused, not written.
-    let mut refused = 0;
-    for revision in 2..=3 {
-        let result = traffic
-            .ingest(batch(vec![capture_event(
-                &format!("r{revision}"),
-                "pinned",
-                "svc",
-                capture_message("pinned", 4, revision),
-            )]))
-            .await
-            .unwrap();
-        refused += result.refused;
-    }
+    // The first batch of new capture is refused, not written.
+    let refused_batch = traffic
+        .ingest(batch(vec![capture_event(
+            "r2",
+            "pinned",
+            "svc",
+            capture_message("pinned", 4, 2),
+        )]))
+        .await
+        .unwrap();
     assert_eq!(
-        refused, 2,
-        "new capture for an exhausted service is refused"
+        refused_batch.refused, 1,
+        "new capture for an exhausted store is refused"
     );
-    // The protected row is intact and its budget did not grow with those batches.
+    // That batch's own pass fits the configured limit again (the fixture store
+    // is far below the 1 GiB default), so the exhaustion flag clears and the
+    // next batch is accepted: refusal is bounded, never a wedge. The resumed
+    // batch writes a distinct ordinal, so the pinned row itself is never
+    // overwritten by accepted data either.
+    let mut resumed_message = capture_message("pinned", 4, 3);
+    resumed_message.ordinal = 5;
+    resumed_message.message_id = "pinned:2:5".into();
+    resumed_message.body_ref.as_mut().unwrap().message_id = "pinned:2:5".into();
+    let resumed = traffic
+        .ingest(batch(vec![capture_event(
+            "r3",
+            "pinned",
+            "svc",
+            resumed_message,
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(resumed.accepted, 1);
+    assert_eq!(resumed.refused, 0);
+    traffic
+        .auth
+        .db
+        .run(|db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM traffic_quota_state", [], |r| r
+                    .get::<_, i64>(0))?,
+                0,
+                "the exhaustion flag clears once a pass fits"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The pinned row was never overwritten by refused or later data.
     assert_eq!(
         traffic.message("pinned:2:1".into()).await.unwrap().unwrap()["revision"],
         1,
-        "the pinned row was not overwritten by refused data"
+        "the pinned row keeps its original revision"
     );
-    // Another service is unaffected.
+    // Another service is unaffected once the store fits again.
     let healthy = traffic
         .ingest(batch(vec![capture_event(
             "ok",
@@ -1167,30 +1275,20 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     let (traffic, path) = setup().await;
     let cap = crate::modules::traffic::ingest::projection::MAX_ROW_BYTES;
 
-    // 15 maximal fixed headers plus one tunable header: each unit of `value_len`
-    // moves the projected row by exactly one byte, so the maximal fitting size
-    // leaves < 1 byte of slack — smaller than `terminal_event_id`
+    // A preview of 0x01 bytes grows the projected row by exactly 8 bytes per
+    // payload byte (6-char `"\u0001"` text + 2 hex chars), so the maximal
+    // fitting size leaves < 8 bytes of slack — smaller than `terminal_event_id`
     // (~"capture_terminal:" + message_id + JSON key ≈ 46 B), which is what the
     // insert path adds after the projection fit.
-    let build = |value_len: usize| {
+    let build = |preview_len: usize| {
         let mut message = capture_message("flow", 4, 1);
-        let mut headers: Vec<proto::HeaderField> = (0..15)
-            .map(|index| proto::HeaderField {
-                name: format!("x-fixed-{index:02}"),
-                value: "y".repeat(4096),
-            })
-            .collect();
-        headers.push(proto::HeaderField {
-            name: "x-tunable".into(),
-            value: "x".repeat(value_len),
-        });
-        message.headers = headers;
+        message.preview = vec![0x01u8; preview_len];
         message
     };
     // Measure the row the insert path actually receives: after the projection,
     // the durable stamp and `prepare`'s refit. That is where the marker is added.
-    let measure = |value_len: usize| -> (usize, bool) {
-        let mut event = capture_event("near-terminal", "flow", "svc", build(value_len));
+    let measure = |preview_len: usize| -> (usize, bool) {
+        let mut event = capture_event("near-terminal", "flow", "svc", build(preview_len));
         event.capture_sequence = 1;
         event.spool_epoch_id = "e".repeat(128);
         let prepared = super::prepare(event, Some((1, "e".repeat(128).as_str())));
@@ -1202,11 +1300,19 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
             _ => (usize::MAX, true),
         }
     };
-    let mut value_len = 0usize;
-    while value_len < 4096 && !measure(value_len + 1).1 {
-        value_len += 1;
+    // Binary search the first truncating size; one below is maximal.
+    let mut lo = 0usize;
+    let mut hi = 65_537; // one above the ABI v3 capture window
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if measure(mid).1 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
     }
-    let (projected_len, truncated) = measure(value_len);
+    let preview_len = lo - 1;
+    let (projected_len, truncated) = measure(preview_len);
     assert!(!truncated, "the maximal fitting row must not be truncated");
     let _ = project_capture;
     // Genuinely near the cap: strictly less slack than the marker adds, so the old
@@ -1221,7 +1327,7 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     );
 
     // INSERT: terminal state, durable stamp, then the marker is added.
-    let mut terminal = build(value_len);
+    let mut terminal = build(preview_len);
     terminal.reason = "final".into();
     let mut event = capture_event("near-terminal", "flow", "svc", terminal);
     event.capture_sequence = 1;
@@ -1258,7 +1364,7 @@ async fn a_near_cap_terminal_marker_never_wedges_replay() {
     assert!(serde_json::to_vec(&stored).unwrap().len() <= cap);
 
     // UPDATE: a higher-revision terminal on the same near-cap row.
-    let mut update = build(value_len);
+    let mut update = build(preview_len);
     update.reason = "final-again".into();
     let mut event = capture_event("near-terminal-2", "flow", "svc", update);
     event.capture_sequence = 3;

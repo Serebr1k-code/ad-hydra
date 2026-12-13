@@ -8,6 +8,14 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// Hard bound of the `CHECK(length(data)<=...)` constraint on the zstd traffic
+/// tables (DECISIONS066). One row holds the compressed JSON of a whole packet:
+/// the original payload as `preview_hex` (2 chars per byte, ~131 KiB for the
+/// largest datagram) plus the lossy text preview and metadata, with headroom
+/// over [`MAX_ROW_BYTES`](crate::modules::traffic::ingest::projection) for the
+/// zstd frame overhead of an incompressible row.
+pub const ROW_CHECK_BYTES: usize = 524_288 + 512;
+
 /// One SQLite owner; at most 32 pending operations and one blocking writer.
 #[derive(Clone)]
 pub struct Database {

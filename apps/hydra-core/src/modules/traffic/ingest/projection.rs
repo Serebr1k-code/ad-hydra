@@ -13,7 +13,14 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 /// Hard cap for one stored JSON row; matches the SQLite CHECK and `hydra_zstd`.
-pub const MAX_ROW_BYTES: usize = 65_536;
+///
+/// Whole-packet capture (DECISIONS066): one row carries the original payload as
+/// `preview_hex` (2 hex chars per byte, ~131 KiB for the largest datagram) plus
+/// the lossy text preview (worst-case JSON escaping can expand the text to
+/// ~6x its byte length). 512 KiB keeps both for any real packet; only a
+/// pathological control-byte payload loses its text preview — never its
+/// authoritative `preview_hex` bytes — to the `fit()` chain.
+pub const MAX_ROW_BYTES: usize = 512 * 1024;
 /// Counted byte budget for typed decoder fields (matches `CORE_FIELD_BUDGET`).
 const FIELD_BUDGET: usize = 49_152;
 /// Ordered header/trailer entry caps (design §7.1).
@@ -889,21 +896,32 @@ mod tests {
     fn projection_truncates_in_documented_order_and_always_fits() {
         let mut worst = maximal_capture();
         // Far more content than any producer should send: the chain, not the
-        // sender, must bound the row.
+        // sender, must bound the row. The whole-packet row cap (512 KiB,
+        // DECISIONS066) plus a JSON-escaping preview (each 0x01 byte becomes a
+        // 6-char "\u0001" plus 2 hex chars = 8 bytes per payload byte) makes
+        // the preview the only content that can exceed the cap: bounded
+        // headers/trailers/fields total well under it, so the chain drops the
+        // preview first and always fits — supplemental parser content
+        // survives, the authoritative raw view loses nothing but bytes no
+        // producer could ever have bounded.
+        worst.preview = vec![0x01u8; 65_536];
         worst.headers = (0..64)
-            .map(|index| header(&format!("x-header-{index:02}"), &"d".repeat(1024)))
+            .map(|index| header(&format!("x-header-{index:02}"), &"d".repeat(4096)))
             .collect();
         let projected = project_capture(&event(&worst), &worst).unwrap();
         assert!(serde_json::to_vec(&projected.row).unwrap().len() <= MAX_ROW_BYTES);
         assert!(projected.truncation.preview);
-        assert!(projected.truncation.trailers);
+        // The bounded axes survive: only the preview was over the budget.
+        assert!(!projected.truncation.trailers);
         assert!(!projected.truncation.fields);
-        // Preview and trailers went first, so headers were only partly dropped.
         assert_eq!(projected.row["preview"], "");
         assert_eq!(projected.row["preview_truncated"], true);
-        assert!(projected.row["trailers"].as_array().unwrap().is_empty());
-        assert_eq!(projected.row["trailers_truncated"], true);
-        assert!(!projected.row["headers"].as_array().unwrap().is_empty());
+        // The authoritative original bytes survive the text-preview drop: only
+        // the lossy text (and, at the final "drop all content" step, the hex)
+        // is ever cleared.
+        let hex = projected.row["preview_hex"].as_str().unwrap();
+        assert_eq!(hex.len(), 2 * 65_536);
+        assert_eq!(projected.row["headers"].as_array().unwrap().len(), 64);
         assert!(!projected.row["fields"].as_object().unwrap().is_empty());
     }
 

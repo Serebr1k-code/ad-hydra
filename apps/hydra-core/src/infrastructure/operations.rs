@@ -11,10 +11,19 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// The only limit on saved traffic is the total stored size (operator ruling,
+/// 2026-12-13): default 1 GiB, valid range 64..65536 MiB.
+pub const DEFAULT_TRAFFIC_STORAGE_MIB: u32 = 1024;
+pub const MIN_TRAFFIC_STORAGE_MIB: u32 = 64;
+pub const MAX_TRAFFIC_STORAGE_MIB: u32 = 65536;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Settings {
-    #[serde(default = "hydra_domain::history::default_per_service_mib")]
-    pub traffic_history_per_service_mib: u32,
+    /// The maximum total compressed size of stored traffic rows across all
+    /// services, in MiB. This is the only limit on saved traffic; it applies
+    /// live (retention re-reads it per maintenance pass).
+    #[serde(default = "default_traffic_storage_mib")]
+    pub traffic_storage_mib: u32,
     #[serde(default = "hydra_compression::default_level")]
     pub traffic_history_compression_level: i32,
     #[serde(default = "default_flag_pattern")]
@@ -28,11 +37,14 @@ pub struct Settings {
     /// managed-archive destinations remain usable. A policy or request body can never widen it.
     #[serde(default)]
     pub mirror_allowlist: hydra_domain::mirroring::ApprovedCollectorAllowlist,
+    // The retired `traffic_history_per_service_mib` key is deliberately absent:
+    // `Settings` does not deny unknown fields, so existing operations files
+    // that carry it still load, and the next save drops the ignored key.
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            traffic_history_per_service_mib: hydra_domain::history::default_per_service_mib(),
+            traffic_storage_mib: DEFAULT_TRAFFIC_STORAGE_MIB,
             traffic_history_compression_level: hydra_compression::DEFAULT_LEVEL,
             flag_pattern: default_flag_pattern(),
             auto_submit_captured: false,
@@ -40,6 +52,19 @@ impl Default for Settings {
             host_runtime: None,
             mirror_allowlist: hydra_domain::mirroring::ApprovedCollectorAllowlist::default(),
         }
+    }
+}
+pub fn default_traffic_storage_mib() -> u32 {
+    DEFAULT_TRAFFIC_STORAGE_MIB
+}
+impl Settings {
+    /// The valid operator range for the total stored-traffic limit in MiB.
+    pub fn validate_storage_mib(mib: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (MIN_TRAFFIC_STORAGE_MIB..=MAX_TRAFFIC_STORAGE_MIB).contains(&mib),
+            "traffic storage must be 64..65536 MiB in total"
+        );
+        Ok(())
     }
 }
 fn default_flag_pattern() -> Option<String> {
@@ -141,12 +166,7 @@ impl Settings {
         file.take(65537).read_to_end(&mut bytes)?;
         anyhow::ensure!(bytes.len() <= 65536, "operations config exceeds 64 KiB");
         let mut settings: Self = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(
-            (hydra_domain::history::MIN_PER_SERVICE_MIB
-                ..=hydra_domain::history::MAX_PER_SERVICE_MIB)
-                .contains(&settings.traffic_history_per_service_mib),
-            "traffic history must be 1..1024 MiB per service"
-        );
+        Self::validate_storage_mib(settings.traffic_storage_mib)?;
         anyhow::ensure!(
             (hydra_compression::MIN_LEVEL..=hydra_compression::MAX_LEVEL)
                 .contains(&settings.traffic_history_compression_level),
@@ -361,11 +381,42 @@ FLAG_UNATTRIBUTED
 
     #[test]
     fn legacy_config_with_deprecated_fields_still_parses() {
+        // The retired per-service key is accepted (ignored) so existing
+        // operations files load; it no longer governs anything.
         let json = r#"{"traffic_history_per_service_mib":64,"execution_mode":"sandbox","sandbox":{"delegated_cgroup":"/x","runtime_dir":"/y","bwrap":"/b","ip":"/i","uv":"/u"},"flag_pattern":"[A-Z0-9]{31}=","auto_submit_captured":false}"#;
         let settings: Settings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.traffic_history_per_service_mib, 64);
         assert_eq!(settings.flag_pattern.as_deref(), Some("[A-Z0-9]{31}="));
         assert!(!settings.auto_submit_captured);
+    }
+
+    #[test]
+    fn default_traffic_storage_mib_is_1024() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.traffic_storage_mib, 1024);
+        assert_eq!(Settings::default().traffic_storage_mib, 1024);
+    }
+
+    #[test]
+    fn a_legacy_operations_file_with_only_the_per_service_key_loads() {
+        let json = r#"{"traffic_history_per_service_mib":128,"flag_pattern":"[A-Z0-9]{31}=","auto_submit_captured":false}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.traffic_storage_mib, 1024);
+    }
+
+    #[test]
+    fn invalid_traffic_storage_values_are_rejected() {
+        let settings = Settings {
+            traffic_storage_mib: 63,
+            ..Settings::default()
+        };
+        assert!(Settings::validate_storage_mib(settings.traffic_storage_mib).is_err());
+        let settings = Settings {
+            traffic_storage_mib: 65537,
+            ..Settings::default()
+        };
+        assert!(Settings::validate_storage_mib(settings.traffic_storage_mib).is_err());
+        assert!(Settings::validate_storage_mib(64).is_ok());
+        assert!(Settings::validate_storage_mib(65536).is_ok());
     }
 
     #[test]

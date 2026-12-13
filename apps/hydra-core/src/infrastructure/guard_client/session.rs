@@ -76,7 +76,12 @@ impl CaptureSession for GuardCaptureSession {
     ) -> SessionFuture<'_, CaptureStream> {
         Box::pin(async move {
             let channel = connect(&self.socket).await?;
+            // Whole-packet payloads (ABI v3) make one telemetry batch up to
+            // `MAX_TAIL_EVENTS` x ~66 KiB; the tonic default receive limit
+            // (4 MiB) would silently truncate that stream, so the limit is
+            // explicit and matches the Guard server's encode bound.
             let stream = guard::guard_telemetry_client::GuardTelemetryClient::new(channel)
+                .max_decoding_message_size(16 * 1024 * 1024)
                 .stream_telemetry(request(v1::StreamTelemetryRequest {
                     max_events_per_batch: max_batch_events,
                     capture_protocol_version: CAPTURE_PROTOCOL_VERSION,
