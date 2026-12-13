@@ -1137,3 +1137,76 @@ async fn packet_size_filter_matches_a_single_packet_within_inclusive_bounds() {
     drop(t);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Lab defect (2026-12-13 staged build, finding 4): Core startup must seed the
+/// system flag pattern from the operations settings into Traffic **before**
+/// ingest starts, without any settings save. The save path still refreshes the
+/// pattern live; an absent or invalid pattern means no marking.
+#[tokio::test]
+async fn startup_seeds_the_system_flag_pattern_before_ingest_without_a_save() {
+    let (traffic, path) = setup().await;
+    // Startup wiring: compile the operations file's pattern with the same
+    // bounded compile the save path uses and install it before any ingest.
+    let settings = crate::infrastructure::operations::Settings::default();
+    let traffic = crate::app::seed_startup_flag_pattern(traffic, settings.flag_pattern);
+    assert_eq!(
+        traffic.flag_pattern().as_deref(),
+        Some("[A-Z0-9]{31}="),
+        "the operations pattern must be active before ingest starts"
+    );
+
+    // A stream whose stored text matches the pattern is marked on ingest.
+    traffic
+        .ingest(proto::EventBatch {
+            events: vec![
+                proto::Event {
+                    event_id: "open-flagged".into(),
+                    flow_id: "flagged".into(),
+                    service_id: "svc".into(),
+                    payload: Some(Payload::FlowOpened(proto::FlowOpened {
+                        transport: 1,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                proto::Event {
+                    event_id: "msg-flagged".into(),
+                    flow_id: "flagged".into(),
+                    service_id: "svc".into(),
+                    payload: Some(Payload::Message(proto::ParsedMessage {
+                        message_id: "flagged:2:1".into(),
+                        direction: 2,
+                        fields: Some(proto::FieldObject {
+                            fields: std::collections::HashMap::from([(
+                                "utf8.text".into(),
+                                proto::FieldValue {
+                                    value: Some(proto::field_value::Value::StringValue(format!(
+                                        "secret {}= done",
+                                        "X".repeat(31)
+                                    ))),
+                                },
+                            )]),
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let page = traffic.flows(Query::default()).await.unwrap();
+    let flagged = page
+        .items
+        .iter()
+        .find(|flow| flow["flow_id"] == "flagged")
+        .expect("flagged stream listed");
+    assert_eq!(
+        flagged["has_flag"], true,
+        "a matching stream is marked with the startup-seeded pattern"
+    );
+
+    drop(traffic);
+    std::fs::remove_dir_all(path).unwrap();
+}

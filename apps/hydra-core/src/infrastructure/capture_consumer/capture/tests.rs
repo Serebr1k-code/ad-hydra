@@ -3159,3 +3159,315 @@ async fn a_ready_session_without_a_source_cannot_commit() {
     drop(traffic);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Lab defects (2026-12-13 staged build, finding 3): a broken session (Guard
+// restart, h2 error) must re-request the unacknowledged backlog from the last
+// committed sequence and commit it without waiting for new traffic.
+// ---------------------------------------------------------------------------
+
+/// A scripted session whose `open` answers differ per call, so one test can
+/// drive a session break plus the post-restart replay.
+struct RestartSession {
+    /// One script per `open` call, consumed in order. Each script is a fixed
+    /// stream the session yields, then ends.
+    scripts: Mutex<Vec<Vec<Result<proto::EventBatch, tonic::Status>>>>,
+    opened: Mutex<Vec<(Option<String>, u64, u32)>>,
+}
+
+impl RestartSession {
+    fn new(scripts: Vec<Vec<Result<proto::EventBatch, tonic::Status>>>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts),
+            opened: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn opened(&self) -> Vec<(Option<String>, u64, u32)> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+impl CaptureSession for RestartSession {
+    fn readiness(&self) -> SessionFuture<'_, CaptureReadiness> {
+        Box::pin(async move {
+            Ok(CaptureReadiness::ready(CaptureSource::guard(
+                "guard-instance",
+            )))
+        })
+    }
+
+    fn open(
+        &self,
+        epoch: Option<String>,
+        after: u64,
+        max_batch_events: u32,
+    ) -> SessionFuture<'_, CaptureStream> {
+        self.opened
+            .lock()
+            .unwrap()
+            .push((epoch, after, max_batch_events));
+        let script = self.scripts.lock().unwrap().pop().unwrap_or_default();
+        Box::pin(async move { Ok(Box::pin(tokio_stream::iter(script)) as CaptureStream) })
+    }
+}
+
+fn events_from_to(epoch: &str, first: u64, last: u64) -> Vec<proto::Event> {
+    (first..=last)
+        .map(|seq| event(seq, epoch, &format!("flow{seq}"), 4, 1))
+        .collect()
+}
+
+/// The live lab sequence: the stream breaks after delivering a prefix, the
+/// Guard restarts with the same spool epoch, and the second stream carries the
+/// unacknowledged backlog. The backlog must be committed with no new traffic.
+#[tokio::test]
+async fn a_session_break_replays_the_unacked_backlog_without_new_traffic() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let session = Arc::new(RestartSession::new(vec![
+        // Second `open`: post-restart replay of the backlog from the committed
+        // cursor, then the stream ends (the Guard stays idle).
+        vec![Ok(batch("epoch", events_from_to("epoch", 4, 6)))],
+        // First `open`: fresh Core at sequence 0; the stream breaks with an
+        // h2-style status after delivering events 1..=3.
+        vec![
+            Ok(batch("epoch", events_from_to("epoch", 1, 3))),
+            Err(tonic::Status::unavailable("h2 connection reset")),
+        ],
+    ]));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+    // The first session ends with the injected transport error, exactly as the
+    // supervisor observes it; the supervisor then reconnects.
+    let _ = consumer.session().await;
+    consumer.session().await.unwrap();
+
+    assert_eq!(
+        session.opened(),
+        vec![
+            (None, 0, ConsumerConfig::default().max_batch_events as u32),
+            (
+                Some("epoch".into()),
+                3,
+                ConsumerConfig::default().max_batch_events as u32
+            ),
+        ],
+        "the second session must re-request from the last committed sequence, per epoch"
+    );
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(6),
+        "the replayed backlog must be committed without waiting for new traffic"
+    );
+    assert_eq!(
+        traffic.flows(Query::default()).await.unwrap().items.len(),
+        6,
+        "every generated event must reach SQLite after the restart"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The in-flight shape: the stream breaks while the writer still holds
+/// out-of-order events in the reorder window. The new session must re-request
+/// from the committed cursor, and the re-delivered backlog must commit.
+#[tokio::test]
+async fn a_session_break_replays_events_held_in_the_reorder_window() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let session = Arc::new(RestartSession::new(vec![
+        // Post-restart replay: the spool still owns everything unacked, so the
+        // backlog starts at 1 and covers the previously held range too.
+        vec![Ok(batch("epoch", events_from_to("epoch", 1, 5)))],
+        // First stream: event 1 never arrived (replay/tail handoff), 2..=5 are
+        // held uncommitted, then the stream breaks.
+        vec![
+            Ok(batch("epoch", events_from_to("epoch", 2, 5))),
+            Err(tonic::Status::unavailable("h2 connection reset")),
+        ],
+    ]));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+    let _ = consumer.session().await;
+    consumer.session().await.unwrap();
+
+    // Nothing was committed, so no durable epoch exists yet and the re-request
+    // opens at no epoch and cursor 0 — the spool replays everything unacked.
+    assert_eq!(
+        session.opened()[1],
+        (None, 0, ConsumerConfig::default().max_batch_events as u32),
+        "nothing was committed, so the re-request starts at the committed cursor 0"
+    );
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(5),
+        "the re-delivered backlog must commit the previously held events"
+    );
+    assert_eq!(
+        traffic.flows(Query::default()).await.unwrap().items.len(),
+        5,
+        "held in-flight events must reach SQLite after the resync"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The overflow shape the lab hits with whole-packet bursts: the window
+/// overflows mid-stream, the writer commits the contiguous prefix, the session
+/// resyncs, and the Guard replays the dropped tail from the committed cursor.
+/// Every event must land in SQLite with no new traffic after the resync.
+#[tokio::test]
+async fn an_overflow_resync_replays_the_dropped_tail_from_the_committed_cursor() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    // 300 events with the head missing in the first stream: the window fills,
+    // overflows, and the session must end so the dropped range is re-requested.
+    let cap = ConsumerConfig::default().max_batch_events as u64;
+    let chunks = |first: u64, last: u64| {
+        let mut chunks: Vec<Result<proto::EventBatch, tonic::Status>> = Vec::new();
+        let mut start = first;
+        while start <= last {
+            chunks.push(Ok(batch(
+                "epoch",
+                events_from_to("epoch", start, (start + cap - 1).min(last)),
+            )));
+            start += cap;
+        }
+        chunks
+    };
+    let session = Arc::new(RestartSession::new(vec![
+        // Second open: the Guard still owns everything unacked, so the replay
+        // starts at 1 and carries the previously dropped tail. Stream ends.
+        chunks(1, 300),
+        // First open: event 1 is missing (replay/tail handoff), 2..=300 arrive.
+        chunks(2, 300),
+    ]));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+    let _ = consumer.session().await;
+    consumer.session().await.unwrap();
+
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(300),
+        "the replayed backlog must commit every event, including the dropped tail"
+    );
+    let flows: i64 = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok(
+                db.query_row("SELECT COUNT(*) FROM traffic_flows_zstd", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        flows, 300,
+        "every event, including the dropped tail, must reach SQLite"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Deterministic multi-session stress: a backlog broken into wire-size chunks,
+/// delivered over repeated broken sessions whose scripts are consumed in the
+/// driver's order (the adapter pops them LIFO), each session re-delivering a
+/// duplicated chunk from below the committed cursor. Every session is driven
+/// under a watchdog, so a consumer stall — what the lab saw as "rows only land
+/// from later traffic or never" — fails here instead of hanging.
+#[tokio::test]
+async fn a_backlog_survives_repeated_session_breaks_without_a_stall() {
+    let (traffic, path) = setup().await;
+    let ack = Arc::new(Recorder::default());
+    let total = 600u64;
+
+    // Seed: one committed prefix so a durable epoch/cursor exists, like the lab.
+    let seed = Arc::new(RestartSession::new(vec![vec![Ok(batch(
+        "epoch",
+        events_from_to("epoch", 1, 3),
+    ))]]));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        seed.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+    consumer.session().await.unwrap();
+    assert_eq!(cursor(&traffic, "epoch").await, Some(3));
+
+    // Break schedule: each session re-delivers a duplicated chunk from below
+    // the committed cursor (the spool replays from its acked floor), advances
+    // part of the backlog, then breaks mid-stream like an h2 reset. The final
+    // session completes the backlog and ends cleanly.
+    let mut scripts: Vec<Vec<Result<proto::EventBatch, tonic::Status>>> = Vec::new();
+    let mut from = 3u64;
+    while from < total {
+        let end = (from + 128).min(total);
+        let mut script = Vec::new();
+        if from > 3 {
+            script.push(Ok(batch("epoch", events_from_to("epoch", from - 2, from))));
+        }
+        script.push(Ok(batch("epoch", events_from_to("epoch", from + 1, end))));
+        if end < total {
+            script.push(Err(tonic::Status::unavailable("h2 connection reset")));
+        }
+        from = end;
+        scripts.push(script);
+    }
+    scripts.reverse();
+    let session = Arc::new(RestartSession::new(scripts));
+    let consumer = CaptureConsumer::new(
+        traffic.clone(),
+        session.clone(),
+        ack.clone(),
+        CancellationToken::new(),
+        ConsumerConfig::default(),
+    );
+    // Drive one session per script; a transport error ends the session the way
+    // the supervisor observes it.
+    let scripted = session.scripts.lock().unwrap().len();
+    for index in 0..scripted {
+        let outcome = tokio::time::timeout(Duration::from_secs(10), consumer.session()).await;
+        assert!(
+            outcome.is_ok(),
+            "session {index} stalled the consumer (watchdog timeout)"
+        );
+    }
+
+    assert_eq!(
+        cursor(&traffic, "epoch").await,
+        Some(total),
+        "every backlog event must eventually be committed across the session breaks"
+    );
+    let flows: i64 = traffic
+        .auth
+        .db
+        .run(|db| {
+            Ok(
+                db.query_row("SELECT COUNT(*) FROM traffic_flows_zstd", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(flows, 600, "no backlog event may be skipped by a resync");
+    std::fs::remove_dir_all(path).unwrap();
+}

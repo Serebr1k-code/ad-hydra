@@ -68,6 +68,19 @@ async fn load_snapshot(path: &std::path::Path) -> anyhow::Result<hydra_domain::S
     Ok(snapshot)
 }
 
+/// Startup seeding (lab finding 4, 2026-12-13): the system flag pattern from
+/// the operations settings is compiled with the same bounded compile the
+/// settings save path uses and installed into Traffic **before** ingest
+/// starts. A changed pattern still applies live on save
+/// (`Traffic::refresh_flag_pattern`); an absent or invalid pattern means no
+/// marking.
+pub fn seed_startup_flag_pattern(
+    traffic: crate::modules::traffic::Traffic,
+    flag_pattern: Option<String>,
+) -> crate::modules::traffic::Traffic {
+    traffic.with_highlight_pattern(flag_pattern)
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
@@ -149,9 +162,13 @@ pub async fn run() -> anyhow::Result<()> {
                 settings.mirror_allowlist.clone(),
             )
             .await?;
-            let mut traffic = crate::modules::traffic::Traffic::open(auth.clone())
+            let traffic = crate::modules::traffic::Traffic::open(auth.clone())
                 .await?
                 .with_guard_socket(args.guard_socket.clone());
+            // The operations file's flag pattern is active from the first
+            // captured stream: seed it before any ingest starts (lab finding 4).
+            // A settings save still refreshes the pattern live.
+            let mut traffic = seed_startup_flag_pattern(traffic, settings.flag_pattern.clone());
             // r12: one bounded capture-consumer probe for the whole process, read
             // from `HYDRA_CONSUMER_PROBE` exactly once. Deliberately NOT the r11
             // `HYDRA_CAPTURE_PROBE_PATH` switch, which also enables `IngestTrace`
