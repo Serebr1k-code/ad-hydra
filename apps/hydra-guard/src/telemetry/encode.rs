@@ -262,7 +262,7 @@ fn coverage(message: &MessageEvent) -> CaptureCoverage {
 ///
 /// The reference describes the bytes Guard actually retains and can serve, which
 /// is the bounded captured prefix — never the original transport length. A 2 KiB
-/// segment captured as 128 bytes therefore advertises generation 128, and a body
+/// segment captured as 512 bytes therefore advertises generation 512, and a body
 /// request for 2048 is refused instead of claiming bytes that do not exist.
 fn body_ref(message: &MessageEvent, retained_len: u64) -> CaptureBodyRef {
     CaptureBodyRef {

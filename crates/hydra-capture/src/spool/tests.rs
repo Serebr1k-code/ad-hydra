@@ -11,6 +11,7 @@ use super::{
     offsets::record_offsets,
     state::{Gate, RangeState},
 };
+use crate::EVENT_ENCODED_MAX;
 use hydra_wire::v1::{self, event::Payload};
 use std::sync::Mutex;
 use std::{
@@ -48,6 +49,14 @@ fn event(service: &str, state: i32, payload: usize) -> v1::Event {
         })),
         ..Default::default()
     }
+}
+
+/// An event whose encoded size is above the admission cap. The encoded size is
+/// the payload plus a small metadata envelope, so the cap-plus-headroom payload
+/// is refused at admission. Whole-packet events (up to ~66 KiB, DECISIONS066)
+/// are admitted by `EVENT_ENCODED_MAX`; this fixture stays above it.
+fn oversize_event(service: &str, state: i32) -> v1::Event {
+    event(service, state, EVENT_ENCODED_MAX + 1024)
 }
 
 fn final_event(service: &str, event_id: &str) -> v1::Event {
@@ -163,7 +172,7 @@ fn sequence_is_assigned_only_on_append() {
         super::AdmissionOutcome::Admitted
     );
     assert_eq!(
-        spool.try_admit(event("svc", 3, 70_000)),
+        spool.try_admit(oversize_event("svc", 3)),
         super::AdmissionOutcome::Oversize
     );
     // The writer is paused: admission assigned no sequence.
@@ -318,6 +327,24 @@ fn an_observer_sees_attempt_then_admission_then_assignment_then_durability() {
     cleanup(&path);
 }
 
+/// Whole-packet capture (DECISIONS066): one event carrying the largest
+/// possible transport payload (65 507-byte datagram) is admitted by the
+/// widened per-event cap; the old 64 KiB cap refused it as `Oversize`.
+#[test]
+fn a_whole_packet_event_is_admitted_by_the_widened_cap() {
+    let (path, config) = temp_config(1024 * 1024);
+    let spool = CaptureSpool::open(&config).unwrap();
+    assert_eq!(
+        spool.try_admit(event("svc", 3, 65_507)),
+        super::AdmissionOutcome::Admitted
+    );
+    spool.flush_for_test();
+    assert_eq!(spool.status().durable_seq, 1);
+    assert_eq!(spool.loss().admission_oversize, 0);
+    drop(spool);
+    cleanup(&path);
+}
+
 #[test]
 fn an_oversized_event_is_attempted_then_dropped_without_a_sequence() {
     let (path, config) = temp_config(1024 * 1024);
@@ -325,7 +352,7 @@ fn an_oversized_event_is_attempted_then_dropped_without_a_sequence() {
     let spool = CaptureSpool::open_with_observer(&config, recorder.clone()).unwrap();
 
     assert_eq!(
-        spool.try_admit(event("svc", 3, 70_000)),
+        spool.try_admit(oversize_event("svc", 3)),
         super::AdmissionOutcome::Oversize
     );
     let seen = recorder.snapshot();

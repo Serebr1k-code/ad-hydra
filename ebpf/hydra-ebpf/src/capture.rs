@@ -13,6 +13,14 @@ use hydra_ebpf_common::{
 
 /// Zero payload tail for clearing a fresh ring reservation with one
 /// constant-size copy (a dynamic memset would not be verifier-friendly).
+///
+/// This is 64 KiB of `.rodata`; the per-packet clear is lowered into a
+/// `bpf_loop` with a constant 65 536-iteration bound (approved in
+/// `scripts/build-ebpf.sh`), which the kernel verifier bounds by its iteration
+/// argument. The cost is documented in DECISIONS066: whole-packet capture
+/// trades a fixed clear for deterministic records; an operator who needs the
+/// last bit of per-packet budget can lower `CONFIG_CAPTURE_BYTES`, but the
+/// clear itself stays constant so the emitted code keeps its proven shape.
 
 const ZERO_PAYLOAD_TAIL: [u8; MAX_CAPTURE_BYTES] = [0; MAX_CAPTURE_BYTES];
 
@@ -114,7 +122,7 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     bump(COUNTER_SCOPE_MATCHED);
 
     // Reserve the record first and use its payload tail as the read buffer: a
-    // 592-byte record cannot exist on the 512-byte BPF stack, and ring memory
+    // 65 616-byte record cannot exist on the 512-byte BPF stack, and ring memory
     // is verifier-tracked destination memory, so no per-CPU staging map is
     // needed. A failed reserve is explicit capture loss.
     let Some(mut entry) = EVENTS.reserve_bytes(hydra_ebpf_common::EVENT_SIZE, 0) else {

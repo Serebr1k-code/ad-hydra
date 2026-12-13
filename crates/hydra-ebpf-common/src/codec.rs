@@ -163,7 +163,11 @@ impl CaptureHeader {
 }
 
 impl CaptureEvent {
-    /// Encode this event as the 208-byte little-endian wire form.
+    /// Encode this event as its 65 616-byte little-endian wire form.
+    ///
+    /// The returned array is 64 KiB of payload; callers in production reuse a
+    /// single buffer or write into a reserved ring slot instead of stacking
+    /// copies of this value.
     #[must_use]
     pub fn to_wire(&self) -> [u8; EVENT_SIZE] {
         let mut out = [0u8; EVENT_SIZE];
@@ -173,6 +177,9 @@ impl CaptureEvent {
     }
 
     /// Decode an event without validating the header.
+    ///
+    /// The returned value owns a 64 KiB payload array; like [`CaptureEvent::to_wire`]
+    /// it is intended for tests and one-shot tooling, never for a per-packet loop.
     ///
     /// # Errors
     ///
@@ -195,7 +202,8 @@ impl CaptureEvent {
     }
 }
 
-/// Decode and validate one exact 208-byte ring-buffer record.
+/// Decode and validate one exact [`EVENT_SIZE`](crate::EVENT_SIZE)-byte
+/// ring-buffer record.
 ///
 /// The returned [`DecodedCapture`] borrows exactly `header.captured_len` bytes
 /// of payload from `bytes`. Bytes after the captured preview are ignored even

@@ -29,8 +29,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 /// Bounded preview length from the capture design. The decoder refuses a longer
-/// record rather than truncating silently; the kernel never sends one. Widen in
-/// lockstep with `hydra_ebpf_common::MAX_CAPTURE_BYTES` (ABI v2, 128 -> 512).
+/// record rather than truncating silently; the kernel never sends one. The ABI
+/// v3 window (65 536) covers every representable `u16` payload, so a record
+/// always carries the whole packet unless the operator lowered the kernel
+/// capture length; this constant widens in lockstep with
+/// `hydra_ebpf_common::MAX_CAPTURE_BYTES`.
 pub const MAX_PREVIEW_BYTES: usize = hydra_ebpf_common::MAX_CAPTURE_BYTES;
 
 /// One decoded ABI record, already validated for internal consistency.

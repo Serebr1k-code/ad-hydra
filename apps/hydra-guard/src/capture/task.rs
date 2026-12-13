@@ -376,7 +376,10 @@ mod tests {
     use hydra_ebpf_common::{CaptureHeader, KIND_CAPTURE};
     use std::sync::Arc;
 
-    fn pipeline(name: &str) -> (std::path::PathBuf, Arc<CapturePipeline>) {
+    fn pipeline_with_preview(
+        name: &str,
+        preview_cap: usize,
+    ) -> (std::path::PathBuf, Arc<CapturePipeline>) {
         let directory = std::env::temp_dir().join(format!(
             "hydra-guard-task-{name}-{}-{}",
             std::process::id(),
@@ -405,9 +408,13 @@ mod tests {
             spool,
             crate::history::HistoryStore::new(crate::history::HistoryConfig::default()).unwrap(),
             Arc::new(crate::telemetry::NullMirror),
-            128,
+            preview_cap,
         ));
         (directory, pipeline)
+    }
+
+    fn pipeline(name: &str) -> (std::path::PathBuf, Arc<CapturePipeline>) {
+        pipeline_with_preview(name, 128)
     }
 
     fn scope() -> ScopeIndex {
@@ -432,7 +439,8 @@ mod tests {
     }
 
     fn abi_record(flags: u8, seq: u32, payload: &[u8], payload_len: u16) -> Vec<u8> {
-        let mut bytes = [0u8; hydra_ebpf_common::MAX_CAPTURE_BYTES];
+        // 64 KiB payload window: allocate on the heap, never as a stack array.
+        let mut bytes = vec![0u8; hydra_ebpf_common::MAX_CAPTURE_BYTES];
         bytes[..payload.len()].copy_from_slice(payload);
         let mut address = [0u8; 16];
         address[..4].copy_from_slice(&[10, 213, 77, 2]);
@@ -530,6 +538,74 @@ mod tests {
         assert_eq!(counters.drain.normalized, 2);
         assert_eq!(counters.flow_events, 2, "FlowOpened + one CaptureMessage");
         assert_eq!(counters.events_published, 2);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// Whole-packet capture (ABI v3, DECISIONS066): a 60 KiB kernel record must
+    /// pass decode -> flows -> telemetry encode with **no truncation at any
+    /// stage**, and the durable event must be admitted (never `Oversize`).
+    #[tokio::test]
+    async fn a_60kib_packet_flows_and_encodes_without_truncation() {
+        let (directory, pipeline) =
+            pipeline_with_preview("whole-packet", crate::capture::MAX_PREVIEW_BYTES);
+        let mut task = task(pipeline.clone());
+        const PAYLOAD_LEN: usize = 60 * 1024;
+        let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|index| (index % 251) as u8).collect();
+        let mut source = Scripted {
+            records: vec![
+                abi_record(crate::flows::TCP_FLAG_SYN, 1, &[], 0),
+                abi_record(crate::flows::TCP_FLAG_ACK, 2, &payload, PAYLOAD_LEN as u16),
+            ],
+        };
+        assert_eq!(task.drain_once(&mut source, &scope(), 1_000), 2);
+        let counters = task.counters();
+        assert_eq!(counters.drain.normalized, 2);
+        assert_eq!(
+            counters.events_published, 2,
+            "flow open + whole-packet message are both admitted"
+        );
+
+        // Read the durable events back: this is the exact wire shape Core receives.
+        use prost::Message as _;
+        let spool = pipeline.spool();
+        spool.flush_for_test();
+        let epoch = spool.epoch().to_owned();
+        let batches = spool.replay(&epoch, 0, 256).await.unwrap();
+        let mut events = batches
+            .iter()
+            .flat_map(|batch| batch.events.iter())
+            .filter(|event| {
+                matches!(
+                    &event.payload,
+                    Some(hydra_wire::v1::event::Payload::Capture(_))
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "one capture message on the wire");
+        let event = events.remove(0);
+        let Some(hydra_wire::v1::event::Payload::Capture(message)) = &event.payload else {
+            unreachable!("filtered above");
+        };
+        assert_eq!(message.preview.len(), PAYLOAD_LEN, "no preview truncation");
+        assert!(
+            message
+                .preview
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == (index % 251) as u8),
+            "the payload bytes must survive byte-identically"
+        );
+        assert!(!message.preview_truncated, "no coverage truncation flag");
+        assert_eq!(message.generation, PAYLOAD_LEN as u64);
+        assert_eq!(message.prefix_len, PAYLOAD_LEN as u64);
+        assert_eq!(message.body_bytes_seen, PAYLOAD_LEN as u64);
+        assert!(
+            event.encoded_len() <= hydra_capture::EVENT_ENCODED_MAX,
+            "one whole-packet event must fit the durable per-event cap"
+        );
+        drop(task);
+        drop(pipeline);
         std::fs::remove_dir_all(directory).ok();
     }
 

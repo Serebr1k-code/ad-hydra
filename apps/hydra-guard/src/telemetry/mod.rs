@@ -87,8 +87,9 @@ pub struct CapturePipeline {
     mirror: Arc<dyn MirrorSink>,
     producer_ordinal: AtomicU64,
     stats: Mutex<PipelineStats>,
-    /// Maximum bytes of a retained/served prefix. The kernel ABI preview is
-    /// fixed at 128; this bounds what Guard keeps and advertises to Core.
+    /// Maximum bytes of a retained/served prefix. The kernel ABI v3 window is
+    /// 65 536 (the whole packet by default); this bounds what Guard keeps and
+    /// advertises to Core.
     preview_cap: usize,
     /// Optional rule evaluator. Set once Core applies a rule snapshot; when
     /// absent, publishing behaves exactly as before. Evaluation never blocks

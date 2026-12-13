@@ -9,6 +9,48 @@
 pub mod mirror;
 pub mod scope;
 
+/// Guard's `[relay]` settings (DECISIONS067): the unprivileged redirect-port
+/// range its relay listeners bind. Guard never binds a service port; it binds
+/// a high redirect port and an owned nftables table redirects the service's
+/// interface + port (+ address) there.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayConfig {
+    /// Lowest redirect port Guard may bind. Unprivileged (≥1024) by default.
+    pub redirect_port_min: u16,
+    /// Highest redirect port Guard may bind.
+    pub redirect_port_max: u16,
+}
+
+/// The compiled default redirect-port range: high, unprivileged and far from
+/// typical service ports.
+pub const DEFAULT_REDIRECT_PORT_MIN: u16 = 20000;
+pub const DEFAULT_REDIRECT_PORT_MAX: u16 = 29999;
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            redirect_port_min: DEFAULT_REDIRECT_PORT_MIN,
+            redirect_port_max: DEFAULT_REDIRECT_PORT_MAX,
+        }
+    }
+}
+
+impl RelayConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            (1024..=65535).contains(&self.redirect_port_min)
+                && (1024..=65535).contains(&self.redirect_port_max),
+            "[relay].redirect_port_* must be unprivileged ports 1024..=65535"
+        );
+        ensure!(
+            self.redirect_port_min <= self.redirect_port_max,
+            "[relay].redirect_port_min must not exceed redirect_port_max"
+        );
+        Ok(())
+    }
+}
+
 use crate::flows::Limits as FlowLimits;
 use anyhow::{Context, ensure};
 use hydra_domain::ServiceSnapshot;
@@ -33,8 +75,9 @@ pub struct CaptureConfig {
     /// memory-only; there is no on-disk history root.
     pub history_bytes: u64,
     pub history_ttl_ms: u64,
-    /// Maximum retained/served prefix. The kernel ABI v2 preview is capped at
-    /// 512; this bounds what Guard keeps and advertises to Core (64..=512).
+    /// Maximum retained/served prefix. The kernel ABI v3 window covers the
+    /// whole packet (65 536); this bounds what Guard keeps and advertises to
+    /// Core (64..=65536). Lowering it is an operator decision, never a default.
     pub preview_bytes: u32,
     pub max_flows: usize,
     pub tcp_idle_ms: u64,
@@ -145,7 +188,8 @@ impl CaptureConfig {
         );
         ensure!(
             (64..=crate::capture::MAX_PREVIEW_BYTES as u32).contains(&self.preview_bytes),
-            "preview_bytes must be 64..=512"
+            "preview_bytes must be 64..={}",
+            crate::capture::MAX_PREVIEW_BYTES
         );
         ensure!(
             self.stream_window_bytes <= crate::flows::table::MAX_STREAM_WINDOW_BYTES,
@@ -263,8 +307,9 @@ pub struct KernelConfig {
     /// different kernel source is refused instead of loaded.
     pub expected_object_sha256: Option<String>,
     /// Capture length published to the kernel `CONFIG` map at every apply, in
-    /// bytes. Clamped to the ABI window (64..=512), same range as
-    /// `capture.preview_bytes`; the default is the ABI default.
+    /// bytes. Clamped to the ABI window (64..=65536), same range as
+    /// `capture.preview_bytes`; the default is the ABI default (the whole
+    /// packet).
     pub capture_bytes: u32,
 }
 
@@ -287,7 +332,8 @@ impl KernelConfig {
         }
         ensure!(
             (64..=crate::capture::MAX_PREVIEW_BYTES as u32).contains(&self.capture_bytes),
-            "kernel capture_bytes must be 64..=512"
+            "kernel capture_bytes must be 64..={}",
+            crate::capture::MAX_PREVIEW_BYTES
         );
         Ok(())
     }
@@ -313,6 +359,11 @@ pub struct Config {
     /// nft table. `capture` TCX programs are never modified by it.
     #[serde(default)]
     pub inline: InlineConfig,
+    /// Relay redirect ports (DECISIONS067): the unprivileged high-port range
+    /// Guard's relay listeners bind, with the owned `hydra_relay_*` nftables
+    /// table redirecting service ports there. Guard never binds a service port.
+    #[serde(default)]
+    pub relay: RelayConfig,
     pub snapshot: ServiceSnapshot,
     /// Locally trusted approved-collector allowlist. Never accepted from a
     /// client; a Core snapshot is revalidated against it.
@@ -332,6 +383,7 @@ impl Default for Config {
             kernel: KernelConfig::default(),
             mirror: MirrorConfig::default(),
             inline: InlineConfig::default(),
+            relay: RelayConfig::default(),
             snapshot: ServiceSnapshot::default(),
             mirror_trust: mirror::MirrorTrustConfig::default(),
         }
@@ -393,6 +445,7 @@ impl Config {
         self.mirror.validate()?;
         self.mirror_trust.validate()?;
         self.inline.validate()?;
+        self.relay.validate()?;
         if self.inline.enabled && !cfg!(feature = "inline") {
             return Err(anyhow::anyhow!(
                 "[inline].enabled requires a build with the inline feature"
@@ -448,7 +501,14 @@ mod tests {
         assert!(!Config::default().mirror.enabled, "mirroring defaults off");
         assert_eq!(capture.spool_quota_bytes, 64 * 1024 * 1024);
         assert_eq!(capture.history_bytes, 32 * 1024 * 1024);
-        assert_eq!(capture.preview_bytes, 512);
+        assert_eq!(
+            capture.preview_bytes,
+            hydra_ebpf_common::MAX_CAPTURE_BYTES as u32
+        );
+        assert_eq!(
+            capture.preview_bytes, 65_536,
+            "the default is the whole packet"
+        );
         assert_eq!(capture.max_flows, 256);
         assert_eq!(capture.out_of_order_segments, 32);
         assert_eq!(capture.reassembly_window_bytes, 64 * 1024);
@@ -498,12 +558,39 @@ mod tests {
         assert!(equal.validate().is_ok());
     }
 
+    /// RED (DECISIONS067): the redirect-port range must be unprivileged and
+    /// ordered; the defaults are 20000..=29999.
+    #[test]
+    fn relay_redirect_ports_must_be_unprivileged_and_ordered() {
+        let relay = RelayConfig::default();
+        assert_eq!(relay.redirect_port_min, 20_000);
+        assert_eq!(relay.redirect_port_max, 29_999);
+        relay.validate().unwrap();
+        let mut config = Config::default();
+        config.relay.redirect_port_min = 80;
+        assert!(config.validate().is_err());
+        config.relay = RelayConfig::default();
+        config.relay.redirect_port_max = 65_535;
+        assert!(config.validate().is_ok());
+        config.relay.redirect_port_max = 29_999;
+        config.relay.redirect_port_min = 30_000;
+        assert!(config.validate().is_err(), "min above max is refused");
+        config.relay.redirect_port_min = 29_999;
+        assert!(config.validate().is_ok());
+    }
+
     #[test]
     fn rejects_out_of_range_capture_bounds() {
         let mut config = Config::default();
-        config.capture.preview_bytes = 4096;
+        // Above the ABI v3 window is invalid; 4096 and the window itself are valid.
+        config.capture.preview_bytes = hydra_ebpf_common::MAX_CAPTURE_BYTES as u32 + 1;
         assert!(config.validate().is_err());
-        config.capture.preview_bytes = 512;
+        config.capture.preview_bytes = 65_536;
+        assert!(config.validate().is_ok());
+        config.kernel.capture_bytes = 65_537;
+        assert!(config.validate().is_err());
+        config.kernel.capture_bytes = 65_536;
+        assert!(config.validate().is_ok());
         config.capture.spool_quota_bytes = 1024;
         assert!(config.validate().is_err());
         config.capture.spool_quota_bytes = 64 * 1024 * 1024;

@@ -39,9 +39,9 @@ from __future__ import annotations
 import re
 import sys
 
-# ABI v2 record geometry (keep in sync with crates/hydra-ebpf-common).
+# ABI v3 record geometry (keep in sync with crates/hydra-ebpf-common).
 HEADER_SIZE = 80
-MAX_CAPTURE_BYTES = 512
+MAX_CAPTURE_BYTES = 65_536
 
 STORE_RE = re.compile(r"\*\((u8|u16|u32|u64) \*\)\(r(\d+) \+ ([^)]*)\) =")
 R3_IMM_RE = re.compile(r"^\s*\d+:\s*r3 = (0x[0-9a-f]+|\d+)$")

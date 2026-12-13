@@ -25,16 +25,16 @@ const UDP_HEADER_LEN: usize = 8;
 /// make linear before its single retry.
 ///
 /// The prefix has to cover the largest link header this classifier accepts plus
-/// the largest IPv4/TCP headers and the 128-byte preview:
-/// `18 (Ethernet + one tag) + 60 (IPv4 options) + 60 (TCP options) + 128 = 266`.
-/// 320 leaves bounded headroom for an opaque link layer; the retry never asks
-/// for more than this, and never more than the packet length. A layout that
-/// still does not fit fails closed, exactly like any other nonlinear read.
-pub const MAX_PULL_BYTES: usize = 704;
+/// the largest IPv4/TCP headers and the whole captured payload:
+/// `18 (Ethernet + one tag) + 60 (IPv4 options) + 60 (TCP options)
+/// + MAX_CAPTURE_BYTES (65 536) = 65 674`. The retry never asks for more than
+/// this, and never more than the packet length. A layout that still does not
+/// fit fails closed, exactly like any other nonlinear read.
+pub const MAX_PULL_BYTES: usize = 18 + 60 + 60 + MAX_CAPTURE_BYTES;
 
 // Compile-time contract: the bound must cover the largest supported headers and
-// the full preview, and must not grow silently.
-const _: () = assert!(MAX_PULL_BYTES == 704);
+// the full payload window, and must not grow silently.
+const _: () = assert!(MAX_PULL_BYTES == 18 + 60 + 60 + MAX_CAPTURE_BYTES);
 const _: () = assert!(MAX_PULL_BYTES >= 18 + 60 + 60 + MAX_CAPTURE_BYTES);
 
 /// Packet bytes could not be read at the requested offset.
@@ -471,7 +471,7 @@ pub fn read_payload<R: PacketReader>(
 
 /// Write one capture record header into the reserved ring slot.
 ///
-/// With the ABI v2 preview the record no longer fits on the 512-byte BPF
+/// With the ABI v3 whole-payload window the record no longer fits on the 512-byte BPF
 /// stack, so the caller reserves exactly `EVENT_SIZE` ring bytes, clears the
 /// payload tail, and reads the preview into `slot[HEADER_SIZE..]` with
 /// [`read_payload`]. This function only stamps the 80-byte header (a
@@ -1072,11 +1072,7 @@ mod tests {
     #[test]
     fn event_carries_explicit_truncation_and_zero_fills_unused_bytes() {
         let packet = packet_with_payload(200);
-        let mut payload = [0u8; MAX_CAPTURE_BYTES];
-        for (index, byte) in payload.iter_mut().enumerate() {
-            *byte = index as u8;
-        }
-        // payload is index-as-u8, 512 bytes; captured is the first 128.
+        // payload is index-as-u8 across the 64 KiB window; captured is the first 128.
         let payload: [u8; MAX_CAPTURE_BYTES] = core::array::from_fn(|i| i as u8);
         let mut slot = slot_with(&payload);
         write_event(&mut slot, &packet, DIRECTION_INGRESS, 12, 99, 3, MAX_CAPTURE_BYTES, 128);
@@ -1135,8 +1131,8 @@ mod tests {
             (129, 200, 129),
             (511, 200, 200), // clamped by payload_len
             (512, 200, 200),
-            (513, 200, 200), // clamped by capture_len, not the ABI cap
-            (u16::MAX as usize, 600, 512), // clamped to the ABI cap
+            (513, 200, 200), // still only payload_len: 513 is inside the ABI v3 window
+            (u16::MAX as usize, 600, 600), // clamped by payload_len: the window is u16-wide
             (128, 4, 4), // clamped by payload_len
         ] {
             let packet = packet_with_payload(payload_len);
@@ -1150,8 +1146,8 @@ mod tests {
                 "cap {captured_in} plen {payload_len}"
             );
             assert!(
-                event.header().captured_len <= MAX_CAPTURE_BYTES as u16,
-                "captured_len must be <= 512"
+                event.header().captured_len as usize <= MAX_CAPTURE_BYTES,
+                "captured_len must be <= 65536"
             );
             assert!(
                 event.header().captured_len <= event.header().payload_len,
@@ -1498,8 +1494,18 @@ mod tests {
     }
 
     #[test]
-    fn egress_payload_boundary_511_512_513() {
-        for (len, expected) in [(511usize, 511usize), (512, 512), (513, 512)] {
+    fn egress_payload_boundary_around_the_abi_window() {
+        // The ABI v3 window (65 536) covers every representable `u16` payload,
+        // so `want = min(payload_len, capture_len)` clamps only when the
+        // operator lowered the configured capture length.
+        for (len, capture, expected) in [
+            (511usize, MAX_CAPTURE_BYTES, 511usize),
+            (512, MAX_CAPTURE_BYTES, 512),
+            (513, MAX_CAPTURE_BYTES, 513),
+            (65_493, MAX_CAPTURE_BYTES, 65_493),
+            (65_495, MAX_CAPTURE_BYTES, 65_495),
+            (65_495, 65_494, 65_494), // operator-lowered capture length clamps
+        ] {
             let payload = vec![0x5A_u8; len];
             let frame = egress_udp_full(&payload, None);
             let reader = FrameReader::egress(&frame, L2);
@@ -1507,11 +1513,11 @@ mod tests {
             assert_eq!(packet.payload_len as usize, len);
             let mut buf = [0u8; MAX_CAPTURE_BYTES];
             let captured =
-                read_payload(&reader, &packet, DIRECTION_EGRESS, MAX_CAPTURE_BYTES, &mut buf).expect("read");
-            assert_eq!(captured, expected, "len {len}");
+                read_payload(&reader, &packet, DIRECTION_EGRESS, capture, &mut buf).expect("read");
+            assert_eq!(captured, expected, "len {len} capture {capture}");
             assert!(buf[..captured].iter().all(|&b| b == 0x5A));
             // Truncation is a length property only.
-            assert_eq!(captured < len, len > MAX_CAPTURE_BYTES);
+            assert_eq!(captured < len, expected < len);
         }
     }
 
@@ -1754,7 +1760,13 @@ mod tests {
             (400, 400),
             (511, 511),
             (512, 512),
-            (513, 512),
+            (513, 513),
+            // Whole-packet captures: frag-backed payloads near the TCP/IPv4
+            // wire maximum (65 495 = 65 535 - 20 - 20) must also recover with
+            // exactly one bounded pull.
+            (60_000, 60_000),
+            (65_494, 65_494),
+            (65_495, 65_495),
         ] {
             let payload: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
             let frame = egress_tcp_full(&payload, None);

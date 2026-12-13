@@ -47,14 +47,15 @@ fn decode_err(header: CaptureHeader) -> DecodeError {
 
 #[test]
 fn header_layout_is_stable() {
-    // Layout-critical v2 values; v2-only details live in the v2 section below.
-    assert_eq!(ABI_VERSION, 2);
+    // Layout-critical v3 values; version-specific details live in the v3
+    // section below.
+    assert_eq!(ABI_VERSION, 3);
     assert_eq!(MAX_SCOPES, 32);
     assert_eq!(SCOPE_WORDS, 4);
     assert_eq!(SCOPE_TABLE_WORDS, 128);
-    assert_eq!(MAX_CAPTURE_BYTES, 512);
+    assert_eq!(MAX_CAPTURE_BYTES, 65_536);
     assert_eq!(HEADER_SIZE, 80);
-    assert_eq!(EVENT_SIZE, 592);
+    assert_eq!(EVENT_SIZE, 65_616);
 
     assert_eq!(size_of::<CaptureHeader>(), 80);
     assert_eq!(align_of::<CaptureHeader>(), 8);
@@ -80,7 +81,7 @@ fn header_layout_is_stable() {
     assert_eq!(offset_of!(CaptureHeader, cpu), 72);
     assert_eq!(offset_of!(CaptureHeader, reserved2), 76);
 
-    assert_eq!(size_of::<CaptureEvent>(), 592);
+    assert_eq!(size_of::<CaptureEvent>(), 65_616);
     assert_eq!(align_of::<CaptureEvent>(), 8);
     assert_eq!(offset_of!(CaptureEvent, header), 0);
     assert_eq!(offset_of!(CaptureEvent, bytes), 80);
@@ -90,7 +91,7 @@ fn header_layout_is_stable() {
 fn wire_encoding_is_known_little_endian_bytes() {
     let wire = valid_header().to_wire();
 
-    assert_eq!(&wire[0..2], &[0x02, 0x00], "abi_version");
+    assert_eq!(&wire[0..2], &[0x03, 0x00], "abi_version");
     assert_eq!(wire[2], 0x01, "kind");
     assert_eq!(wire[3], 0x06, "transport");
     assert_eq!(wire[4], 0x01, "direction");
@@ -158,9 +159,9 @@ fn bytes_after_the_captured_prefix_are_ignored() {
 
 #[test]
 fn wrong_lengths_are_rejected() {
-    let event = event_with(valid_header(), b"PING");
-    let wire = event.to_wire();
-    for len in [0usize, 1, 79, 80, 207, 209] {
+    let wire = event_with(valid_header(), b"PING");
+    let wire = wire.to_wire();
+    for len in [0usize, 1, 79, 80, HEADER_SIZE + 127, HEADER_SIZE + 129] {
         let mut bytes = wire.to_vec();
         bytes.resize(len, 0);
         let err = decode(&bytes).expect_err("length must be rejected");
@@ -181,10 +182,10 @@ fn wrong_lengths_are_rejected() {
 fn metadata_validation_rejects_each_invalid_field() {
     assert_eq!(
         decode_err(CaptureHeader {
-            abi_version: 3,
+            abi_version: ABI_VERSION + 1,
             ..valid_header()
         }),
-        DecodeError::UnsupportedAbiVersion(3)
+        DecodeError::UnsupportedAbiVersion(ABI_VERSION + 1)
     );
     // ABI v1 records are refused by a v2 build: one supported version, no
     // silent downgrades.
@@ -276,15 +277,9 @@ fn metadata_validation_rejects_each_invalid_field() {
 
 #[test]
 fn length_rules_are_rejected() {
-    assert_eq!(
-        decode_err(CaptureHeader {
-            captured_len: 513,
-            payload_len: 600,
-            original_len: 640,
-            ..valid_header()
-        }),
-        DecodeError::CapturedLenTooLarge(513)
-    );
+    // With a 65 536-byte window, `captured_len` (u16) can never exceed the
+    // window, so the `CapturedLenTooLarge` arm is defensive only. The length
+    // rules the wire can still violate are covered here.
     assert_eq!(
         decode_err(CaptureHeader {
             captured_len: 5,
@@ -312,27 +307,28 @@ fn a_full_preview_is_complete() {
 #[test]
 fn a_short_preview_is_explicit_partial() {
     let header = CaptureHeader {
-        payload_len: 600,
-        original_len: 640,
-        captured_len: 512,
+        payload_len: 60_000,
+        original_len: 60_040,
+        captured_len: 32_768,
         ..valid_header()
     };
-    let event = CaptureEvent {
+    let mut event = CaptureEvent {
         header,
-        bytes: [0x5A; MAX_CAPTURE_BYTES],
+        ..CaptureEvent::default()
     };
+    event.bytes[..32_768].fill(0x5A);
     let wire = event.to_wire();
     let decoded = decode(&wire).expect("partial record is valid");
     assert!(decoded.is_truncated());
-    assert_eq!(decoded.captured_len(), 512);
-    assert_eq!(decoded.truncated_bytes(), 88);
+    assert_eq!(decoded.captured_len(), 32_768);
+    assert_eq!(decoded.truncated_bytes(), 27_232);
     assert_eq!(
         decoded.coverage(),
         RecordCoverage::Partial {
-            truncated_bytes: 88
+            truncated_bytes: 27_232
         }
     );
-    assert_eq!(decoded.payload().len(), 512);
+    assert_eq!(decoded.payload().len(), 32_768);
 }
 
 #[test]
@@ -567,57 +563,104 @@ fn counter_slots_are_append_only_and_keep_abi_v1_stable() {
         assert_eq!(COUNTER_NAMES[slot as usize], name, "slot {slot}");
         assert!((slot as usize) < COUNTER_SLOTS_V1, "slot {slot}");
     }
-    // Counter slots are append-only across the ABI bump; the v2 header layout
+    // Counter slots are append-only across the ABI bump; the v3 header layout
     // is unchanged from v1 (only the payload array widened).
     const { assert!(ABI_VERSION >= 1) };
     assert_eq!(HEADER_SIZE, 80);
-    assert_eq!(EVENT_SIZE, 592);
+    assert_eq!(EVENT_SIZE, HEADER_SIZE + MAX_CAPTURE_BYTES);
 }
 
-// --- ABI v2: bounded payload extension (512-byte preview) ---
+// --- ABI v3: whole-packet capture (65 536-byte payload window) ---
 
 #[test]
-fn abi_v2_captures_up_to_512_bytes_per_record() {
-    assert_eq!(ABI_VERSION, 2);
-    assert_eq!(MAX_CAPTURE_BYTES, 512);
-    assert_eq!(EVENT_SIZE, HEADER_SIZE + 512);
+fn abi_v3_captures_the_whole_possible_packet() {
+    // payload_len is a u16: the largest transport payload IPv4 can describe is
+    // 65 535 bytes, so MAX_CAPTURE_BYTES covers every possible packet.
+    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(MAX_CAPTURE_BYTES, 65_536);
+    assert_eq!(EVENT_SIZE, HEADER_SIZE + 65_536);
     assert_eq!(size_of::<CaptureEvent>(), EVENT_SIZE);
 }
 
 #[test]
-fn v2_event_round_trips_a_full_512_byte_payload() {
+fn v3_event_round_trips_a_full_65k_payload() {
+    // 65 507 is the largest UDP datagram payload IPv4 can carry (offset 28 =
+    // minimum IPv4 header + UDP header); `original_len` is a u16, so this is
+    // the real wire maximum and it must round-trip byte-identically.
+    let captured = 65_507usize;
     let mut header = valid_header();
-    header.captured_len = MAX_CAPTURE_BYTES as u16;
-    header.payload_len = MAX_CAPTURE_BYTES as u16;
-    header.original_len = header.payload_offset + MAX_CAPTURE_BYTES as u16;
-    let payload: [u8; MAX_CAPTURE_BYTES] = core::array::from_fn(|i| (i % 251) as u8);
+    header.payload_offset = 28;
+    header.captured_len = captured as u16;
+    header.payload_len = captured as u16;
+    header.original_len = (28u32 + captured as u32) as u16;
     let mut event = CaptureEvent {
         header,
         ..CaptureEvent::default()
     };
-    event.bytes = payload;
+    for (index, byte) in event.bytes[..captured].iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
     let wire = event.to_wire();
-    let decoded = decode(&wire).expect("full preview must decode");
-    assert_eq!(decoded.payload(), &payload);
+    let decoded = decode(&wire).expect("full payload must decode");
+    assert_eq!(decoded.captured_len(), captured);
+    assert_eq!(decoded.payload_len(), captured);
     assert!(!decoded.is_truncated());
-}
-
-#[test]
-fn v2_still_rejects_captured_len_over_512() {
-    let mut header = valid_header();
-    header.captured_len = (MAX_CAPTURE_BYTES + 1) as u16;
-    header.payload_len = header.captured_len;
-    header.original_len = header.payload_offset + header.captured_len;
-    let error = decode_err(header);
+    assert_eq!(decoded.truncated_bytes(), 0);
+    assert_eq!(decoded.coverage(), RecordCoverage::Complete);
+    // The borrowed payload is byte-identical to what was encoded.
     assert!(
-        matches!(error, DecodeError::CapturedLenTooLarge(513)),
-        "unexpected {error:?}"
+        decoded
+            .payload()
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| *byte == (index % 251) as u8)
     );
 }
 
 #[test]
-fn v2_keeps_the_v1_header_layout() {
-    // v2 widens only the payload array; every v1 header field keeps its
+fn v3_truncation_flags_are_derived_from_lengths_only() {
+    // A 60 KiB payload observed as a 60 KiB capture is complete even though the
+    // record's 64 KiB window is not fully used.
+    let mut header = valid_header();
+    header.payload_len = 61_440;
+    header.original_len = header.payload_offset + 61_440;
+    header.captured_len = 61_440;
+    let wire = event_with(header, b"PING").to_wire();
+    let decoded = decode(&wire).expect("valid");
+    assert!(!decoded.is_truncated());
+    assert_eq!(decoded.coverage(), RecordCoverage::Complete);
+
+    // And a genuinely shorter capture stays explicitly partial.
+    header.captured_len = 512;
+    header.payload_len = 61_440;
+    header.original_len = header.payload_offset + 61_440;
+    let wire = event_with(header, b"PING").to_wire();
+    let decoded = decode(&wire).expect("valid");
+    assert!(decoded.is_truncated());
+    assert_eq!(decoded.truncated_bytes(), 61_440 - 512);
+}
+
+#[test]
+fn v3_window_is_a_u16_superset() {
+    // captured_len is a u16 and the ABI v3 window is 65 536 bytes, so no wire
+    // value can exceed the window: the `CapturedLenTooLarge` decode arm is a
+    // defensive bound for a future widening, and every u16 captured length is
+    // decodable when it does not exceed the payload.
+    let mut header = valid_header();
+    header.payload_offset = 0;
+    header.captured_len = u16::MAX;
+    header.payload_len = u16::MAX;
+    header.original_len = u16::MAX;
+    let wire = event_with(header, b"PING").to_wire();
+    let decoded = decode(&wire).expect("maximal u16 lengths must decode");
+    assert_eq!(decoded.captured_len(), usize::from(u16::MAX));
+    assert!(!decoded.is_truncated());
+    assert!(MAX_CAPTURE_BYTES >= usize::from(u16::MAX));
+}
+
+#[test]
+fn v3_keeps_the_v1_header_layout() {
+    // v2/v3 widened only the payload array; every v1 header field keeps its
     // offset so the decoder diff is one length constant.
     assert_eq!(offset_of!(CaptureHeader, abi_version), 0);
     assert_eq!(offset_of!(CaptureHeader, captured_len), 56);
@@ -626,7 +669,7 @@ fn v2_keeps_the_v1_header_layout() {
 }
 
 #[test]
-fn v2_config_bounds_are_published() {
+fn v3_config_bounds_are_published() {
     // The kernel clamps the configured capture length into this window; the
     // constants are part of the published contract consumed by Guard config.
     assert_eq!(MIN_CAPTURE_BYTES, 64);
@@ -639,9 +682,15 @@ fn clamp_capture_bytes_follows_the_published_window() {
     assert_eq!(clamp_capture_bytes(64), 64);
     assert_eq!(clamp_capture_bytes(65), 65);
     assert_eq!(clamp_capture_bytes(512), 512);
-    assert_eq!(clamp_capture_bytes(513), 512);
-    assert_eq!(clamp_capture_bytes(u64::MAX), 512);
+    assert_eq!(clamp_capture_bytes(65_536), 65_536);
+    assert_eq!(clamp_capture_bytes(65_537), 65_536);
+    assert_eq!(clamp_capture_bytes(u64::MAX), 65_536);
     // Below the floor clamps up: a bad value cannot disable capture.
     assert_eq!(clamp_capture_bytes(0), 64);
     assert_eq!(clamp_capture_bytes(1), 64);
+    // The default is the full window: capture never truncates by default.
+    assert_eq!(
+        clamp_capture_bytes(DEFAULT_CAPTURE_BYTES as u64),
+        MAX_CAPTURE_BYTES
+    );
 }

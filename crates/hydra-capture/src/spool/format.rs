@@ -41,7 +41,12 @@ pub const RECORD_HEADER: usize = 4 + 1 + 1 + 4 + 8 + 8 + 16;
 pub const RECORD_CRC: usize = 4;
 pub const RECORD_OVERHEAD: usize = RECORD_HEADER + RECORD_CRC;
 /// Transport-only admission cap for one encoded `Event` (design §7.1).
-pub const EVENT_ENCODED_MAX: usize = 64 * 1024;
+///
+/// ABI v3 carries the whole packet: one event holds up to a ~65 KiB payload
+/// plus metadata, so the cap is the next power-of-two bound that admits every
+/// representable capture event with headroom. Larger events are refused at
+/// admission (`AdmissionOversize`) — never truncated silently.
+pub const EVENT_ENCODED_MAX: usize = 128 * 1024;
 
 /// Segment cap. Production is 8 MiB (design §9.5). Tests use a small cap so
 /// rotation, recovery and the physical bound are exercised without writing

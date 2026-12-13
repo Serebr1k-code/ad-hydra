@@ -40,8 +40,8 @@
 //! | 72 | 4 | `cpu` |
 //! | 76 | 4 | `reserved2` (zero) |
 //!
-//! `CaptureEvent` appends `bytes: [u8; 128]` and is exactly 208 bytes with
-//! alignment 8. A ring-buffer record is always exactly 208 bytes.
+//! `CaptureEvent` appends `bytes: [u8; 65536]` and is exactly 65 616 bytes
+//! with alignment 8. A ring-buffer record is always exactly 65 616 bytes.
 //!
 //! # Length semantics
 //!
@@ -56,7 +56,9 @@
 //! * `original_len` = `payload_offset + payload_len`, i.e. the offset one past
 //!   the last original payload byte.
 //! * `captured_len` = number of payload bytes copied into `bytes`, at most
-//!   [`MAX_CAPTURE_BYTES`] and never more than `payload_len`.
+//!   [`MAX_CAPTURE_BYTES`] and never more than `payload_len`. With the ABI v3
+//!   default configuration the record carries the whole payload, so a complete
+//!   packet is complete observation.
 //! * A record is truncated exactly when `captured_len < payload_len`, which is
 //!   equivalent to `payload_offset + captured_len < original_len`.
 //! * A zero-length UDP datagram has `payload_len == 0`,
@@ -90,7 +92,7 @@ pub use scope::{
 };
 
 /// Version of this kernel/userspace ABI.
-pub const ABI_VERSION: u16 = 2;
+pub const ABI_VERSION: u16 = 3;
 
 /// Maximum number of service scopes in the `SCOPES` map.
 pub const MAX_SCOPES: usize = 32;
@@ -101,8 +103,13 @@ pub const SCOPE_WORDS: usize = 4;
 /// Total `u64` words in the `SCOPES` map value.
 pub const SCOPE_TABLE_WORDS: usize = MAX_SCOPES * SCOPE_WORDS;
 
-/// Maximum number of payload bytes captured per record (ABI v2).
-pub const MAX_CAPTURE_BYTES: usize = 512;
+/// Maximum number of payload bytes captured per record (ABI v3).
+///
+/// 65 536 covers the **largest possible transport payload**: `payload_len` is a
+/// `u16` (at most 65 535, the IPv4 total-length bound), so no IPv4 TCP segment
+/// or UDP datagram can exceed this. A record therefore always carries the whole
+/// packet payload unless the operator deliberately lowered `CONFIG_CAPTURE_BYTES`.
+pub const MAX_CAPTURE_BYTES: usize = 65_536;
 
 /// Minimum configurable capture length. The kernel clamps the `CONFIG` entry
 /// into `MIN_CAPTURE_BYTES..=MAX_CAPTURE_BYTES`, so a record never carries
@@ -150,7 +157,8 @@ pub fn clamp_capture_bytes(raw: u64) -> usize {
 /// Wire size of [`CaptureHeader`].
 pub const HEADER_SIZE: usize = 80;
 
-/// Wire size of [`CaptureEvent`].
+/// Wire size of [`CaptureEvent`]: an 80-byte header plus a whole-packet
+/// payload window.
 pub const EVENT_SIZE: usize = HEADER_SIZE + MAX_CAPTURE_BYTES;
 
 /// `kind` value for a capture record.
@@ -290,13 +298,17 @@ pub struct CaptureHeader {
     pub reserved2: u32,
 }
 
-/// One ring-buffer record: fixed header followed by a bounded payload preview.
+/// One ring-buffer record: fixed header followed by the captured payload.
+///
+/// The record is 65 616 bytes. `Copy` is deliberately **not** derived: an
+/// accidental implicit copy of 64 KiB of payload would be a silent fast-path
+/// regression, so duplication must be explicit (`Clone`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureEvent {
     /// Record metadata.
     pub header: CaptureHeader,
-    /// Payload preview; only `header.captured_len` bytes are meaningful and
+    /// Captured payload; only `header.captured_len` bytes are meaningful and
     /// the remaining bytes are zero.
     pub bytes: [u8; MAX_CAPTURE_BYTES],
 }

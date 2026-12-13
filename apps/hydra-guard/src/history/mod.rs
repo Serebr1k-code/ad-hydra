@@ -47,7 +47,10 @@ impl HistoryConfig {
         }
         if self.max_preview_bytes == 0 || self.max_preview_bytes > crate::capture::MAX_PREVIEW_BYTES
         {
-            return Err("history preview must be 1..=128 bytes".into());
+            return Err(format!(
+                "history preview must be 1..={} bytes",
+                crate::capture::MAX_PREVIEW_BYTES
+            ));
         }
         if self.sample_max_bytes == 0 || self.sample_max_bytes > 4096 {
             return Err("sample_max_bytes must be 1..=4096".into());
@@ -332,6 +335,43 @@ mod tests {
         assert_eq!(
             store.read("absent", 4096, 2),
             ReadOutcome::Unavailable(UnavailableReason::NotFound)
+        );
+    }
+
+    /// Whole-packet capture (DECISIONS066): with the default configuration a
+    /// 60 KiB preview is stored byte-exactly (the historical 128-byte window
+    /// would have cut it at insert time); reads stay bounded by the
+    /// sample limit, which is the body-view paging bound.
+    #[test]
+    fn a_whole_packet_preview_is_retained_under_the_default_config() {
+        let mut store = HistoryStore::new(HistoryConfig::default()).unwrap();
+        let bytes: Vec<u8> = (0..60 * 1024).map(|index| (index % 251) as u8).collect();
+        let outcome = store.insert(preview("whole", &bytes), 1);
+        assert!(matches!(outcome, ReadOutcome::Found { .. }));
+        // Nothing was cut at insert time: the whole preview is accounted.
+        assert_eq!(store.stats().bytes, bytes.len() as u64);
+        // Reads are bounded by sample_max_bytes (4096): the first sample is
+        // byte-exact and honestly marked as cut by the request bound.
+        match store.read("whole", 65_536, 2) {
+            ReadOutcome::Found {
+                preview,
+                truncated_by_request,
+                ..
+            } => {
+                assert_eq!(preview.as_ref(), &bytes[..4096], "byte-exact prefix");
+                assert!(truncated_by_request);
+            }
+            other => panic!("expected found, got {other:?}"),
+        }
+        // The stale "1..=128 bytes" validation message is gone: a 512-byte
+        // configured window is inside the ABI v3 range.
+        assert!(
+            HistoryConfig {
+                max_preview_bytes: 512,
+                ..HistoryConfig::default()
+            }
+            .validate()
+            .is_ok()
         );
     }
 

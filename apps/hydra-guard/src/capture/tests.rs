@@ -20,7 +20,8 @@ fn event(
     payload_len: u16,
     timestamp_ns: u64,
 ) -> Vec<u8> {
-    let mut bytes = [0u8; hydra_ebpf_common::MAX_CAPTURE_BYTES];
+    // 64 KiB payload window: allocate on the heap, never as a stack array.
+    let mut bytes = vec![0u8; hydra_ebpf_common::MAX_CAPTURE_BYTES];
     bytes[..payload.len()].copy_from_slice(payload);
     let header = CaptureHeader {
         abi_version: hydra_ebpf_common::ABI_VERSION,

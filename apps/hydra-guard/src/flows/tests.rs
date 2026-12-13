@@ -227,6 +227,12 @@ fn zero_length_udp_datagram_is_complete_not_a_gap() {
 /// The UDP lengths the run-7 fixture sends, in send order.
 const UDP_FIXTURE_LENGTHS: [u32; 6] = [0, 4, 127, 128, 513, 584];
 
+/// The capture window the UDP truncation fixtures use. Deliberately lowered
+/// below the ABI v3 default (the whole packet, DECISIONS066) so the
+/// partial/truncation contract stays exercised: with the default window every
+/// fixture datagram would be complete.
+const UDP_FIXTURE_PREVIEW: usize = 512;
+
 /// Fixture-compatible payload byte: `ABCDEFGHIJKLMNOPQRSTUVWXYZ` cycling.
 fn fixture_payload(len: u32) -> Vec<u8> {
     (0..len as usize).map(|i| ((i % 26) + 65) as u8).collect()
@@ -235,6 +241,11 @@ fn fixture_payload(len: u32) -> Vec<u8> {
 /// One kernel observation of a UDP datagram: `seq` is always 0 for UDP, the
 /// captured payload is the bounded preview and `payload_len` is the original
 /// datagram length.
+///
+/// The preview window here models an **operator-lowered** 512-byte capture
+/// length: with the ABI v3 default (the whole packet, DECISIONS066) these
+/// fixtures would all be complete, and the partial/truncation contract they
+/// exist to exercise would never run.
 fn udp_observation(
     key: &FlowKey,
     direction: Direction,
@@ -242,7 +253,8 @@ fn udp_observation(
     timestamp_ns: u64,
 ) -> Observation {
     let full = fixture_payload(payload_len);
-    let preview = &full[..full.len().min(crate::capture::MAX_PREVIEW_BYTES)];
+    let preview_cap = UDP_FIXTURE_PREVIEW.min(crate::capture::MAX_PREVIEW_BYTES);
+    let preview = &full[..full.len().min(preview_cap)];
     observation(
         key.clone(),
         direction,
@@ -315,7 +327,7 @@ fn udp_datagrams_on_one_tuple_keep_boundaries_and_lengths() {
         assert_eq!(message.ordinal, index as u32);
         assert_eq!(message.direction, Direction::ClientToServer);
         let sent = fixture_payload(UDP_FIXTURE_LENGTHS[index]);
-        let expected_preview = &sent[..sent.len().min(crate::capture::MAX_PREVIEW_BYTES)];
+        let expected_preview = &sent[..sent.len().min(UDP_FIXTURE_PREVIEW)];
         assert_eq!(
             message.payload, expected_preview,
             "datagram {index} must retain the byte-exact leading prefix"
@@ -488,8 +500,10 @@ fn udp_duplicate_empty_and_binary_datagrams_are_distinct_messages() {
     }
 }
 
-/// A datagram larger than the 512-byte preview keeps its original length and
+/// A datagram larger than the captured prefix keeps its original length and
 /// byte-exact prefix, reports the exact truncation and is never definitive.
+/// The 512-byte window models an operator-lowered capture length (the ABI v3
+/// default captures the whole datagram, DECISIONS066).
 #[test]
 fn udp_datagram_larger_than_preview_keeps_original_length_and_prefix() {
     let mut table = table(Limits::default());
@@ -497,23 +511,21 @@ fn udp_datagram_larger_than_preview_keeps_original_length_and_prefix() {
     let full: Vec<u8> = (0..600usize)
         .map(|i| if i % 7 == 0 { 0x00 } else { (i % 251) as u8 })
         .collect();
+    let preview_cap = UDP_FIXTURE_PREVIEW.min(crate::capture::MAX_PREVIEW_BYTES);
     let events = table.observe(observation(
         key,
         Direction::ClientToServer,
         0,
         0,
-        &full[..crate::capture::MAX_PREVIEW_BYTES],
+        &full[..preview_cap],
         600,
         10,
     ));
     let message = messages(&events);
     assert_eq!(message.len(), 1);
     assert_eq!(message[0].payload_len, 600);
-    assert_eq!(
-        &*message[0].payload,
-        &full[..crate::capture::MAX_PREVIEW_BYTES]
-    );
-    assert_eq!(message[0].truncated_bytes, 600 - 512);
+    assert_eq!(&*message[0].payload, &full[..preview_cap]);
+    assert_eq!(message[0].truncated_bytes, 600 - preview_cap as u32);
     assert_eq!(message[0].state, MessageState::Partial);
     assert_eq!(message[0].reason, "capture_truncated");
     assert_eq!(message[0].coverage, Coverage::Partial);
@@ -581,7 +593,10 @@ fn truncated_tcp_preview_is_partial_with_exact_truncated_bytes() {
         0,
         10,
     ));
-    let preview = vec![0x41u8; crate::capture::MAX_PREVIEW_BYTES];
+    let preview = vec![0x41u8; UDP_FIXTURE_PREVIEW.min(crate::capture::MAX_PREVIEW_BYTES)];
+    // An operator-lowered 512-byte capture length against a 2048-byte payload:
+    // the whole-packet default (ABI v3) makes every ordinary record complete,
+    // so the truncation contract is exercised with the lowered window.
     let events = table.observe(observation(
         key,
         Direction::ClientToServer,

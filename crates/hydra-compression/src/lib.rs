@@ -38,7 +38,13 @@ pub fn set_level(value: i32) -> Result<()> {
 pub const RECORD_WINDOW_LOG: u32 = WINDOW_LOG;
 
 /// Largest decoded record Core stores in one row (`hydra_zstd` input cap).
-pub const RECORD_MAX_BYTES: usize = 65_536;
+///
+/// Raised from 64 KiB to 512 KiB for whole-packet capture (DECISIONS066): one
+/// row carries the original payload bytes as `preview_hex` (2 hex chars per
+/// byte, up to ~131 KiB for a 65 507-byte datagram) plus the lossy text
+/// preview and metadata, so the worst-case JSON row is ~524 KiB. The zstd
+/// window (8 MiB) already covers this input.
+pub const RECORD_MAX_BYTES: usize = 512 * 1024;
 
 /// Compression level for stored decoded records.
 const RECORD_LEVEL: i32 = 3;
@@ -217,6 +223,30 @@ mod tests {
         for encoded in [gzip(b""), encode(b"").unwrap()] {
             assert_eq!(decode(&encoded, 0).unwrap(), b"");
         }
+    }
+
+    /// Whole-packet capture (DECISIONS066): the row cap covers the largest
+    /// possible transport payload with its hex representation, and the encoder
+    /// refuses input above the published cap.
+    #[test]
+    fn the_row_cap_admits_a_whole_packet_and_refuses_more() {
+        let payload: Vec<u8> = (0..65_507usize).map(|index| (index % 251) as u8).collect();
+        let mut row = Vec::with_capacity(2 * payload.len() + 16);
+        row.extend_from_slice(&payload);
+        row.extend_from_slice(&payload); // preview_hex-scale input (~131 KiB)
+        let encoded = encode(&row).unwrap();
+        assert_eq!(decode(&encoded, RECORD_MAX_BYTES).unwrap(), row);
+        // The cap itself is admitted; one byte above is refused by the record
+        // encoder (the row-store path), never truncated. The free `encode`
+        // function is a general-purpose codec and does not apply the row cap.
+        let at_cap = vec![0x5Au8; RECORD_MAX_BYTES];
+        assert!(encode(&at_cap).is_ok());
+        // And the record encoder agrees with the published cap.
+        let mut encoder = RecordEncoder::new();
+        assert!(encoder.encode(&at_cap).is_ok());
+        let mut over = at_cap;
+        over.push(0);
+        assert!(encoder.encode(&over).is_err());
     }
 
     #[test]

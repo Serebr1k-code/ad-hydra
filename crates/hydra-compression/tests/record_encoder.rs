@@ -13,11 +13,14 @@
 //!   `decode()` (no decoder change, no compatibility break);
 //! * frames written by the old per-call encoder still decode (old data keeps working);
 //! * the integrity checksum that the old encoder included is still present;
-//! * the 64 KiB record cap and the bounded decode budget are unchanged.
+//! * the record cap (widened to 512 KiB for whole-packet capture) and the
+//!   bounded decode budget are unchanged.
 
-use hydra_compression::{RECORD_WINDOW_LOG, RecordEncoder, decode, encode_at_level};
+use hydra_compression::{
+    RECORD_MAX_BYTES, RECORD_WINDOW_LOG, RecordEncoder, decode, encode_at_level,
+};
 
-const RECORD_CAP: usize = 65_536;
+const RECORD_CAP: usize = RECORD_MAX_BYTES;
 
 fn record(seed: u64, len: usize) -> Vec<u8> {
     let mut value = vec![0u8; len];
@@ -112,7 +115,7 @@ fn the_reused_encoder_keeps_the_record_cap_and_rejects_oversize_input() {
     assert!(encoder.encode(&record(4, RECORD_CAP)).is_ok());
     assert!(
         encoder.encode(&record(5, RECORD_CAP + 1)).is_err(),
-        "a record above the 64 KiB cap must be refused, not silently truncated"
+        "a record above the 512 KiB cap must be refused, not silently truncated"
     );
     // A refused call must not wedge the context for later records.
     assert!(

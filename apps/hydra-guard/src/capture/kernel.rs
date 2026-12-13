@@ -125,9 +125,9 @@ fn map_abi_error(error: hydra_ebpf_common::DecodeError) -> DecodeError {
     }
 }
 
-/// Decode one 208-byte ABI record. Available in every build so the userspace
-/// decoder can be unit-tested against the real ABI crate; the *source* of the
-/// bytes is what the `kernel` feature adds.
+/// Decode one `EVENT_SIZE` (65 616-byte) ABI record. Available in every build
+/// so the userspace decoder can be unit-tested against the real ABI crate; the
+/// *source* of the bytes is what the `kernel` feature adds.
 fn decode_abi_shared(bytes: &[u8]) -> Result<KernelRecord, DecodeError> {
     let decoded = hydra_ebpf_common::decode(bytes).map_err(map_abi_error)?;
     let header = decoded.header();

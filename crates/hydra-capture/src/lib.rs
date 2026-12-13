@@ -37,6 +37,7 @@
 
 pub mod spool;
 
+pub use spool::format::EVENT_ENCODED_MAX;
 pub use spool::loss::{LossReason, LossSnapshot};
 pub use spool::state::{Gate, RangeState};
 pub use spool::{

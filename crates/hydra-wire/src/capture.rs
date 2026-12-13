@@ -8,8 +8,14 @@ use hydra_domain::capture::{
 };
 use std::collections::BTreeMap;
 
-/// Largest preview retained in one capture event (4 KiB raw).
-const MAX_PREVIEW_BYTES: usize = 4096;
+/// Largest preview retained in one capture event. Widened from 4 KiB to the
+/// whole-packet ABI v3 window (DECISIONS066, 65 536 = the
+/// `hydra-ebpf-common::MAX_CAPTURE_BYTES` value, mirrored here so this crate
+/// keeps its dependency edge list): Guard sends the entire packet payload and
+/// Core must accept it. This is a wire-conversion sanity bound, not a capture
+/// limit; the stored-row budget is applied later by the projection's `fit()`
+/// chain. Widen in lockstep with the ABI crate.
+const MAX_PREVIEW_BYTES: usize = 65_536;
 
 /// Typed failure for a capture message that cannot be represented safely.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -599,12 +605,14 @@ mod tests {
         );
 
         let mut proto = to_proto(&sample_capture(CaptureState::Partial, 8192));
-        proto.preview = vec![0; 4097];
+        // One byte above the whole-packet window is refused; the window itself
+        // (the ABI v3 default) is accepted, never poison.
+        proto.preview = vec![0; 65_537];
         assert_eq!(
             from_proto(&proto),
             Err(CaptureConversionError::PreviewTooLarge {
-                len: 4097,
-                max: 4096
+                len: 65_537,
+                max: 65_536
             })
         );
     }

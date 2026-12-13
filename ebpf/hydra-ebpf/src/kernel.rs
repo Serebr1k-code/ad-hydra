@@ -87,7 +87,7 @@ impl PacketReader for TcReader<'_> {
         if size == 0 {
             return Err(ReadError);
         }
-        // The destination is always the ring-slot payload tail (512 bytes) or a
+        // The destination is always the ring-slot payload tail (64 KiB) or a
         // fixed-size header array, so any larger size is a caller bug and would
         // fail the helper anyway. The explicit jump bound is also what lets the
         // verifier prove `size <= MAX_CAPTURE_BYTES` after inlining: a select-
