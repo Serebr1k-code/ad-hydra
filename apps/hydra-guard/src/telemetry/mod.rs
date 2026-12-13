@@ -69,6 +69,11 @@ pub struct PipelineStats {
     pub mirror_dropped: u64,
     pub events_without_payload: u64,
     pub dropped_flow_events: u64,
+    /// Message events whose decoded decoration (decoder fields, inspection
+    /// hits) had to be dropped so the encoded event fits the durable admission
+    /// cap. The capture preview is never reduced; the wire
+    /// `fields_truncated`/`headers_truncated` flags carry the same fact.
+    pub decoration_truncated: u64,
 }
 
 /// Result of publishing one ordered batch of flow events.
@@ -262,7 +267,7 @@ impl CapturePipeline {
                 FlowEvent::Message(message) => message_decoded.get(&message.message_id),
                 _ => None,
             };
-            let Some(wire) = event_for_decoded(
+            let Some((wire, decoration_truncated)) = event_for_decoded(
                 event,
                 &self.anchor,
                 &event_id,
@@ -276,6 +281,10 @@ impl CapturePipeline {
                 stats.dropped_flow_events = stats.dropped_flow_events.saturating_add(1);
                 continue;
             };
+            if decoration_truncated {
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+                stats.decoration_truncated = stats.decoration_truncated.saturating_add(1);
+            }
             let admitted = match self.spool.try_admit(wire) {
                 AdmissionOutcome::Admitted => {
                     report.admitted += 1;

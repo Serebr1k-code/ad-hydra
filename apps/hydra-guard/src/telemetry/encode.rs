@@ -19,6 +19,7 @@ use hydra_domain::capture::{
     CaptureMessage, CapturePlacement, CaptureState, PreviewMode,
 };
 use hydra_wire::v1;
+use prost::Message as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Wall-clock anchor that turns kernel monotonic timestamps into the wall epoch
@@ -104,11 +105,15 @@ pub fn event_for(
         message_hits,
         None,
     )
+    .map(|(event, _)| event)
 }
 
 /// Like [`event_for`], with the service decoder's output for a message event.
 /// `decoded` is produced by the inspection decoding runtime and only fills the
 /// display/typed-field surface; it never changes coverage, state or counters.
+///
+/// Returns the event plus whether decoded decoration had to be dropped so the
+/// encoded event fits the durable admission cap (see [`trim_decoration`]).
 #[allow(clippy::too_many_arguments)]
 pub fn event_for_decoded(
     flow_event: &FlowEvent,
@@ -119,7 +124,8 @@ pub fn event_for_decoded(
     preview_cap: usize,
     message_hits: &std::collections::HashMap<String, Vec<crate::inspection::rules::HitRecord>>,
     decoded: Option<&Decoded>,
-) -> Option<v1::Event> {
+) -> Option<(v1::Event, bool)> {
+    let mut decoration_truncated = false;
     let payload = match flow_event {
         FlowEvent::Opened(opened) => v1::event::Payload::FlowOpened(flow_opened(opened)),
         FlowEvent::Closed(closed) => v1::event::Payload::FlowClosed(flow_closed(closed)),
@@ -135,6 +141,19 @@ pub fn event_for_decoded(
                         reason: record.reason.clone(),
                     })
                     .collect();
+            }
+            // Whole-packet capture (2026-12-13 amendment): the preview is the
+            // authoritative bytes and is never reduced. Decoded decoration
+            // (`utf8.text`, `utf8.spans`, decoder fields) is diagnostic and
+            // duplicates the payload, so a whole datagram plus its decoration
+            // can exceed the durable admission cap — the spool would then
+            // refuse the event (`admission_oversize`) and the capture would be
+            // lost entirely. Decoration is dropped, measured and explicitly
+            // flagged, until the event provably fits. The preview always fits
+            // on its own (<= 65 536 bytes plus bounded metadata), so the trim
+            // terminates with the capture intact.
+            if trim_decoration(&mut wire) {
+                decoration_truncated = true;
             }
             v1::event::Payload::Capture(wire)
         }
@@ -164,17 +183,57 @@ pub fn event_for_decoded(
         ),
         FlowEvent::Dropped(_) => return None,
     };
-    Some(v1::Event {
-        event_id: event_id.to_owned(),
-        occurred_at: Some(occurred_at),
-        service_id,
-        flow_id,
-        // The durable spool owns the real sequence; a producer-side value is
-        // cleared on admission. A pre-admission sequence is diagnostic only.
-        capture_sequence: sequence,
-        spool_epoch_id: epoch.to_owned(),
-        payload: Some(payload),
-    })
+    Some((
+        v1::Event {
+            event_id: event_id.to_owned(),
+            occurred_at: Some(occurred_at),
+            service_id,
+            flow_id,
+            // The durable spool owns the real sequence; a producer-side value is
+            // cleared on admission. A pre-admission sequence is diagnostic only.
+            capture_sequence: sequence,
+            spool_epoch_id: epoch.to_owned(),
+            payload: Some(payload),
+        },
+        decoration_truncated,
+    ))
+}
+
+/// Bounded metadata around one capture payload inside the durable `Event`:
+/// identity strings (each at most 128 bytes), timestamps, the epoch id and
+/// enum tags. The trim uses this slack instead of an exact accounting so the
+/// bound holds for every identity shape.
+const EVENT_ENCODED_SLACK: usize = 1024;
+
+/// Drop decoded decoration from a capture message, measured, until the encoded
+/// event fits [`hydra_capture::EVENT_ENCODED_MAX`]. Decoration is diagnostic:
+/// the preview is the authoritative capture and is never reduced, and the
+/// preview alone always fits (at most 65 536 bytes plus bounded metadata), so
+/// the trim terminates with the capture intact. Returns whether anything was
+/// dropped; the wire `fields_truncated` / `headers_truncated` flags carry the
+/// same fact to Core explicitly.
+fn trim_decoration(wire: &mut v1::CaptureMessage) -> bool {
+    let budget = hydra_capture::EVENT_ENCODED_MAX - EVENT_ENCODED_SLACK;
+    let mut trimmed = false;
+    if wire.encoded_len() > budget {
+        wire.fields = None;
+        wire.fields_truncated = true;
+        trimmed = true;
+    }
+    if wire.encoded_len() > budget {
+        wire.headers.clear();
+        wire.headers_truncated = true;
+        trimmed = true;
+    }
+    if wire.encoded_len() > budget {
+        wire.inspection_hits.clear();
+        trimmed = true;
+    }
+    debug_assert!(
+        wire.encoded_len() <= budget,
+        "a whole-packet preview plus bounded metadata must fit the durable cap"
+    );
+    trimmed
 }
 
 fn flow_opened(opened: &OpenedEvent) -> v1::FlowOpened {

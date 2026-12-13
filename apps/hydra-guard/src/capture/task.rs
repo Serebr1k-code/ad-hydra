@@ -541,6 +541,34 @@ mod tests {
         std::fs::remove_dir_all(directory).ok();
     }
 
+    fn udp_plan() -> crate::config::scope::ScopePlan {
+        crate::config::scope::ScopePlan {
+            services: vec![crate::config::scope::ScopeService {
+                service_id: "svc-udp".into(),
+                transport: Transport::Udp,
+                interface: "lab0".into(),
+                local_address: "10.213.77.1".parse().unwrap(),
+                ports: vec![21080],
+                inspection_mode: hydra_domain::InspectionMode::Observe,
+                on_unavailable: Default::default(),
+                decoder: Some(hydra_domain::DecoderSpec {
+                    id: "utf8".into(),
+                    framing: None,
+                }),
+                relay: None,
+            }],
+        }
+    }
+
+    fn scope_udp() -> ScopeIndex {
+        udp_plan()
+            .index(&std::collections::HashMap::from([(
+                "lab0".to_string(),
+                3u32,
+            )]))
+            .unwrap()
+    }
+
     /// Whole-packet capture (ABI v3, DECISIONS066): a 60 KiB kernel record must
     /// pass decode -> flows -> telemetry encode with **no truncation at any
     /// stage**, and the durable event must be admitted (never `Oversize`).
@@ -603,6 +631,155 @@ mod tests {
         assert!(
             event.encoded_len() <= hydra_capture::EVENT_ENCODED_MAX,
             "one whole-packet event must fit the durable per-event cap"
+        );
+        drop(task);
+        drop(pipeline);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// Whole-packet capture, direct UDP path: a 60 000-byte and a 65 507-byte
+    /// UDP datagram (the maximum UDP payload) must pass kernel decode ->
+    /// flow table -> telemetry publish on the direct kernel capture path with
+    /// **no truncation and no `Oversize` admission**. A UDP datagram is at most
+    /// 65 507 bytes, so base64/protobuf `bytes` expansion must never push a
+    /// maximum datagram over the durable admission limit. Bounded RAM is
+    /// unchanged: the global pending budget and history quota still cap memory
+    /// (covered by the flows/history tests).
+    #[tokio::test]
+    async fn a_whole_udp_datagram_is_admitted_without_truncation() {
+        let (directory, pipeline) =
+            pipeline_with_preview("whole-udp", crate::capture::MAX_PREVIEW_BYTES);
+        let mut task = task(pipeline.clone());
+        const SMALL: usize = 60_000;
+        const MAX_UDP: usize = 65_507;
+        for payload_len in [SMALL, MAX_UDP] {
+            let payload: Vec<u8> = (0..payload_len).map(|index| (index % 253) as u8).collect();
+            let mut record = abi_record(0, 0, &payload, payload_len as u16);
+            record[3] = hydra_ebpf_common::TRANSPORT_UDP;
+            let mut source = Scripted {
+                records: vec![record],
+            };
+            let before = task.counters().events_published;
+            assert_eq!(task.drain_once(&mut source, &scope_udp(), 1_000), 1);
+            let counters = task.counters();
+            eprintln!(
+                "DEBUG payload_len={payload_len} counters={counters:?} stats={:?}",
+                pipeline.stats()
+            );
+            // The first datagram also opens the flow; the second reuses it.
+            let expected_opened = if before == 0 { 1 } else { 0 };
+            assert_eq!(
+                counters.events_published,
+                before + 1 + expected_opened,
+                "the datagram must be admitted (opened={} oversize={})",
+                expected_opened,
+                pipeline.stats().oversize,
+            );
+            assert_eq!(pipeline.stats().oversize, 0, "no admission_oversize");
+        }
+
+        // Read the durable events back: the stored event must decode to the
+        // full payload, byte-identically, for both sizes.
+        let spool = pipeline.spool();
+        spool.flush_for_test();
+        let epoch = spool.epoch().to_owned();
+        let batches = spool.replay(&epoch, 0, 256).await.unwrap();
+        let events = batches
+            .iter()
+            .flat_map(|batch| batch.events.iter())
+            .filter_map(|event| match &event.payload {
+                Some(hydra_wire::v1::event::Payload::Capture(message)) => Some(message.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2, "both datagrams are durable");
+        for (payload_len, message) in [(SMALL, &events[0]), (MAX_UDP, &events[1])] {
+            assert_eq!(message.preview.len(), payload_len, "no preview truncation");
+            assert!(
+                message
+                    .preview
+                    .iter()
+                    .enumerate()
+                    .all(|(index, byte)| *byte == (index % 253) as u8),
+                "the payload bytes must survive byte-identically"
+            );
+            assert!(!message.preview_truncated, "no coverage truncation flag");
+            assert!(
+                !message.fields_truncated,
+                "raw pass-through never drops decoration"
+            );
+            assert_eq!(message.body_bytes_seen, payload_len as u64);
+        }
+        drop(task);
+        drop(pipeline);
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// Whole-packet capture with a declared decoder profile: decoded fields are
+    /// diagnostic decoration, never authoritative bytes. A 60 000-byte UDP
+    /// datagram decoded by the `utf8` profile must still be admitted: the
+    /// decoder must not duplicate the payload (`utf8.text` plus `utf8.spans`)
+    /// into the event so aggressively that the encoded event crosses the
+    /// durable admission cap (`admission_oversize`). The preview must survive
+    /// byte-identically; if decoration had to be dropped, the wire
+    /// `fields_truncated` flag says so explicitly.
+    #[tokio::test]
+    async fn a_whole_udp_datagram_with_a_utf8_decoder_is_admitted_and_the_preview_survives() {
+        let (directory, pipeline) =
+            pipeline_with_preview("whole-udp-decoder", crate::capture::MAX_PREVIEW_BYTES);
+        let plan = udp_plan();
+        pipeline.set_decoders(&plan);
+        let mut task = task(pipeline.clone());
+        const PAYLOAD_LEN: usize = 60_000;
+        let payload: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|index| b'a' + (index % 26) as u8)
+            .collect();
+        let mut record = abi_record(0, 0, &payload, PAYLOAD_LEN as u16);
+        record[3] = hydra_ebpf_common::TRANSPORT_UDP;
+        let mut source = Scripted {
+            records: vec![record],
+        };
+        assert_eq!(task.drain_once(&mut source, &scope_udp(), 1_000), 1);
+        assert_eq!(pipeline.stats().oversize, 0, "no admission_oversize");
+        assert_eq!(
+            pipeline.stats().decoration_truncated,
+            1,
+            "the duplicated decoder decoration was dropped, counted"
+        );
+
+        use prost::Message as _;
+        let spool = pipeline.spool();
+        spool.flush_for_test();
+        let epoch = spool.epoch().to_owned();
+        let batches = spool.replay(&epoch, 0, 256).await.unwrap();
+        let message = batches
+            .iter()
+            .flat_map(|batch| batch.events.iter())
+            .find_map(|event| match &event.payload {
+                Some(hydra_wire::v1::event::Payload::Capture(message)) => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the datagram event is durable");
+        assert_eq!(
+            message.preview.len(),
+            PAYLOAD_LEN,
+            "the whole payload survives"
+        );
+        assert!(
+            message
+                .preview
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == b'a' + (index % 26) as u8),
+            "byte-identical"
+        );
+        assert!(
+            message.encoded_len() + 1024 <= hydra_capture::EVENT_ENCODED_MAX,
+            "the event must fit the durable admission cap with bounded metadata"
+        );
+        assert!(
+            message.fields_truncated,
+            "the dropped decoration is flagged explicitly, never silently"
         );
         drop(task);
         drop(pipeline);
