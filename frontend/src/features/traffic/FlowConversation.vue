@@ -43,7 +43,7 @@ const canLoadOlder=computed(()=>props.wsSource?.older===true)
 const canLoadNewer=computed(()=>props.wsSource?.newer===true)
 const focusHit=computed(()=>usingWs.value?props.wsSource?.focusHit:undefined)
 const focusSegments=computed(()=>hitSegments(focusHit.value))
-const focusedId=ref<string>(),pendingFocusId=ref<string>()
+const focusedId=computed(()=>focusHit.value?.message_id)
 const mode=ref(streamMode(props.protocolId??'raw')),side=ref<'both'|'1'|'2'>('both'),loading=ref(false),error=ref(''),notice=ref('')
 const decoderWarning=computed(()=>decoderWarningText(record(detail.value).decoder_warnings))
 const forwardedTotals=computed(()=>flowByteTotals(detail.value))
@@ -90,7 +90,11 @@ function applyWsSource(source:WorkspaceStreamSource|undefined) {
 }
 function refresh(){if(usingWs.value){props.wsSource?.onRefresh?.();return}void load()}
 function moreMessages(){if(usingWs.value){props.wsSource?.onMore?.();return}void load(true)}
-function messageSegments(message:Message){return bodySegments(bodyText(message),message.flag_spans,props.flagPattern)}
+function messageSegments(message:Message){
+ const text=bodyText(message)
+ return bodySegments(text,text===message.display_text?message.flag_spans:undefined,props.flagPattern)
+}
+const metadata=computed(()=>decodedMessages.value.map((message,index)=>messageMeta(message,decodedMessages.value[index-1])))
 /** True when the row has supplemental capture provenance/inspection worth a collapsed block. */
 function hasDiagnostics(message:Message):boolean{
  const badges=provenance(message)
@@ -101,31 +105,25 @@ let disposed=false,request=0,dirty=false
 /** Pending history move decides where a replaced page scrolls to. */
 let lastMove:HistoryMoveDirection|undefined
 /** One focused search hit: decoded view, both directions, exact-message highlight. */
-function applyFocusHit(hit:typeof focusHit.value){
- if(!hit){focusedId.value=undefined;pendingFocusId.value=undefined;return}
- focusedId.value=undefined;pendingFocusId.value=hit.message_id
- // A hit is always read in the decoded, both-direction conversation.
- mode.value='decoded';side.value='both'
-}
-watch(focusHit,applyFocusHit)
-function scrollToMessage(messageId:string){
- const el=streamBody.value?.querySelector(`[data-message-id="${messageId}"]`)
- el?.scrollIntoView({block:'center'})
-}
-function scrollPage(){
- const body=streamBody.value;if(!body)return
- const anchor=pageAnchor(lastMove,pendingFocusId.value!==undefined||focusedId.value!==undefined)
- if(anchor==='top')body.scrollTop=0
- else if(anchor==='bottom')body.scrollTop=body.scrollHeight
- else if(focusedId.value||pendingFocusId.value)scrollToMessage(focusedId.value??pendingFocusId.value!)
-}
-/** A page replacement (not a live append) scrolls to its appropriate position. */
-watch(messages,(next,previous)=>{
- if(!usingWs.value||!previous||next===previous)return
- if(following.value)return
- if(pendingFocusId.value&&!next.some(message=>message.message_id===pendingFocusId.value))return
- void nextTick(()=>{if(pendingFocusId.value){focusedId.value=pendingFocusId.value;pendingFocusId.value=undefined}scrollPage()})
-})
+watch(focusHit,hit=>{
+ if(hit){mode.value='decoded';side.value='both'}
+},{immediate:true})
+// Read the old viewport before Vue patches the message list. Never pull a
+// reader back to live output while they are looking at an earlier exchange.
+watch([messages,wsLoading],([next,busy],[previous])=>{
+ if(!usingWs.value||busy||!next.length)return
+ const target=focusedId.value
+ const anchor=pageAnchor(lastMove,Boolean(target))
+ if(following.value&&lastMove!=='latest'&&previous?.length&&!nearBottom(streamBody.value))return
+ lastMove=undefined
+ void nextTick(()=>{
+  const body=streamBody.value
+  if(!body||next!==messages.value)return
+  if(anchor==='top')body.scrollTop=0
+  else if(anchor==='bottom')body.scrollTop=body.scrollHeight
+  else if(target)body.querySelector(`[data-message-id="${CSS.escape(target)}"] [data-focus-hit]`)?.scrollIntoView({block:'center'})
+ })
+},{immediate:true})
 function receive(event:TrafficEvent) {
  if(event.flow_id!==props.flowId)return
  const message=eventMessage(event)
@@ -169,7 +167,7 @@ onUnmounted(()=>{disposed=true;request++})
 </script>
 <template>
  <section id="traffic-stream" aria-label="Session stream" class="@container flex min-h-0 min-w-0 flex-col">
-  <header class="space-y-3 border-b p-4">
+  <header class="max-h-[55%] shrink-0 space-y-2 overflow-auto border-b p-3">
    <div class="flex items-start justify-between gap-3"><div class="min-w-0"><h2 class="!m-0 text-base">{{udp?'UDP conversation':'TCP conversation'}}</h2><p class="truncate text-xs text-muted-foreground"><span class="font-mono">{{detail?.client}}</span> <span aria-hidden="true">↔</span> <span class="font-mono">{{detail?.destination}}</span><span class="sr-only">. Client {{detail?.client}} talking to server {{detail?.destination}}.</span></p></div><div class="flex flex-wrap justify-end gap-1"><Button v-if="props.wsSource?.onFind" size="sm" variant="outline" @click="props.wsSource?.onFind?.()">Find in stream</Button><Button variant="ghost" size="sm" :disabled="loading" @click="refresh">Refresh</Button></div></div>
    <p v-if="closureReason" role="status" class="text-xs text-muted-foreground">Connection ended: {{closureReason}}</p>
    <p v-if="historyNotice" role="status" class="text-xs text-muted-foreground">{{historyNotice}}</p>
@@ -188,7 +186,8 @@ onUnmounted(()=>{disposed=true;request++})
     <TerminalStream :chunks="terminalTranscript.chunks" :truncated="terminalTranscript.truncated" :flag-pattern="flagPattern" />
    </template>
    <template v-if="mode==='decoded'">
-    <p class="text-xs text-muted-foreground">Captured messages in session order. Parsed fields are supplemental; raw bytes are the primary record. Client traffic is red; server traffic is blue.</p>
+    <p v-if="flagContextGap&&flagGapIndex<0" role="note" class="text-xs text-amber-400">{{flagContextGap.text}}</p>
+    <p v-if="!wsLoading&&messages.length&&!visible.length" class="text-sm text-muted-foreground">No messages in this direction on the current page.</p>
     <p v-if="(loading||wsLoading)&&!messages.length" role="status">Loading conversation…</p>
     <details v-if="rawSummariesOnly&&rawSummaryMessages.length" class="rounded-sm border p-3">
      <summary class="cursor-pointer text-xs font-medium">Raw metadata · {{rawSummaryMessages.length}} read summaries</summary>
@@ -202,12 +201,13 @@ onUnmounted(()=>{disposed=true;request++})
      <p v-if="index===flagGapIndex" data-flag-gap-marker role="note" class="my-2 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400">{{flagContextGap?.text}}</p>
      <div v-if="guardPacketEnforced(message)" data-packet-enforcement-banner role="note" class="mb-1 rounded-sm border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-400">{{PACKET_ENFORCEMENT_BANNER}}</div>
      <div class="mb-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
-      <span class="font-medium" :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''" :title="direction(message.direction)">{{messageMeta(message,decodedMessages[index-1]).direction}}</span>
-      <span class="text-muted-foreground" :title="'Full timestamp: '+timestamp(message.occurred_ms)">{{messageMeta(message,decodedMessages[index-1]).time}}</span>
-      <span v-if="messageMeta(message,decodedMessages[index-1]).delta" class="text-muted-foreground" title="Time since the previous visible message">{{messageMeta(message,decodedMessages[index-1]).delta}}</span>
-      <span v-if="messageMeta(message,decodedMessages[index-1]).size" class="text-muted-foreground">{{messageMeta(message,decodedMessages[index-1]).size}}</span>
+       <span class="font-medium" :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''" :title="direction(message.direction)">{{metadata[index]?.direction}}</span>
+       <span class="text-muted-foreground" :title="'Full timestamp: '+timestamp(message.occurred_ms)">{{metadata[index]?.time}}</span>
+       <span v-if="metadata[index]?.delta" class="text-muted-foreground" title="Time since the previous visible message">{{metadata[index]?.delta}}</span>
+       <span v-if="metadata[index]?.size" class="text-muted-foreground">{{metadata[index]?.size}}</span>
       <span class="text-muted-foreground">{{messageKindLabel(message.message_type,message.protocol_id)}}</span>
-      <span v-if="message.truncated" class="text-amber-400">Truncated</span>
+       <span v-if="message.truncated||message.preview_truncated" class="text-amber-400">Preview truncated</span>
+       <span v-if="message.capture_gap||message.capture_incomplete" class="text-amber-400">Incomplete capture</span>
       <template v-if="inspection(message)"><span v-for="hitRecord in inspection(message)!.hits" :key="hitRecord.rule_id" data-inspection-hit class="rounded-sm px-1 font-medium" :class="hitRecord.outcome==='hit'?'bg-amber-500/25 text-amber-300':'bg-muted text-muted-foreground'" :title="hitRecord.reason||hitRecord.action">{{inspectionBadge(hitRecord)}}</span><span v-if="inspection(message)!.hitsTruncated" class="text-amber-400">· more inspection records were dropped</span></template>
      </div>
      <div v-if="focusHit?.message_id===message.message_id" data-focus-hit class="mb-2 rounded-sm border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
@@ -221,9 +221,11 @@ onUnmounted(()=>{disposed=true;request++})
        <span v-if="provenance(message).coverage !== 'Complete for scope' && provenance(message).coverage !== 'Unknown'" class="text-amber-400">· not a full-payload verdict source</span>
       </div>
      </details>
-     <HttpMessage v-if="isHttpMessage(message)" :message="message" @bytes="mode='decoded'" />
-     <FrameMessage v-else-if="isFramedMessage(message)" :message="message" />
-     <pre v-else class="!max-h-none !rounded-none !border-0 !bg-transparent !p-0 font-mono !text-[13px] !leading-6"><template v-for="(part,index) in messageSegments(message)" :key="index"><mark v-if="part.flag" class="rounded-sm bg-amber-500/25 px-0.5 text-inherit">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
+      <HttpMessage v-if="isHttpMessage(message)" :message="message" />
+      <template v-else>
+       <FrameMessage v-if="isFramedMessage(message)" :message="message" />
+       <pre v-if="!isFramedMessage(message)||message.preview" class="!max-h-none !rounded-none !border-0 !bg-transparent !p-0 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono !text-[13px] !leading-6"><template v-for="(part,index) in messageSegments(message)" :key="index"><mark v-if="part.flag" class="rounded-sm bg-amber-500/25 px-0.5 text-inherit">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
+      </template>
      <div v-if="!isHttpMessage(message)&&capture(message).hasCapture" class="mt-2 space-y-1 rounded-sm border p-2">
       <div class="flex flex-wrap items-center gap-2 text-xs"><span class="font-medium">Raw message bytes</span><span v-if="capture(message).showBytes" data-capture-state>· {{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span><span class="text-muted-foreground">Parsed fields above are supplemental.</span><Button size="sm" variant="outline" :aria-expanded="openCapture[message.message_id]===true" :disabled="!capture(message).showBytes" @click="toggleCapture(message.message_id)">{{openCapture[message.message_id]?'Hide bytes':'Show bytes'}}</Button></div>
       <p v-if="capture(message).reasonText" class="text-xs text-muted-foreground">{{capture(message).reasonText}}</p>

@@ -35,7 +35,7 @@ onUnmounted(()=>{disposed=true;observer?.disconnect();if(frame!==undefined)cance
   <div class="flex shrink-0 items-center justify-between gap-2 text-xs text-muted-foreground"><span>Client: red · Server: blue · Invalid UTF-8: yellow hex · {{flag.regex?'Flags highlighted':'Flag highlighting unavailable'}} · read-only</span><Button v-if="!following" size="sm" variant="outline" @click="follow">Follow output</Button></div>
   <p v-if="flag.status.includes('unsupported')" role="status" class="text-xs text-amber-500">{{flag.status}}</p>
   <p v-if="truncated" role="status" class="text-xs text-muted-foreground">The terminal preview is bounded; older text has been omitted.</p>
-  <div ref="host" id="traffic-terminal" class="min-h-[240px] min-w-0 flex-1 overflow-hidden rounded-md border bg-background p-2" aria-label="Terminal stream"/>
+  <div ref="host" id="traffic-terminal" class="min-h-0 min-w-0 flex-1 overflow-hidden rounded-md border bg-background p-2" aria-label="Terminal stream"/>
   <span class="sr-only" role="status">{{status}}</span>
  </section>
 </template>

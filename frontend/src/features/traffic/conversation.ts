@@ -1,7 +1,7 @@
-import { initialStreamMode, streamText, type Message } from './traffic'
+import { initialStreamMode, record, streamText, type Message } from './traffic'
 import { captureView } from './capture'
-import { segments, validateSpans, type FlagSpan, type HighlightSegment } from './highlight'
-import { compileFlagPattern } from './flagPattern'
+import { segments, type FlagSpan, type HighlightSegment } from './highlight'
+import { compileFlagPattern, flagSegments } from './flagPattern'
 import type { SearchItem } from './liveSocket'
 
 export type StreamMode = 'decoded' | 'terminal'
@@ -51,9 +51,18 @@ export function messageMeta(message: Message, previous: Message | undefined): Me
   }
 }
 
-/** Readable body text: server display text, then decoded fields, then a short raw fallback. */
+/** Core's display_text may contain only decoder labels, or multiple copies of the text. */
+export function payloadText(message: Message): string | undefined {
+  const field = record(message.fields['utf8.text'])
+  if (field.type === 'string' && typeof field.value === 'string') return field.value
+  if (message.preview) return message.preview
+  const labels = [message.protocol_id, message.message_type].filter(Boolean).join('\n')
+  if (message.display_text && message.display_text !== labels) return message.display_text
+}
+
 export function bodyText(message: Message): string {
-  if (typeof message.display_text === 'string' && message.display_text !== '') return message.display_text
+  const text = payloadText(message)
+  if (text !== undefined) return text
   if (Object.keys(message.fields ?? {}).length > 0) return streamText(message)
   return rawFallbackText(message)
 }
@@ -79,26 +88,15 @@ export function bodySegments(text: string, spans: readonly FlagSpan[] | null | u
   return flagPreviewSegments(text, pattern)
 }
 
-const MAX_PREVIEW_SPANS = 64
-
 /** Client-side flag preview with the linear-safe pattern subset only. */
 export function flagPreviewSegments(text: string, pattern?: string | null): HighlightSegment[] {
-  const compiled = compileFlagPattern(pattern)
-  if (!compiled.regex) return segments(text, undefined)
-  const spans: FlagSpan[] = []
-  compiled.regex.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = compiled.regex.exec(text)) !== null && spans.length < MAX_PREVIEW_SPANS) {
-    if (match[0].length === 0) { compiled.regex.lastIndex++; continue }
-    spans.push([match.index, match.index + match[0].length])
-  }
-  return segments(text, validateSpans(text.length, spans))
+  return flagSegments(text, compileFlagPattern(pattern))
 }
 
 /** Search-hit snippet segments; only validated server spans are highlighted. */
 export function hitSegments(hit: SearchItem | undefined | null): HighlightSegment[] {
   if (!hit || typeof hit.snippet !== 'string') return []
-  return segments(hit.snippet, validateSpans(hit.snippet.length, hit.spans ?? hit.flag_spans))
+  return segments(hit.snippet, [...(hit.spans ?? []), ...(hit.flag_spans ?? [])])
 }
 
 /** Live follow applies only when the reader is already near the bottom. */

@@ -9,5 +9,5 @@ const desktop=useMediaQuery('(min-width: 768px)')
   <ResizableHandle />
   <ResizablePanel :min-size="25" class="flex min-h-0 min-w-0 flex-col"><slot /></ResizablePanel>
  </ResizablePanelGroup>
- <div v-else class="flex h-full min-h-0 flex-col"><slot name="sessions" /><div class="flex min-h-0 flex-1 flex-col"><slot /></div></div>
+  <div v-else class="flex h-full min-h-0 flex-col overflow-y-auto"><slot name="sessions" /><div class="flex min-h-[32rem] flex-1 flex-col"><slot /></div></div>
 </template>

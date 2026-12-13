@@ -81,7 +81,7 @@ onUnmounted(() => clearTimeout(timer))
 </script>
 
 <template>
-  <section class="flex min-h-0 w-full flex-col overflow-y-auto max-md:max-h-[45dvh]" aria-label="Search retained traffic">
+  <section class="flex min-h-0 w-full flex-col overflow-y-auto max-md:h-96 max-md:shrink-0" aria-label="Search retained traffic">
     <div class="flex flex-wrap items-center gap-2 border-b p-3">
       <div class="flex w-full items-center justify-between gap-1">
         <label for="traffic-global-search" class="text-sm font-medium">{{ flowId ? 'Find in this stream' : 'Search all traffic' }}</label>

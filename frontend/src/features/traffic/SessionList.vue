@@ -25,8 +25,8 @@ function provenanceLine(flow:Flow):string {
  * Replaced history pages start reading from the top: the previous scroll
  * position belongs to a page that no longer exists.
  */
-watch(()=>props.rows,(next,previous)=>{
- if(next===previous||!props.historical)return
+watch(()=>props.loading,(loading,wasLoading)=>{
+ if(loading||!wasLoading)return
  if(listEl.value)listEl.value.scrollTop=0
 })
 /** Ctrl+Up/Down/Home/End move focus across stream cards and scroll them into view. */
@@ -37,7 +37,7 @@ function onKeydown(event:KeyboardEvent){
  const container=listEl.value
  if(!container||!elementVisible(container))return
  if(isEditableTarget(event.target))return
- const cards=[...container.querySelectorAll<HTMLElement>('[data-stream-card] button')]
+ const cards=[...container.querySelectorAll<HTMLElement>('button[data-flow-id]')]
  const current=cards.findIndex(card=>card===document.activeElement)
  const next=nextStreamIndex(key as StreamKey,cards.length,current)
  if(next===undefined)return
@@ -48,7 +48,7 @@ function onKeydown(event:KeyboardEvent){
 }
 </script>
 <template>
- <aside id="traffic-sessions" aria-label="Traffic streams" class="flex w-full max-h-80 min-h-0 flex-col border-b md:max-h-none md:border-b-0 md:border-r">
+ <aside id="traffic-sessions" aria-label="Traffic streams" class="flex w-full min-h-0 flex-col border-b max-md:h-96 max-md:shrink-0 md:border-b-0 md:border-r">
   <div class="space-y-2 border-b p-3">
    <div class="space-y-1"><Label for="traffic-service">Service</Label><Select :model-value="service" @update:model-value="emit('service',String($event))"><SelectTrigger id="traffic-service" class="h-8"><SelectValue placeholder="All services" /></SelectTrigger><SelectContent><SelectItem value="all">All services</SelectItem><SelectItem v-for="s in services" :key="s.id" :value="s.id"><span aria-hidden="true" class="mr-2 inline-block size-2 rounded-full" :style="{backgroundColor:color(s.id)}"></span>{{s.name}}</SelectItem></SelectContent></Select></div>
    <label class="flex items-center gap-2 text-sm"><Checkbox id="traffic-show-blocked" :model-value="showBlocked" @update:model-value="emit('showBlocked',$event===true)" />Show blocked</label>
@@ -64,11 +64,11 @@ function onKeydown(event:KeyboardEvent){
    </Button>
    </div>
    <p v-if="!loading&&!visible.length" class="p-4 text-sm text-muted-foreground">{{rows.length?'No streams match your search.':'No streams for this service yet. Streams appear as soon as traffic flows.'}}</p>
-   <div v-if="historical||more" class="mt-2 space-y-1">
-    <Button v-if="more" variant="outline" class="h-8 w-full" :disabled="loading" @click="emit('more')">Older streams</Button>
-    <Button v-if="historical" variant="outline" class="h-8 w-full" :disabled="loading" @click="emit('newer')">Newer streams</Button>
-    <Button v-if="historical" variant="outline" class="h-8 w-full" :disabled="loading" @click="emit('newest')">Newest streams</Button>
-   </div>
+  </div>
+  <div v-if="historical||more" class="flex shrink-0 flex-wrap gap-1 border-t p-2">
+   <Button v-if="more" variant="outline" size="sm" class="flex-1" :disabled="loading" @click="emit('more')">Older streams</Button>
+   <Button v-if="historical" variant="outline" size="sm" class="flex-1" :disabled="loading" @click="emit('newer')">Newer streams</Button>
+   <Button v-if="historical" variant="ghost" size="sm" class="flex-1" :disabled="loading" @click="emit('newest')">Newest streams</Button>
   </div>
  </aside>
 </template>
