@@ -110,16 +110,39 @@ Task reports with test names: `.superpowers/sdd/2026-12-12-report-remediation-an
 
 | # | Check | Status |
 |---|---|---|
-| 1 | nft `add counter` on an existing named counter | **done** — team1, isolated net namespace, nftables 1.0.9 |
+| 1 | nft `add counter` on an existing named counter | **done live** — team1, isolated namespace, nftables 1.0.9 |
 | 2 | full NFQUEUE: `/proc/net/netfilter/nfnetlink_queue` vs `queue_overflow` | NOT RUN |
-| 3 | spool writer panic → quarantine → replay | NOT RUN (unit tests cover the sequence) |
-| 4 | `scope_miss` on an interface with foreign traffic | NOT RUN |
+| 3 | spool writer panic → quarantine → replay | NOT RUN live (unit tests cover the sequence) |
+| 4 | `scope_miss` on an interface with foreign traffic | **observed live** on production — counted and shown in the loss map, not treated as loss; Guard not degraded |
 | 5 | `Handle::block_on` from `spawn_blocking` | NOT RUN |
-| 6 | 32 concurrent DB operations | NOT RUN (unit test covers the saturated-pool wait) |
-| 7 | repeated `ready` after 45 s with several pages loaded | NOT RUN (socket-level test covers it) |
-| 8 | reconnect during a selection | NOT RUN (socket-level test covers it) |
-| 9 | `traffic_quota_state.updated_ms` | NOT RUN (unit test covers it) |
-| 10 | truncating one message of a flow with three markers | NOT RUN (unit test covers it) |
+| 6 | 32 concurrent DB operations | NOT RUN live (unit test covers the saturated-pool wait) |
+| 7 | repeated `ready` after 45 s with several pages loaded | covered by socket tests and a lab browser pass; not timed live |
+| 8 | reconnect during a selection | **done live** in the lab browser pass (messages reload after reconnect) |
+| 9 | `traffic_quota_state.updated_ms` | NOT RUN live (unit test covers it) |
+| 10 | truncating one message of a flow with three markers | NOT RUN live (unit test covers it) |
+
+## Live verification on team1 (2026-12-13)
+
+An isolated lab (`tests/operator/hydra_lab.py`: a second Core+Guard pair in its
+own namespaces) exercised the release build on the same kernel as production.
+Passed live: kernel ABI 3 load and attach; whole packets (60 kB UDP datagram,
+60 kB TCP download); relay through the nftables redirect for TCP and UDP with
+fake and real flags; inline blocking after a clean start, after re-applies and
+after a crash-restart; rule changes on a running Guard; flagged streams without
+a Settings save; Guard restart with capture, inline and relay restored; body
+paging of a 60 kB message; Farm run end to end through the UI.
+
+Defects found live and fixed in this change: stale rule revisions on a running
+Guard; inline self-teardown; queue rebind race; orphaned inline tables; first
+inline activation deferred; restart restore of the kernel scope; silent startup
+activation failure; identical-snapshot churn on both sides; relay UDP rows
+collapsed by message id; large datagram refused when decoded fields overflow an
+event; UDP relay mappings exhausting file descriptors; SIGTERM hang; body reads
+failing on the default page size; flag pattern not seeded at startup.
+
+Known limits left open: kernel attach takes about 15 s on this host, during
+which nothing is enforced; disabling a service that owns rules leaves a rules
+error until it is enabled again; Guard keeps its queue socket while it runs.
 
 ## Six refuted items
 

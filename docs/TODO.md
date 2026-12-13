@@ -27,12 +27,15 @@ Status legend: `[ ]` open · `[~]` in progress · `[x]` done
 - [x] Production team1 deployed with backup (`/root/hydra-rc-20261213/prod-backup-*`)
 - [x] Isolated lab with live verification: `tests/operator/hydra_lab.py`
 
-## In progress
+## Final state (2026-12-13)
 
-- [~] Second browser pass on the lab (fixes from the first pass, Farm end to end)
-- [~] Read-only browser check of the production UI
-- [~] `docs/USAGE.md` (operator guide)
-- [~] Release with the kernel object and inline enforcement compiled in (CI change)
+- [x] Second browser pass on the lab: every first-pass fix confirmed, Farm end to end
+- [x] Read-only browser check of production: healthy; its findings fixed
+- [x] `docs/USAGE.md` (operator guide)
+- [x] Release `hydra-latest` published by CI with the kernel object and inline
+  enforcement compiled in (CI green at `248efe8`)
+- [x] Production team1 on the final build (backup under
+  `/root/hydra-rc-20261213/prod-backup-*`)
 
 ## Open
 
@@ -45,4 +48,3 @@ Status legend: `[ ]` open · `[~]` in progress · `[x]` done
   policy per service in Guard status, quota counters in the UI
 - [ ] UX follow-ups that need data the UI does not have: per-service "traffic
   flowing", flag rejection reason, retained summary for dead stream links
-- [ ] Update `docs/report-remediation.md` manual-check table with the lab results
