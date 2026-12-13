@@ -48,6 +48,9 @@ pub struct Runtime {
     pub relay: Option<Arc<crate::relay::RelayManager>>,
     /// The snapshot to apply at startup (config `[snapshot]` or last-known-good).
     pub startup: Option<ValidatedSnapshot>,
+    /// The persisted redirect-port assignments (DECISIONS067), honoured by the
+    /// startup relay restore so ports stay stable across restarts.
+    pub persisted_relay_redirect_ports: crate::state::PersistedRedirectPorts,
 }
 
 /// Build the Guard runtime without starting the gRPC server.
@@ -269,12 +272,20 @@ pub async fn build_with_kernel_factory(
         ));
     }
     // Relay listeners (fake-flag substitution). The manager owns no sockets
-    // until an apply; it is cheap to always construct.
+    // until an apply; it is cheap to always construct. Guard never binds a
+    // service port: it binds a redirect port from the configured range and an
+    // owned `hydra_relay_*` nftables table redirects the service port there.
     let relay = crate::relay::RelayManager::new(
         relay_telemetry.unwrap_or_default(),
         CancellationToken::new(),
         state.clone(),
         Some(StateStore::new(config.state_file.clone())),
+        Box::new(crate::relay::NftRelay),
+        state.instance_id.clone(),
+        crate::relay::RedirectPorts {
+            min: config.relay.redirect_port_min,
+            max: config.relay.redirect_port_max,
+        },
     );
     rpc.relay = Some(relay.clone());
     // INLINE packet enforcement: constructed only when the build has the
@@ -303,6 +314,10 @@ pub async fn build_with_kernel_factory(
         supervisor,
         relay: Some(relay),
         startup,
+        persisted_relay_redirect_ports: persisted
+            .as_ref()
+            .map(|persisted| persisted.relay_redirect_ports.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -387,11 +402,21 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
         }
     }
 
+    // Stale owned relay tables from a crashed or renamed run are removed at
+    // startup whether or not anything is about to be restored (DECISIONS067).
+    if let Some(relay) = runtime.relay.as_ref()
+        && let Err(error) = relay.cleanup_stale_tables().await
+    {
+        tracing::warn!(%error, "relay stale-table cleanup failed; continuing");
+    }
+
     // Restore the relay listeners from the same last-known-good plan (the
     // relay plan is part of last-known-good configuration). A relay-only
     // restore does not need the kernel supervisor.
     if let (Some(relay), Some(startup)) = (runtime.relay.as_ref(), runtime.startup.clone()) {
-        let specs = crate::relay::RelaySpec::from_plan(&startup.plan);
+        let persisted_ports = runtime.persisted_relay_redirect_ports.clone();
+        let specs =
+            crate::relay::RelaySpec::from_plan(&startup.plan, relay.ports(), &persisted_ports);
         if !specs.is_empty() {
             let pattern = runtime.state.relay().1;
             match relay
@@ -431,9 +456,13 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
     let control_server = GuardControlServer::new(runtime.rpc.clone())
         .max_decoding_message_size(256 * 1024)
         .max_encoding_message_size(256 * 1024);
+    // Telemetry batches carry whole-packet payloads (ABI v3, up to ~65 KiB per
+    // event; the spool replay coalesces to `MAX_BATCH_REPLAY_BYTES` plus one
+    // event and tail reads are `MAX_TAIL_EVENTS`), so the encode limit covers a
+    // full `MAX_TAIL_EVENTS` batch of maximum-size events with margin.
     let telemetry_server = GuardTelemetryServer::new(runtime.rpc.clone())
         .max_decoding_message_size(64 * 1024)
-        .max_encoding_message_size(256 * 1024);
+        .max_encoding_message_size(16 * 1024 * 1024);
     let diagnostics_server = GuardDiagnosticsServer::new(runtime.rpc.clone())
         .max_decoding_message_size(64 * 1024)
         .max_encoding_message_size(crate::grpc::DIAGNOSTICS_ENCODING_LIMIT);

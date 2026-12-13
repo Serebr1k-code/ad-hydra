@@ -1,6 +1,8 @@
 //! Loopback-only unit tests for the relay: forwarding, substitution, limits,
 //! commit-or-restore apply and last-known-good restore. No production system,
-//! no non-loopback network.
+//! no non-loopback network. The nftables control is scripted (`fake_nft`), so
+//! nothing here needs host privileges; the batch text itself is covered by the
+//! `ruleset` tests.
 
 use super::*;
 use crate::config::scope::{ScopePlan, ScopeService};
@@ -20,8 +22,86 @@ fn manager(
     state: Arc<State>,
     directory: &std::path::Path,
 ) -> Arc<RelayManager> {
+    manager_with_nft(
+        telemetry,
+        state,
+        directory,
+        Box::new(std::sync::Arc::new(fake_nft::FakeNft::default())),
+    )
+}
+
+fn manager_with_nft(
+    telemetry: RelayTelemetry,
+    state: Arc<State>,
+    directory: &std::path::Path,
+    nft: Box<dyn RelayNft>,
+) -> Arc<RelayManager> {
     let store = Some(StateStore::new(directory.join("state.json")));
-    RelayManager::new(telemetry, CancellationToken::new(), state, store)
+    RelayManager::new(
+        telemetry,
+        CancellationToken::new(),
+        state,
+        store,
+        nft,
+        "relay-tests",
+        RedirectPorts {
+            min: 20000,
+            max: 29999,
+        },
+    )
+}
+
+/// The scripted nft runner: records every batch, always succeeds (or fails on
+/// demand), so the apply lifecycle is tested without host privileges.
+pub(super) mod fake_nft {
+    use super::{RelayError, RelayNft};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct FakeNft {
+        pub batches: Mutex<Vec<serde_json::Value>>,
+        /// Fail every install once at least this many batches were recorded.
+        pub fail_from: Mutex<Option<usize>>,
+        pub tables: Mutex<Vec<String>>,
+    }
+
+    impl FakeNft {
+        pub fn fail_from_next(&self, batches_seen: usize) {
+            *self.fail_from.lock().unwrap() = Some(batches_seen);
+        }
+
+        pub fn batches(&self) -> Vec<serde_json::Value> {
+            self.batches.lock().unwrap().clone()
+        }
+    }
+
+    impl RelayNft for std::sync::Arc<FakeNft> {
+        fn install(&self, batch: &serde_json::Value) -> Result<(), RelayError> {
+            let count = {
+                let mut batches = self.batches.lock().unwrap();
+                batches.push(batch.clone());
+                batches.len()
+            };
+            if self
+                .fail_from
+                .lock()
+                .unwrap()
+                .is_some_and(|from| count > from)
+            {
+                return Err(RelayError::new("relay_nft_failed", "scripted nft failure"));
+            }
+            Ok(())
+        }
+
+        fn remove_table(&self, instance: &str) -> Result<(), RelayError> {
+            let _ = self.install(&serde_json::json!({"remove": instance}));
+            Ok(())
+        }
+
+        fn owned_tables(&self) -> Result<Vec<String>, RelayError> {
+            Ok(self.tables.lock().unwrap().clone())
+        }
+    }
 }
 
 fn spec(
@@ -36,6 +116,7 @@ fn spec(
         transport,
         interface: "lab0".into(),
         listen: loopback(listen_port),
+        redirect_port: free_port(),
         destination_host: destination.ip().to_string(),
         destination_port: destination.port(),
         substitute,
@@ -92,7 +173,8 @@ async fn connect_with_retry(port: u16) -> tokio::net::TcpStream {
 }
 
 /// RED: bytes the client sends come out of the upstream unchanged when no
-/// substitution is configured.
+/// substitution is configured. The client connects to the redirect port; the
+/// service port itself is never bound by Guard.
 #[tokio::test]
 async fn tcp_relays_bytes_unchanged_without_substitution() {
     let (destination_port, upstream_task) = echo_upstream().await;
@@ -101,21 +183,18 @@ async fn tcp_relays_bytes_unchanged_without_substitution() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::None,
-            )],
-            Some(r"FLAG-[A-Z0-9]{4}="),
-            1,
-        )
+        .apply(vec![spec.clone()], Some(r"FLAG-[A-Z0-9]{4}="), 1)
         .await
         .unwrap();
-    let mut client = connect_with_retry(listen_port).await;
+    let mut client = connect_with_retry(spec.redirect_port).await;
     client
         .write_all(b"plain bytes FLAG-AB12= kept")
         .await
@@ -128,6 +207,258 @@ async fn tcp_relays_bytes_unchanged_without_substitution() {
     assert_eq!(&buffer[..n], b"plain bytes FLAG-AB12= kept");
     relay.shutdown().await;
     upstream_task.abort();
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// RED: Guard never binds the service port, only the redirect port.
+#[tokio::test]
+async fn the_service_port_is_never_bound() {
+    let (destination_port, upstream_task) = echo_upstream().await;
+    let destination = loopback(destination_port);
+    let directory = std::env::temp_dir().join(format!("relay-port-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let listen_port = free_port();
+    let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    relay.apply(vec![spec.clone()], None, 1).await.unwrap();
+    // Guard holds the redirect port…
+    let listener = tokio::net::TcpListener::bind(loopback(spec.redirect_port)).await;
+    assert!(listener.is_err(), "the redirect port is bound by Guard");
+    // …and the service port stays free for the real service.
+    let real = tokio::net::TcpListener::bind(loopback(listen_port)).await;
+    assert!(real.is_ok(), "the service port is never bound by Guard");
+    drop(real);
+    relay.shutdown().await;
+    upstream_task.abort();
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// RED (DECISIONS067): the redirect ports are deterministic within the range
+/// and stable across allocations and restarts, never colliding and never
+/// reusing a service's own port.
+#[test]
+fn redirect_ports_are_deterministic_and_collision_free() {
+    let ports = RedirectPorts {
+        min: 20000,
+        max: 29999,
+    };
+    let make = |id: &str, transport: Transport, port: u16| RelaySpec {
+        service_id: id.into(),
+        transport,
+        interface: "lab0".into(),
+        listen: SocketAddr::new(IpAddr::from([10, 213, 77, 1]), port),
+        redirect_port: 0,
+        destination_host: "10.213.77.9".into(),
+        destination_port: 9000,
+        substitute: hydra_domain::RelaySubstitution::Responses,
+    };
+    let first = assign_redirect_ports(
+        vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
+        ports,
+        &Default::default(),
+    );
+    assert!(
+        first
+            .iter()
+            .all(|spec| (ports.min..=ports.max).contains(&spec.redirect_port)),
+        "{first:?}"
+    );
+    assert_ne!(first[0].redirect_port, first[1].redirect_port);
+    assert_ne!(
+        first[0].redirect_port, 80,
+        "a service's own port is never bound"
+    );
+    // Same inputs, same ports — across applies and restarts.
+    let second = assign_redirect_ports(
+        vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
+        ports,
+        &Default::default(),
+    );
+    assert_eq!(first, second);
+    // The persisted assignment wins over the deterministic base.
+    let mut persisted = PersistedRedirectPorts::default();
+    persisted.entry("a".into()).or_default().insert(80, 24000);
+    let third = assign_redirect_ports(
+        vec![make("a", Transport::Tcp, 80), make("b", Transport::Udp, 80)],
+        ports,
+        &persisted,
+    );
+    assert_eq!(third[0].redirect_port, 24000);
+    assert_ne!(third[1].redirect_port, 24000);
+}
+
+/// RED (DECISIONS067): a listener binds the wildcard redirect port; the
+/// spec's service address is not bound.
+#[test]
+fn the_listener_binds_the_wildcard_redirect_port() {
+    let spec = RelaySpec {
+        service_id: "svc".into(),
+        transport: Transport::Tcp,
+        interface: "lab0".into(),
+        listen: SocketAddr::new(IpAddr::from([10, 213, 77, 1]), 21080),
+        redirect_port: 21443,
+        destination_host: "10.213.77.9".into(),
+        destination_port: 9000,
+        substitute: hydra_domain::RelaySubstitution::Responses,
+    };
+    assert_eq!(
+        spec.bind_address(),
+        SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 21443)
+    );
+    // Kept-listener identity ignores the service address: an address change
+    // rewrites the rule without rebinding.
+    let moved = RelaySpec {
+        listen: SocketAddr::new(IpAddr::from([10, 213, 77, 2]), 21080),
+        ..spec.clone()
+    };
+    assert!(moved.listener_keeps(&spec));
+}
+
+/// RED (DECISIONS067): a failed nft install is a typed apply error and the
+/// previous plan stays fully active (listeners and rules).
+#[tokio::test]
+async fn an_nft_failure_keeps_the_previous_plan_active() {
+    let (destination_port, upstream_task) = echo_upstream().await;
+    let destination = loopback(destination_port);
+    let directory = std::env::temp_dir().join(format!("relay-nft-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let nft = std::sync::Arc::new(fake_nft::FakeNft::default());
+    let relay = manager_with_nft(
+        RelayTelemetry::default(),
+        state(),
+        &directory,
+        Box::new(nft.clone()) as Box<dyn RelayNft>,
+    );
+    let old_spec = spec(
+        "old",
+        free_port(),
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    relay.apply(vec![old_spec.clone()], None, 1).await.unwrap();
+    // The next install fails (the first two batches already succeeded).
+    nft.fail_from_next(2);
+    let error = relay
+        .apply(
+            vec![spec(
+                "new",
+                free_port(),
+                destination,
+                Transport::Tcp,
+                hydra_domain::RelaySubstitution::None,
+            )],
+            None,
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "relay_nft_failed");
+    // The previous plan still serves traffic on its redirect port.
+    let rows = relay.status_rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].service_id, "old");
+    assert_eq!(rows[0].state, "running");
+    assert!(rows[0].redirect_installed, "the old rule was restored");
+    let mut client = connect_with_retry(old_spec.redirect_port).await;
+    client.write_all(b"still there").await.unwrap();
+    let mut buffer = vec![0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..n], b"still there");
+    relay.shutdown().await;
+    upstream_task.abort();
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// RED (DECISIONS067): apply installs the redirect rules; shutdown removes the
+/// owned table.
+#[tokio::test]
+async fn apply_installs_rules_and_shutdown_removes_the_table() {
+    let (destination_port, upstream_task) = echo_upstream().await;
+    let destination = loopback(destination_port);
+    let directory = std::env::temp_dir().join(format!("relay-rules-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let nft = std::sync::Arc::new(fake_nft::FakeNft::default());
+    let relay = manager_with_nft(
+        RelayTelemetry::default(),
+        state(),
+        &directory,
+        Box::new(nft.clone()) as Box<dyn RelayNft>,
+    );
+    let spec = spec(
+        "svc",
+        21080,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    relay.apply(vec![spec.clone()], None, 1).await.unwrap();
+    let batches = nft.batches();
+    let last = batches.last().unwrap();
+    assert!(
+        serde_json::to_string(last)
+            .unwrap()
+            .contains("hydra_relay_relay-tests"),
+        "the owned relay table is installed: {last}"
+    );
+    let rows = relay.status_rows().await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].redirect_installed);
+    assert_eq!(rows[0].redirect_port, spec.redirect_port);
+    relay.shutdown().await;
+    let shutdown_batches = nft.batches();
+    assert!(
+        serde_json::to_string(&shutdown_batches[shutdown_batches.len() - 1])
+            .unwrap()
+            .contains("remove"),
+        "shutdown removes the owned table"
+    );
+    upstream_task.abort();
+    std::fs::remove_dir_all(directory).ok();
+}
+
+/// RED (DECISIONS067): stale Guard-owned relay tables are cleaned at startup.
+#[tokio::test]
+async fn stale_owned_tables_are_cleaned() {
+    let nft = std::sync::Arc::new(fake_nft::FakeNft::default());
+    nft.tables.lock().unwrap().extend([
+        "hydra_relay_old-instance".into(),
+        "hydra_inline_other".into(),
+    ]);
+    let directory = std::env::temp_dir().join(format!("relay-stale-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let relay = manager_with_nft(
+        RelayTelemetry::default(),
+        state(),
+        &directory,
+        Box::new(nft.clone()) as Box<dyn RelayNft>,
+    );
+    relay.cleanup_stale_tables().await.unwrap();
+    let removed = nft
+        .batches()
+        .into_iter()
+        .map(|batch| serde_json::to_string(&batch).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        removed.iter().any(|text| text.contains("old-instance")),
+        "the stale relay table is removed: {removed:?}"
+    );
+    assert!(
+        !removed
+            .iter()
+            .any(|text| text.contains("hydra_inline_other")),
+        "foreign tables are never touched: {removed:?}"
+    );
+    relay.shutdown().await;
     std::fs::remove_dir_all(directory).ok();
 }
 
@@ -158,21 +489,18 @@ async fn responses_substitution_leaves_requests_untouched_and_fakes_replies() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::Responses,
+    );
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some(r"FLAG-[A-Z0-9]{4}="),
-            1,
-        )
+        .apply(vec![spec.clone()], Some(r"FLAG-[A-Z0-9]{4}="), 1)
         .await
         .unwrap();
-    let mut client = connect_with_retry(listen_port).await;
+    let mut client = connect_with_retry(spec.redirect_port).await;
     // The real flag in the request direction must reach the upstream verbatim.
     client.write_all(b"req FLAG-QR78=").await.unwrap();
     let received = tokio::time::timeout(Duration::from_secs(2), received_rx.recv())
@@ -228,21 +556,18 @@ async fn none_substitution_replaces_nothing() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::None,
-            )],
-            Some(r"FLAG-[A-Z0-9]{4}="),
-            1,
-        )
+        .apply(vec![spec.clone()], Some(r"FLAG-[A-Z0-9]{4}="), 1)
         .await
         .unwrap();
-    let mut client = connect_with_retry(listen_port).await;
+    let mut client = connect_with_retry(spec.redirect_port).await;
     let mut buffer = vec![0u8; 64];
     let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
         .await
@@ -266,11 +591,11 @@ fn the_connection_bound_is_the_documented_constant() {
     assert_eq!(MAX_DATAGRAM_BYTES, 65507);
 }
 
-/// RED: a bind failure (port already bound) is a typed apply error naming the
-/// service and port, and the previous plan stays active.
+/// RED: a bind failure (redirect port already bound) is a typed apply error
+/// naming the service and port, and the previous plan stays active.
 #[tokio::test]
 async fn a_bind_failure_keeps_the_previous_plan_active() {
-    // Occupy a port that the new plan will try to bind.
+    // Occupy a redirect port that the new plan will try to bind.
     let occupied = std::net::TcpListener::bind(loopback(free_port())).unwrap();
     let occupied_port = occupied.local_addr().unwrap().port();
     let (destination_port, upstream_task) = echo_upstream().await;
@@ -279,21 +604,23 @@ async fn a_bind_failure_keeps_the_previous_plan_active() {
     std::fs::create_dir_all(&directory).unwrap();
     let old_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
-    relay
-        .apply(
-            vec![spec(
-                "old",
-                old_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::None,
-            )],
-            None,
-            1,
-        )
-        .await
-        .unwrap();
+    let old_spec = spec(
+        "old",
+        old_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    relay.apply(vec![old_spec.clone()], None, 1).await.unwrap();
     // Apply a new plan whose second listener collides with the occupied port.
+    let mut bad = spec(
+        "bad",
+        free_port(),
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    bad.redirect_port = occupied_port;
     let error = relay
         .apply(
             vec![
@@ -304,13 +631,7 @@ async fn a_bind_failure_keeps_the_previous_plan_active() {
                     Transport::Tcp,
                     hydra_domain::RelaySubstitution::None,
                 ),
-                spec(
-                    "bad",
-                    occupied_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::None,
-                ),
+                bad,
             ],
             None,
             2,
@@ -327,7 +648,7 @@ async fn a_bind_failure_keeps_the_previous_plan_active() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].service_id, "old");
     assert_eq!(rows[0].state, "running");
-    let mut client = connect_with_retry(old_port).await;
+    let mut client = connect_with_retry(old_spec.redirect_port).await;
     client.write_all(b"still there").await.unwrap();
     let mut buffer = vec![0u8; 64];
     let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
@@ -350,48 +671,25 @@ async fn an_invalid_pattern_is_rejected_without_touching_the_plan() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::Responses,
+    );
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some(r"FLAG-[A-Z0-9]{4}="),
-            1,
-        )
+        .apply(vec![spec.clone()], Some(r"FLAG-[A-Z0-9]{4}="), 1)
         .await
         .unwrap();
     let error = relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some("("),
-            1,
-        )
+        .apply(vec![spec.clone()], Some("("), 1)
         .await
         .unwrap_err();
     assert_eq!(error.code, "invalid_flag_pattern");
     // Same revision, valid pattern: accepted at an unchanged services revision.
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some(r"ALT-[A-Z0-9]{4}="),
-            1,
-        )
+        .apply(vec![spec.clone()], Some(r"ALT-[A-Z0-9]{4}="), 1)
         .await
         .unwrap();
     assert_eq!(relay.pattern_source().await, "ALT-[A-Z0-9]{4}=");
@@ -408,32 +706,19 @@ async fn a_pattern_update_is_accepted_at_an_unchanged_revision() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::Responses,
+    );
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some("FIRST_[A-Z]+"),
-            5,
-        )
+        .apply(vec![spec.clone()], Some("FIRST_[A-Z]+"), 5)
         .await
         .unwrap();
     relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some("SECOND_[A-Z]+"),
-            5,
-        )
+        .apply(vec![spec.clone()], Some("SECOND_[A-Z]+"), 5)
         .await
         .unwrap();
     assert_eq!(relay.pattern_source().await, "SECOND_[A-Z]+");
@@ -452,50 +737,33 @@ async fn apply_diffs_listeners() {
     let drop_port = free_port();
     let add_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
+    let keep = spec(
+        "keep",
+        keep_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    let drop = spec(
+        "drop",
+        drop_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
     relay
-        .apply(
-            vec![
-                spec(
-                    "keep",
-                    keep_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::None,
-                ),
-                spec(
-                    "drop",
-                    drop_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::None,
-                ),
-            ],
-            None,
-            1,
-        )
+        .apply(vec![keep.clone(), drop.clone()], None, 1)
         .await
         .unwrap();
+    let add = spec(
+        "add",
+        add_port,
+        destination,
+        Transport::Tcp,
+        hydra_domain::RelaySubstitution::None,
+    );
     relay
-        .apply(
-            vec![
-                spec(
-                    "keep",
-                    keep_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::None,
-                ),
-                spec(
-                    "add",
-                    add_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::None,
-                ),
-            ],
-            None,
-            2,
-        )
+        .apply(vec![keep.clone(), add.clone()], None, 2)
         .await
         .unwrap();
     let rows = relay.status_rows().await;
@@ -507,7 +775,7 @@ async fn apply_diffs_listeners() {
     );
     // The removed listener no longer accepts.
     assert!(
-        tokio::net::TcpStream::connect(loopback(drop_port))
+        tokio::net::TcpStream::connect(loopback(drop.redirect_port))
             .await
             .is_err()
     );
@@ -515,7 +783,8 @@ async fn apply_diffs_listeners() {
     std::fs::remove_dir_all(directory).ok();
 }
 
-/// RED: restart restores the listeners from last-known-good state.
+/// RED: restart restores the listeners from last-known-good state, with the
+/// persisted redirect ports.
 #[tokio::test]
 async fn a_restart_restores_the_listeners() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -526,24 +795,26 @@ async fn a_restart_restores_the_listeners() {
     let first_state = state();
     {
         let relay = manager(RelayTelemetry::default(), first_state.clone(), &directory);
+        let spec = spec(
+            "svc",
+            listen_port,
+            destination,
+            Transport::Tcp,
+            hydra_domain::RelaySubstitution::Both,
+        );
         relay
-            .apply(
-                vec![spec(
-                    "svc",
-                    listen_port,
-                    destination,
-                    Transport::Tcp,
-                    hydra_domain::RelaySubstitution::Both,
-                )],
-                Some(r"FLAG-[A-Z0-9]{4}="),
-                3,
-            )
+            .apply(vec![spec.clone()], Some(r"FLAG-[A-Z0-9]{4}="), 3)
             .await
             .unwrap();
         relay.shutdown().await;
+        assert!(spec.redirect_port != 0);
     }
     // "Restart": a fresh State + manager over the same state file directory.
     let persisted = first_state.persisted(3);
+    assert!(
+        persisted.relay_redirect_ports.contains_key("svc"),
+        "the redirect port is persisted with the plan: {persisted:?}"
+    );
     let store = StateStore::new(directory.join("state.json"));
     store.save(&persisted).await.unwrap();
     let restored_state = state();
@@ -555,19 +826,17 @@ async fn a_restart_restores_the_listeners() {
         restored_state.clone(),
         &directory,
     );
-    let specs = RelaySpec::from_plan(&plan);
+    let specs = RelaySpec::from_plan(&plan, relay.ports(), &loaded.relay_redirect_ports);
     assert_eq!(specs.len(), 1);
     relay
-        .apply(specs, Some(&loaded.flag_pattern), 3)
+        .apply(specs.clone(), Some(&loaded.flag_pattern), 3)
         .await
         .unwrap();
     let rows = relay.status_rows().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].port, listen_port);
     assert_eq!(rows[0].state, "running");
-    // Substitution still works after the restore.
-    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let _ = upstream.local_addr().unwrap();
+    assert_eq!(rows[0].redirect_port, specs[0].redirect_port);
     relay.shutdown().await;
     std::fs::remove_dir_all(directory).ok();
 }
@@ -585,7 +854,11 @@ fn relay_specs_thread_from_the_scope_plan() {
     let plan = ScopePlan {
         services: vec![service],
     };
-    let specs = RelaySpec::from_plan(&plan);
+    let ports = RedirectPorts {
+        min: 20000,
+        max: 29999,
+    };
+    let specs = RelaySpec::from_plan(&plan, ports, &Default::default());
     assert_eq!(specs.len(), 1);
     assert_eq!(
         specs[0].listen,
@@ -594,6 +867,14 @@ fn relay_specs_thread_from_the_scope_plan() {
     assert_eq!(specs[0].destination_host, "10.213.77.9");
     assert_eq!(specs[0].destination_port, 21080);
     assert_eq!(specs[0].substitute, hydra_domain::RelaySubstitution::Both);
+    assert!(
+        (ports.min..=ports.max).contains(&specs[0].redirect_port),
+        "the redirect port comes from the configured range"
+    );
+    // Partitioning puts the relay service outside the kernel capture scope.
+    let (kernel, relay) = RelaySpec::partition(&plan, ports, &Default::default());
+    assert!(kernel.services.is_empty());
+    assert_eq!(relay.len(), 1);
 }
 
 /// RED: UDP datagrams relay to the destination and replies come back, with
@@ -615,24 +896,18 @@ async fn udp_relays_datagrams_both_ways() {
     std::fs::create_dir_all(&directory).unwrap();
     let listen_port = free_port();
     let relay = manager(RelayTelemetry::default(), state(), &directory);
-    relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Udp,
-                hydra_domain::RelaySubstitution::None,
-            )],
-            None,
-            1,
-        )
-        .await
-        .unwrap();
+    let spec = spec(
+        "svc",
+        listen_port,
+        destination,
+        Transport::Udp,
+        hydra_domain::RelaySubstitution::None,
+    );
+    relay.apply(vec![spec.clone()], None, 1).await.unwrap();
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     for attempt in 0..50 {
         client
-            .send_to(b"ping", loopback(listen_port))
+            .send_to(b"ping", loopback(spec.redirect_port))
             .await
             .unwrap();
         let mut buffer = vec![0u8; 2048];
@@ -678,50 +953,5 @@ async fn an_unresolvable_destination_is_a_typed_error() {
     assert!(error.message.contains("svc"), "{error}");
     assert!(relay.status_rows().await.is_empty());
     relay.shutdown().await;
-    std::fs::remove_dir_all(directory).ok();
-}
-
-#[tokio::test]
-async fn debug_session_presence() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let destination = loopback(listener.local_addr().unwrap().port());
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let _ = socket.write_all(b"FLAG-REA9=").await;
-            });
-        }
-    });
-    let directory = std::env::temp_dir().join(format!("relay-dbg-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let listen_port = free_port();
-    let relay = manager(RelayTelemetry::default(), state(), &directory);
-    relay
-        .apply(
-            vec![spec(
-                "svc",
-                listen_port,
-                destination,
-                Transport::Tcp,
-                hydra_domain::RelaySubstitution::Responses,
-            )],
-            Some(r"FLAG-[A-Z0-9]{4}="),
-            1,
-        )
-        .await
-        .unwrap();
-    eprintln!("pattern_source={:?}", relay.pattern_source().await);
-    let mut client = connect_with_retry(listen_port).await;
-    let mut buffer = vec![0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
-    eprintln!("client saw: {:?}", String::from_utf8_lossy(&buffer[..n]));
-    relay.shutdown().await;
-    task.abort();
     std::fs::remove_dir_all(directory).ok();
 }

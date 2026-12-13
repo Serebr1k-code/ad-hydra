@@ -1,32 +1,40 @@
 //! Relay listeners with fake-flag substitution (`apps/hydra-guard/src/relay/`).
 //!
-//! The operator can choose, per service, that Guard listens on the service's
-//! interface + port and forwards every connection or datagram to a destination
-//! the operator named, optionally replacing matches of the shared flag regex
-//! with same-length fake values first. This is an explicit, bounded product
-//! change (DECISIONS065) — **not** a proxy restoration: no rewrite crate, no
-//! HTTP framing, no TLS, no response selection, no arbitrary-host execution,
-//! no packet injection, no flag journal. The destination is exactly what the
-//! operator configured for that service.
+//! Model (DECISIONS067, 2026-12-13): Guard **never binds the service port**.
+//! For every service configured as Relay, Guard (a) listens on an
+//! unprivileged high *redirect* port — deterministic within the configured
+//! `[relay]` range, stable across applies and restarts, and persisted with the
+//! last-known-good plan — and (b) installs one nftables rule in the Guard-owned
+//! `hydra_relay_<instance>` table that redirects packets arriving for the
+//! service's interface + port (+ address) to that listener. The real service
+//! keeps its port. The optional shared flag regex is replaced with same-length
+//! fake values in the relayed bytes. This is an explicit, bounded product
+//! change — **not** a proxy restoration: no rewrite crate, no HTTP framing, no
+//! TLS, no response selection, no arbitrary-host execution, no packet
+//! injection, no flag journal. The destination is exactly what the operator
+//! configured for that service.
 //!
 //! Guarantees:
 //!
-//! * Apply diffs listeners: kept ones keep running, added ones are bound,
-//!   removed ones are stopped. A bind or validation failure is a typed apply
-//!   error naming the service and port and leaves the previous plan active
-//!   (commit-or-restore, like the INLINE lifecycle).
+//! * Apply diffs listeners and rules: kept ones keep running, added ones are
+//!   bound, removed ones are stopped, the owned table is rebuilt atomically
+//!   (delete-then-add, like the INLINE lifecycle). A bind or nft failure is a
+//!   typed apply error naming the service and port and leaves the previous
+//!   plan fully active (commit-or-restore).
+//! * Stale owned relay tables are cleaned at startup and shutdown.
 //! * The relay never blocks on Core, SQLite, the spool or telemetry: telemetry
 //!   receives bounded, loss-counted copies and the relay continues.
-//! * The plan is part of last-known-good configuration and is restored on
-//!   restart.
+//! * The plan (including redirect ports) is part of last-known-good
+//!   configuration and is restored on restart.
 //! * Every limit below is a hard bound, and no real flag value is ever logged,
 //!   stored or journaled.
 
 pub mod flags;
+pub mod ruleset;
 
 use crate::config::scope::ScopeService;
 use crate::flows::{Direction, Transport};
-use crate::state::{State, StateStore};
+use crate::state::{PersistedRedirectPorts, State, StateStore};
 use crate::telemetry::relay::{RelayFlow, RelayTelemetry};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -53,22 +61,205 @@ pub const MAX_DATAGRAM_BYTES: usize = 65507;
 /// Maximum listeners across the whole manager (bounded apply size).
 pub const MAX_LISTENERS: usize = 128;
 
+/// The configured redirect-port range relay listeners bind within.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RedirectPorts {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl Default for RedirectPorts {
+    fn default() -> Self {
+        Self {
+            min: crate::config::DEFAULT_REDIRECT_PORT_MIN,
+            max: crate::config::DEFAULT_REDIRECT_PORT_MAX,
+        }
+    }
+}
+
+impl RedirectPorts {
+    fn span(self) -> u16 {
+        self.max - self.min + 1
+    }
+
+    fn contains(self, port: u16) -> bool {
+        (self.min..=self.max).contains(&port)
+    }
+}
+
+/// Stable FNV-1a over the service identity: the redirect-port base is a pure
+/// function of (service id, transport, service port), so the same services in
+/// the same configured range always get the same ports — across applies and
+/// restarts, without any host state.
+fn fnv1a(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in data {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Assign every spec its redirect port: persisted assignments (from the
+/// last-known-good plan) win, then the deterministic FNV base with collision
+/// probing, so allocation is stable and never reuses a port twice, a
+/// persisted assignment or a service's own port.
+pub fn assign_redirect_ports(
+    mut specs: Vec<RelaySpec>,
+    ports: RedirectPorts,
+    persisted: &PersistedRedirectPorts,
+) -> Vec<RelaySpec> {
+    // Allocation order must be deterministic for the base ports to be stable.
+    specs.sort_by(|a, b| {
+        (&a.service_id, a.transport.as_str(), a.listen.port()).cmp(&(
+            &b.service_id,
+            b.transport.as_str(),
+            b.listen.port(),
+        ))
+    });
+    let span = ports.span();
+    // Never bind a redirect port that is some relay service's real port: the
+    // listeners bind wildcard, and a real service may hold that port.
+    let mut reserved: std::collections::HashSet<u16> =
+        specs.iter().map(|spec| spec.listen.port()).collect();
+    for spec in &mut specs {
+        let persisted_port = persisted
+            .get(&spec.service_id)
+            .and_then(|ports| ports.get(&spec.listen.port()).copied())
+            .filter(|port| ports.contains(*port) && !reserved.contains(port));
+        let chosen = match persisted_port {
+            Some(port) => port,
+            None => {
+                let hash = fnv1a(
+                    format!(
+                        "{}|{}|{}",
+                        spec.service_id,
+                        spec.transport.as_str(),
+                        spec.listen.port()
+                    )
+                    .as_bytes(),
+                );
+                let mut candidate = ports.min + (hash % u32::from(span)) as u16;
+                while reserved.contains(&candidate) {
+                    candidate = if candidate >= ports.max {
+                        ports.min
+                    } else {
+                        candidate + 1
+                    };
+                }
+                candidate
+            }
+        };
+        reserved.insert(chosen);
+        spec.redirect_port = chosen;
+    }
+    specs
+}
+
+/// The nft control Guard needs for its owned relay table. Abstracted so the
+/// unit tests exercise the apply lifecycle without host privileges.
+pub trait RelayNft: Send + Sync {
+    /// Install a batch (the whole-table delete-then-add is the caller's).
+    fn install(&self, batch: &serde_json::Value) -> Result<(), RelayError>;
+    /// Remove the owned table. Idempotent: a missing table is success.
+    fn remove_table(&self, instance: &str) -> Result<(), RelayError>;
+    /// Every Guard-owned relay table name currently installed.
+    fn owned_tables(&self) -> Result<Vec<String>, RelayError>;
+}
+
+/// The real runner: the shared nft batch runner of the INLINE ruleset plus a
+/// `nft -j list tables` probe for stale-table cleanup.
+pub struct NftRelay;
+
+fn from_inline_error(error: crate::enforcement::inline::backend::InlineError) -> RelayError {
+    let code = match error.code {
+        "nft_unavailable" => "relay_nft_unavailable",
+        _ => "relay_nft_failed",
+    };
+    RelayError::new(code, error.message)
+}
+
+impl RelayNft for NftRelay {
+    fn install(&self, batch: &serde_json::Value) -> Result<(), RelayError> {
+        crate::enforcement::inline::ruleset::run_batch(batch).map_err(from_inline_error)
+    }
+
+    fn remove_table(&self, instance: &str) -> Result<(), RelayError> {
+        // Idempotent: a missing table is the postcondition already holding.
+        match self.install(&ruleset::remove_batch(instance)) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.message.contains("No such file or directory")
+                    || error.message.to_lowercase().contains("no such table") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn owned_tables(&self) -> Result<Vec<String>, RelayError> {
+        let output = std::process::Command::new("nft")
+            .arg("-j")
+            .arg("list")
+            .arg("tables")
+            .output()
+            .map_err(|error| {
+                RelayError::new("relay_nft_unavailable", format!("executing nft: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(RelayError::new(
+                "relay_nft_failed",
+                format!(
+                    "nft list tables: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let document: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|error| {
+                RelayError::new("relay_nft_failed", format!("list output: {error}"))
+            })?;
+        let mut names = Vec::new();
+        for entry in document
+            .get("nftables")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = entry
+                .get("table")
+                .and_then(|table| table.get("name"))
+                .and_then(serde_json::Value::as_str)
+                && name.starts_with(ruleset::TABLE_PREFIX)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+}
+
 /// The live, compiled substitution pattern, shared with every running pump.
 /// A pattern update affects connections started after the update; established
 /// pumps keep their session (bounded state, no mid-stream re-scan).
 type SharedPattern = Arc<tokio::sync::RwLock<Option<Arc<regex::bytes::Regex>>>>;
 
-/// One relay listener the Guard should run: a service's interface port
-/// forwarding to the operator-named destination.
+/// One relay listener the Guard should run: the service's interface port
+/// redirected to a Guard listener on `redirect_port`, forwarding to the
+/// operator-named destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelaySpec {
     pub service_id: String,
     pub transport: Transport,
-    /// The Guard scope interface the service declares (persisted with the
-    /// last-known-good row; not used for binding).
+    /// The service scope interface the service declares; the nftables rule
+    /// matches `iifname` on it and nothing beyond it.
     pub interface: String,
-    /// The service endpoint this listener binds (interface address + port).
+    /// The service endpoint (address + service port) the redirect rule matches.
+    /// Guard never binds this; the real service keeps its port.
     pub listen: SocketAddr,
+    /// The unprivileged high port Guard's listener actually binds.
+    pub redirect_port: u16,
     /// The operator-named destination; resolved at apply time.
     pub destination_host: String,
     pub destination_port: u16,
@@ -77,7 +268,8 @@ pub struct RelaySpec {
 
 impl RelaySpec {
     /// Build the specs for one scope service: one listener per service port.
-    /// An empty port list produces no listener (nothing to bind).
+    /// An empty port list produces no listener (nothing to bind). Redirect
+    /// ports are assigned by [`assign_redirect_ports`].
     pub fn from_scope(service: &ScopeService) -> Vec<RelaySpec> {
         let Some(relay) = service.relay.as_ref() else {
             return Vec::new();
@@ -90,6 +282,7 @@ impl RelaySpec {
                 transport: service.transport,
                 interface: service.interface.clone(),
                 listen: SocketAddr::new(service.local_address, *port),
+                redirect_port: 0,
                 destination_host: relay.host.clone(),
                 destination_port: relay.port,
                 substitute: relay.substitute,
@@ -97,12 +290,19 @@ impl RelaySpec {
             .collect()
     }
 
-    /// Every relay spec of a plan, in plan order.
-    pub fn from_plan(plan: &crate::config::scope::ScopePlan) -> Vec<RelaySpec> {
-        plan.services
+    /// Every relay spec of a plan, in plan order, with deterministic redirect
+    /// ports honouring the persisted assignments.
+    pub fn from_plan(
+        plan: &crate::config::scope::ScopePlan,
+        ports: RedirectPorts,
+        persisted: &PersistedRedirectPorts,
+    ) -> Vec<RelaySpec> {
+        let specs: Vec<RelaySpec> = plan
+            .services
             .iter()
             .flat_map(RelaySpec::from_scope)
-            .collect()
+            .collect();
+        assign_redirect_ports(specs, ports, persisted)
     }
 
     /// Split a validated scope plan into the kernel capture plan (capture-
@@ -111,6 +311,8 @@ impl RelaySpec {
     /// is observed by the relay listeners themselves.
     pub fn partition(
         plan: &crate::config::scope::ScopePlan,
+        ports: RedirectPorts,
+        persisted: &PersistedRedirectPorts,
     ) -> (crate::config::scope::ScopePlan, Vec<RelaySpec>) {
         let mut kernel = crate::config::scope::ScopePlan::default();
         let mut relay = Vec::new();
@@ -121,11 +323,35 @@ impl RelaySpec {
                 kernel.services.push(service.clone());
             }
         }
-        (kernel, relay)
+        (kernel, assign_redirect_ports(relay, ports, persisted))
     }
 
-    fn key(&self) -> (Transport, SocketAddr) {
-        (self.transport, self.listen)
+    /// The listener map key: transport + redirect port.
+    fn key(&self) -> (Transport, u16) {
+        (self.transport, self.redirect_port)
+    }
+
+    /// Whether an already-bound listener already serves this spec. The service
+    /// address is deliberately not part of it: Guard binds a wildcard redirect
+    /// port, so an address change only rewrites the nftables rule.
+    fn listener_keeps(&self, existing: &RelaySpec) -> bool {
+        self.service_id == existing.service_id
+            && self.transport == existing.transport
+            && self.redirect_port == existing.redirect_port
+            && self.destination_host == existing.destination_host
+            && self.destination_port == existing.destination_port
+            && self.substitute == existing.substitute
+    }
+
+    /// The wildcard listener address Guard binds for this spec (the family of
+    /// the service's address; a service address is always a concrete unicast
+    /// address, so exactly one family).
+    fn bind_address(&self) -> SocketAddr {
+        let unspecified = match self.listen.ip() {
+            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+        };
+        SocketAddr::new(unspecified, self.redirect_port)
     }
 }
 
@@ -161,18 +387,25 @@ pub struct ListenerRow {
     pub state: String,
     /// Bounded error code; empty when running.
     pub error_code: String,
+    /// Whether the Guard-owned nftables redirect rule is installed for this
+    /// listener (DECISIONS067). Measured apply state, never inferred.
+    pub redirect_installed: bool,
+    /// The high redirect port Guard actually listens on.
+    pub redirect_port: u16,
 }
 
 #[derive(Clone, Debug)]
 struct LiveRow(Arc<std::sync::Mutex<ListenerRow>>);
 
 impl LiveRow {
-    fn running(spec: &RelaySpec) -> Self {
+    fn running(spec: &RelaySpec, redirect_installed: bool) -> Self {
         Self(Arc::new(std::sync::Mutex::new(ListenerRow {
             service_id: spec.service_id.clone(),
             port: spec.listen.port(),
             state: "running".into(),
             error_code: String::new(),
+            redirect_installed,
+            redirect_port: spec.redirect_port,
         })))
     }
 
@@ -180,6 +413,11 @@ impl LiveRow {
         let mut row = self.0.lock().unwrap_or_else(|e| e.into_inner());
         row.state = "failed".into();
         row.error_code = code.to_owned();
+    }
+
+    fn set_redirect_installed(&self, installed: bool) {
+        let mut row = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        row.redirect_installed = installed;
     }
 
     fn snapshot(&self) -> ListenerRow {
@@ -205,11 +443,11 @@ impl ListenerHandle {
 
 #[derive(Default)]
 struct Inner {
-    listeners: HashMap<(Transport, SocketAddr), ListenerHandle>,
+    listeners: HashMap<(Transport, u16), ListenerHandle>,
     pattern_source: String,
 }
 
-/// Owns the running relay listeners.
+/// Owns the running relay listeners and the Guard-owned redirect table.
 pub struct RelayManager {
     inner: tokio::sync::Mutex<Inner>,
     pattern: SharedPattern,
@@ -218,6 +456,10 @@ pub struct RelayManager {
     shutdown: CancellationToken,
     state: Arc<State>,
     store: Option<StateStore>,
+    nft: Box<dyn RelayNft>,
+    /// The Guard instance identity naming the owned table.
+    instance: String,
+    ports: RedirectPorts,
 }
 
 impl RelayManager {
@@ -226,6 +468,9 @@ impl RelayManager {
         shutdown: CancellationToken,
         state: Arc<State>,
         store: Option<StateStore>,
+        nft: Box<dyn RelayNft>,
+        instance: impl Into<String>,
+        ports: RedirectPorts,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: tokio::sync::Mutex::new(Inner::default()),
@@ -235,7 +480,42 @@ impl RelayManager {
             shutdown,
             state,
             store,
+            nft,
+            instance: instance.into(),
+            ports,
         })
+    }
+
+    /// The configured redirect-port range (control-path reads).
+    pub fn ports(&self) -> RedirectPorts {
+        self.ports
+    }
+
+    /// Delete every Guard-owned relay table that this instance does not own:
+    /// leftovers from a crashed or renamed previous run. Called at startup
+    /// before any listener is restored.
+    pub async fn cleanup_stale_tables(&self) -> Result<(), RelayError> {
+        let keep = ruleset::table_name(&self.instance);
+        let stale = self
+            .nft
+            .owned_tables()?
+            .into_iter()
+            // Only this product's relay tables are eligible, and only in the
+            // runner's own report; foreign tables are never deleted even if a
+            // runner ever listed them.
+            .filter(|name| name.starts_with(ruleset::TABLE_PREFIX) && *name != keep)
+            .collect::<Vec<_>>();
+        for name in stale {
+            // Foreign tables are never touched: only `hydra_relay_*` names
+            // reach here (prefix-filtered), and the delete carries the same
+            // prefix.
+            let instance = name
+                .strip_prefix(ruleset::TABLE_PREFIX)
+                .unwrap_or(name.as_str())
+                .to_owned();
+            self.nft.remove_table(&instance)?;
+        }
+        Ok(())
     }
 
     /// Measured listener rows for the status projection, in service order.
@@ -284,7 +564,7 @@ impl RelayManager {
         };
         // Resolve destinations up front: an unresolvable destination is a typed
         // apply error, not a half-applied plan.
-        let mut desired: HashMap<(Transport, SocketAddr), (RelaySpec, SocketAddr)> = HashMap::new();
+        let mut desired: HashMap<(Transport, u16), (RelaySpec, SocketAddr)> = HashMap::new();
         for spec in &specs {
             let destination = format!("{}:{}", spec.destination_host, spec.destination_port);
             let mut addrs = tokio::net::lookup_host(destination.as_str())
@@ -312,13 +592,13 @@ impl RelayManager {
 
         let mut inner = self.inner.lock().await;
         // Bind every new listener first. Kept listeners (same transport, same
-        // listen address, same destination and substitution) are untouched.
+        // redirect port, same destination and substitution) are untouched.
         let mut started: Vec<ListenerHandle> = Vec::new();
         for (spec, destination) in desired.values() {
             let kept = inner
                 .listeners
                 .get(&spec.key())
-                .is_some_and(|handle| handle.spec == *spec);
+                .is_some_and(|handle| handle.spec.listener_keeps(spec));
             if kept {
                 continue;
             }
@@ -334,19 +614,44 @@ impl RelayManager {
                 }
             }
         }
-        // All new listeners are bound: commit. Stop removed and re-pointed ones.
+        // All new listeners are bound. Now the rules: the owned table is
+        // rebuilt atomically (delete-then-add), so either the whole new
+        // redirect set is live or the previous one is restored. The previous
+        // rules are captured first (the lock must not be re-taken inside the
+        // failure path).
+        let previous_specs = ruleset::rule_specs(
+            &inner
+                .listeners
+                .values()
+                .map(|handle| handle.spec.clone())
+                .collect::<Vec<_>>(),
+        );
+        let rule_specs = ruleset::rule_specs(
+            &desired
+                .values()
+                .map(|(spec, _)| spec)
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if let Err(error) = self.install_rules(&rule_specs, &previous_specs).await {
+            for handle in started {
+                handle.stop().await;
+            }
+            return Err(error);
+        }
+        // Commit. Stop removed and re-pointed ones.
         let kept_keys: std::collections::HashSet<_> = desired
             .iter()
             .filter(|(key, (spec, _))| {
                 inner
                     .listeners
                     .get(*key)
-                    .is_some_and(|handle| handle.spec == *spec)
+                    .is_some_and(|handle| handle.spec.listener_keeps(spec))
             })
             .map(|(key, _)| *key)
             .collect();
         let mut removed = Vec::new();
-        let mut kept: Vec<((Transport, SocketAddr), ListenerHandle)> = Vec::new();
+        let mut kept: Vec<((Transport, u16), ListenerHandle)> = Vec::new();
         for (key, handle) in std::mem::take(&mut inner.listeners) {
             if kept_keys.contains(&key) {
                 kept.push((key, handle));
@@ -355,9 +660,12 @@ impl RelayManager {
             }
         }
         for (key, handle) in kept {
+            // The redirect rule is (re)installed; the row reports it as such.
+            handle.row.set_redirect_installed(true);
             inner.listeners.insert(key, handle);
         }
         for handle in started {
+            handle.row.set_redirect_installed(true);
             inner.listeners.insert(handle.spec.key(), handle);
         }
         for handle in removed {
@@ -378,28 +686,29 @@ impl RelayManager {
         Ok(())
     }
 
-    /// Bind one listener socket and spawn its serving task. The socket bind is
-    /// the only fallible step; the task itself runs until cancelled.
+    /// Bind one listener socket on the wildcard redirect port and spawn its
+    /// serving task. The socket bind is the only fallible step; the task itself
+    /// runs until cancelled. Guard never binds the service port.
     async fn bind(
         &self,
         spec: &RelaySpec,
         destination: SocketAddr,
     ) -> Result<ListenerHandle, RelayError> {
         let cancel = self.shutdown.child_token();
-        let row = LiveRow::running(spec);
-        let service_port = spec.listen.port();
-        let name = format!("service {} port {}", spec.service_id, service_port);
+        let row = LiveRow::running(spec, false);
+        let name = format!("service {} port {}", spec.service_id, spec.listen.port());
+        let bind = spec.bind_address();
+        let bind_failure = |error: std::io::Error| {
+            RelayError::new(
+                "relay_bind_failed",
+                format!("{name} (redirect {}): {error}", bind.port()),
+            )
+        };
         let handle = match spec.transport {
             Transport::Tcp => {
-                let listener =
-                    tokio::net::TcpListener::bind(spec.listen)
-                        .await
-                        .map_err(|error| {
-                            RelayError::new(
-                                "relay_bind_failed",
-                                format!("{name} ({}): {error}", spec.listen),
-                            )
-                        })?;
+                let listener = tokio::net::TcpListener::bind(bind)
+                    .await
+                    .map_err(bind_failure)?;
                 let task = tokio::spawn(run_tcp(
                     listener,
                     spec.clone(),
@@ -418,14 +727,9 @@ impl RelayManager {
                 }
             }
             Transport::Udp => {
-                let socket = tokio::net::UdpSocket::bind(spec.listen)
+                let socket = tokio::net::UdpSocket::bind(bind)
                     .await
-                    .map_err(|error| {
-                        RelayError::new(
-                            "relay_bind_failed",
-                            format!("{name} ({}): {error}", spec.listen),
-                        )
-                    })?;
+                    .map_err(bind_failure)?;
                 let task = tokio::spawn(run_udp(
                     Arc::new(socket),
                     spec.clone(),
@@ -446,12 +750,46 @@ impl RelayManager {
         Ok(handle)
     }
 
-    /// Stop every listener and wait for the tasks (process shutdown).
+    /// Install the redirect rules for the given plan into the Guard-owned
+    /// table, atomically (delete-then-add). On failure the previous plan's
+    /// rules are restored so commit-or-restore covers the rules too. An empty
+    /// plan removes the table entirely.
+    async fn install_rules(
+        &self,
+        specs: &[ruleset::RelayRuleSpec],
+        previous: &[ruleset::RelayRuleSpec],
+    ) -> Result<(), RelayError> {
+        let _ = self.nft.install(&ruleset::remove_batch(&self.instance));
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let batch = ruleset::plan_batch(&self.instance, specs);
+        match self.nft.install(&batch) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Restore the previous plan's rules if there was one: the
+                // previous listeners are still running and must not be left
+                // unredirected.
+                if !previous.is_empty() {
+                    let _ = self
+                        .nft
+                        .install(&ruleset::plan_batch(&self.instance, previous));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stop every listener, remove the owned table and wait for the tasks
+    /// (process shutdown).
     pub async fn shutdown(&self) {
         let mut inner = self.inner.lock().await;
         let handles: Vec<_> = inner.listeners.drain().map(|(_, h)| h).collect();
         for handle in handles {
             handle.stop().await;
+        }
+        if let Err(error) = self.nft.remove_table(&self.instance) {
+            tracing::warn!(%error, "guard could not remove its relay table at shutdown");
         }
     }
 }
@@ -507,8 +845,6 @@ async fn pump<T: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
                         telemetry.bytes(&flow, direction.direction(), &flushed, false);
                         let _ = write.write_all(&flushed).await;
                     }
-                } else {
-                    eprintln!("pump {direction:?} eof WITHOUT session");
                 }
                 return if direction == PumpDirection::ClientToDestination {
                     "client_closed"

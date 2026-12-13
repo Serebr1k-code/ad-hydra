@@ -621,6 +621,12 @@ message RelayListenerStatus {
   string state = 3;
   // Bounded error code; empty when running.
   string error_code = 4;
+  // Additive (relay via nftables redirect, 2026-12-13, DECISIONS067): whether
+  // the Guard-owned redirect rule is installed for this listener, and the
+  // unprivileged high redirect port Guard actually listens on. Guard never
+  // binds `port`; `port` is the service's own port.
+  bool redirect_installed = 5;
+  uint32 redirect_port = 6;
 }
 
 message ServiceConfig {

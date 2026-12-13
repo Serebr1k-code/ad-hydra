@@ -2,15 +2,17 @@
 
 Status: approved by operator instruction (`docs/OPERATOR_GOAL.md` §2), 2026-12-13.
 This is an explicit product change to the 2026-12-12 "no forwarding" amendment and
-is recorded in `DECISIONS.md` when it lands.
+is recorded in `DECISIONS.md` (DECISIONS065, narrowed to the nftables-redirect
+model by DECISIONS067).
 
 ## Goal
 
 For a service, the operator can choose **Relay** in the traffic-handling
-dropdown. Guard then listens on the service's interface and port and forwards
-each connection or datagram to a destination the operator names (another VM).
-Optionally, every match of the shared flag regex in the relayed bytes is replaced
-by a fake value before the bytes continue, so the other side receives fake flags.
+dropdown. Guard then forwards every connection or datagram arriving for the
+service's interface + port (+ address) to a destination the operator names
+(another VM), using a firewall rule. Optionally, every match of the shared flag
+regex in the relayed bytes is replaced by a fake value before the bytes
+continue, so the other side receives fake flags.
 
 It replaces the forwarding/flag-substitution feature that was deleted with the
 proxy plane. It is **not** a restoration of that proxy: no WASM, no rewrite
@@ -22,10 +24,13 @@ crate, no HTTP framing, no TLS termination, no response selection.
   behaviour) or `Relay to another host`.
 - **With Relay:** destination host and port, and **Replace flags with fakes:**
   `Off`, `In responses only` (default), `In both directions`.
-- The real service must not listen on the relayed port any more; it runs at the
-  destination. The form says so.
+- **The real service keeps its port.** The form says so: Guard redirects the
+  service port to its own relay listener with a firewall rule, so the service
+  can stay exactly as it is.
 - Streams, filters and search show relayed traffic like any other traffic.
-- Guard status reports relay listeners as running or failed, per service.
+- Guard status reports relay listeners as running or failed, per service,
+  including whether the redirect rule is installed and which redirect port
+  Guard listens on.
 
 ## Wire (additive, `contracts/hydra/guard/v1/guard.proto`)
 
@@ -43,6 +48,9 @@ enum FlagSubstitution {
 }
 // ServiceConfig: `RelayConfig relay = <next free number>;`
 // ApplyServiceSnapshotRequest: `string flag_pattern = <next free number>;`
+// RelayListenerStatus (DECISIONS067):
+//   bool redirect_installed = 5;  // the Guard-owned redirect rule is live
+//   uint32 redirect_port = 6;     // the high port Guard actually listens on
 ```
 
 - `flag_pattern` carries the one system flag pattern from Core's settings. It is
@@ -51,13 +59,43 @@ enum FlagSubstitution {
 - No field number is reused or renumbered. Generated Rust comes from the
   `hydra-wire` build only.
 
-## Guard behaviour (`apps/hydra-guard/src/relay/`, new module)
+## Guard behaviour (`apps/hydra-guard/src/relay/`)
 
-- **Listeners.** One TCP listener and one UDP socket per (interface, service
-  port) of a relay service. Apply diffs listeners: stop removed, start added,
-  re-point kept ones. A listener that cannot bind is a typed apply error naming
-  the service and port; the previous plan stays active (commit-or-restore, as
-  the INLINE lifecycle does).
+- **Guard never binds the service port.** For each relay service port Guard
+  (a) listens on a high, unprivileged **redirect port** — allocated
+  deterministically (FNV-1a over service id, transport and service port,
+  collision-probed) inside the configured `[relay].redirect_port_min..max`
+  range (default 20000–29999), so the same services always get the same ports
+  across applies and restarts; assignments are persisted with the last-known-good
+  plan (`Persisted.relay_redirect_ports`) and honoured on restore — and (b)
+  installs ONE nftables rule in a Guard-owned table `hydra_relay_<instance>`
+  (created and removed only by Guard, separate from the `hydra_inline_*` table)
+  that **DNAT-redirects** packets arriving on the service's interface for the
+  service's port and address to that listener. The real service may keep its
+  port.
+- **Rule shape.** `inet` family, base chain `prerouting`, type `nat`,
+  priority `-150` — strictly ahead of other destination NAT (`dstnat`, -100,
+  e.g. Docker's published ports; -110 is left to the separate INLINE table) and
+  Docker's published ports) so container-published ports are redirected first,
+  after conntrack (-200). One rule per service port, family and transport:
+  `iifname == <service interface>`, `ip/ip6 daddr == <service address>`,
+  `tcp/udp dport == <service port>`, then `redirect to :<redirect_port>`.
+  IPv4 and IPv6 both; TCP and UDP both. No sysctl changes (no `route_localnet`);
+  locally generated traffic never enters `prerouting`, so no loop can form;
+  nothing beyond the service's own interface + port (+ address) is matched.
+  **Replies:** the REDIRECT is a conntrack DNAT for the flow, so conntrack
+  reverses it in the reply direction and Guard's responses leave with the
+  original destination restored — no reply rule exists or is needed.
+- **Apply semantics.** Listeners and rules are diffed together: new listeners
+  bind first, then the owned table is rebuilt atomically (delete-then-add,
+  like the INLINE lifecycle); on a bind or nft failure the started listeners
+  are stopped, the previous table is restored and a typed error naming the
+  service and port is returned (`relay_bind_failed`, `relay_nft_failed`,
+  `relay_nft_unavailable`) with the previous plan still fully active
+  (commit-or-restore). Kept listeners (same transport, redirect port,
+  destination and substitution) keep running; an address change only rewrites
+  the rule. Stale Guard-owned relay tables (from a crashed or renamed run) are
+  cleaned at startup and shutdown; an empty relay plan removes the table.
 - **TCP.** Each accepted connection opens one upstream connection to the
   destination. Bytes are copied in both directions. Limits: 256 connections in
   total, 5 s connect timeout, 300 s idle timeout, 64 KiB buffer per direction.
@@ -73,12 +111,15 @@ enum FlagSubstitution {
   spool or telemetry. It hands bounded copies to the telemetry pipeline the same
   way capture does (at most the preview length per read) and continues.
 - **No other capability.** No arbitrary-host execution, no packet injection, no
-  DNS SRV discovery, no wildcard listeners. The destination is exactly what the
-  operator entered for that service.
-- **Persistence and restart.** The relay plan is part of last-known-good
-  configuration and is restored on restart like the capture scope.
+  DNS SRV discovery, no wildcard attachment, no unrelated table modification.
+  The destination is exactly what the operator entered for that service, and
+  the redirect matches nothing beyond the service's own interface and port.
+- **Persistence and restart.** The relay plan — destinations, substitution and
+  assigned redirect ports — is part of last-known-good configuration and is
+  restored on restart like the capture scope, after the stale-table cleanup.
 - **Privileges.** Binding a port below 1024 needs a capability Guard may not
-  have; the failure is reported as a typed error, never worked around.
+  have; the configured range is unprivileged by default and any nft failure is
+  reported as a typed error, never worked around.
 
 ## Core behaviour
 
@@ -92,10 +133,14 @@ enum FlagSubstitution {
 
 ## Tests
 
-- Unit tests with loopback listeners only: relay forwards bytes unchanged;
-  a flag split across reads is replaced; same length is preserved; `NONE`
-  replaces nothing; `RESPONSES` leaves requests untouched; limits are enforced;
-  a bind failure keeps the previous plan; restart restores listeners.
+- Unit tests with loopback listeners only (the nft control is scripted, so no
+  privileges are needed): relay forwards bytes unchanged; the client connects
+  to the redirect port and the service port stays free; a flag split across
+  reads is replaced; same length is preserved; `NONE` replaces nothing;
+  `RESPONSES` leaves requests untouched; limits are enforced; a bind or nft
+  failure keeps the previous plan; restart restores listeners with the
+  persisted redirect ports; stale owned tables are cleaned. The nft batch text
+  is asserted per family, transport and add/remove (deterministic document).
 - Core validation tests for the service form payload.
 - Frontend tests for the traffic-handling dropdown and its fields.
 - Live evidence: isolated fixture on team1 only; production containers are never

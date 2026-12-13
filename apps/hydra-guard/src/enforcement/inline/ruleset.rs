@@ -319,7 +319,10 @@ pub fn remove_batch(instance: &str) -> Value {
 
 /// Run `nft -j -f -` with the given batch document. Blocking by design: it is
 /// called from the (blocking) activation path, never from the packet path.
-fn run_batch(batch: &Value) -> Result<(), InlineError> {
+///
+/// Minimal exposure (DECISIONS066): the relay redirect table reuses this one
+/// batch runner instead of growing a second nft child-process implementation.
+pub(crate) fn run_batch(batch: &Value) -> Result<(), InlineError> {
     let input = serde_json::to_string(batch).map_err(|error| {
         InlineError::new("batch_serialize_failed", format!("nft batch: {error}"))
     })?;

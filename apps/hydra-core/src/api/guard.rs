@@ -152,6 +152,10 @@ impl GuardView {
 
 /// One relay listener as reported by the Guard (DECISIONS065). `running` and
 /// `failed` are measured listener states, never an inferred apply outcome.
+/// Additive (DECISIONS067): `redirect_installed` reports whether the
+/// Guard-owned nftables redirect rule is installed, and `redirect_port` is the
+/// unprivileged high port Guard actually listens on — Guard never binds the
+/// service `port`.
 #[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct RelayListenerView {
     pub service_id: String,
@@ -160,6 +164,11 @@ pub struct RelayListenerView {
     pub state: String,
     /// Bounded error code; empty when running.
     pub error_code: String,
+    /// Whether the Guard-owned firewall redirect is installed for this listener
+    /// (DECISIONS067).
+    pub redirect_installed: bool,
+    /// The high redirect port Guard's relay listener binds (DECISIONS067).
+    pub redirect_port: u32,
 }
 
 impl RelayListenerView {
@@ -169,6 +178,8 @@ impl RelayListenerView {
             port: status.port,
             state: status.state,
             error_code: status.error_code,
+            redirect_installed: status.redirect_installed,
+            redirect_port: status.redirect_port,
         }
     }
 }
@@ -488,12 +499,16 @@ mod tests {
                 port: 21080,
                 state: "running".into(),
                 error_code: String::new(),
+                redirect_installed: true,
+                redirect_port: 21443,
             },
             guard::RelayListenerStatus {
                 service_id: "other".into(),
                 port: 21090,
                 state: "failed".into(),
                 error_code: "relay_bind_failed".into(),
+                redirect_installed: false,
+                redirect_port: 0,
             },
         ];
         let view = GuardView::from_status(wire, 7);
@@ -501,8 +516,12 @@ mod tests {
         assert_eq!(view.relay[0].service_id, "game");
         assert_eq!(view.relay[0].state, "running");
         assert_eq!(view.relay[0].error_code, "");
+        // DECISIONS067: the redirect state is projected truthfully.
+        assert!(view.relay[0].redirect_installed);
+        assert_eq!(view.relay[0].redirect_port, 21443);
         assert_eq!(view.relay[1].state, "failed");
         assert_eq!(view.relay[1].error_code, "relay_bind_failed");
+        assert!(!view.relay[1].redirect_installed);
         // No relay configured: an empty list, never an invented row.
         let view = GuardView::from_status(status(), 7);
         assert!(view.relay.is_empty());

@@ -192,6 +192,8 @@ impl GuardControl for Rpc {
                     port: u32::from(row.port),
                     state: row.state,
                     error_code: row.error_code,
+                    redirect_installed: row.redirect_installed,
+                    redirect_port: u32::from(row.redirect_port),
                 })
                 .collect(),
             rule_hits: self
@@ -230,9 +232,23 @@ impl GuardControl for Rpc {
         // Relay plan (DECISIONS065): services carrying a relay destination are
         // served by the relay listeners, not by the kernel capture scope. The
         // flag pattern arrives on every snapshot and is also updatable at an
-        // unchanged services revision.
+        // unchanged services revision. Redirect ports are allocated
+        // deterministically inside the configured range (DECISIONS067); a
+        // fresh apply does not reuse the persisted map, so an operator-changed
+        // range takes effect at the next apply.
         let pattern = Some(snapshot.flag_pattern.as_str()).filter(|p| !p.is_empty());
-        let (kernel_plan, relay_plan) = crate::relay::RelaySpec::partition(&validated.plan);
+        let (kernel_plan, relay_plan) = match self.relay.as_ref() {
+            Some(relay) => crate::relay::RelaySpec::partition(
+                &validated.plan,
+                relay.ports(),
+                &std::collections::BTreeMap::new(),
+            ),
+            None => crate::relay::RelaySpec::partition(
+                &validated.plan,
+                crate::relay::RedirectPorts::default(),
+                &std::collections::BTreeMap::new(),
+            ),
+        };
         let kernel_snapshot = crate::grpc::snapshot::ValidatedSnapshot {
             revision: validated.revision,
             plan: kernel_plan,

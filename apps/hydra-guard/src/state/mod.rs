@@ -88,6 +88,13 @@ impl PersistedRelayTarget {
     }
 }
 
+/// Additive (relay redirect, 2026-12-13, DECISIONS067): the redirect port each
+/// relay service port was assigned, `service_id -> (service port ->
+/// redirect port)`. Recorded with the plan so the assignment is stable across
+/// applies and restarts even if the configured range changes.
+pub type PersistedRedirectPorts =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<u16, u16>>;
+
 /// Snapshot of what Guard believes it last applied. `applied_revision = 0`
 /// means nothing has been applied yet.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -110,6 +117,11 @@ pub struct Persisted {
     /// next snapshot.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub flag_pattern: String,
+    /// Additive (relay redirect, 2026-12-13, DECISIONS067): the assigned
+    /// redirect ports of the last relay plan. Empty in pre-redirect state
+    /// files; the deterministic allocator then recomputes them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub relay_redirect_ports: PersistedRedirectPorts,
 }
 
 /// Last-known-good mirror state. Guard persists only what it needs to report the
@@ -170,6 +182,12 @@ impl Persisted {
                     })?;
             }
         }
+        for (service_id, ports) in &self.relay_redirect_ports {
+            ensure!(
+                service_id.len() <= 128 && ports.len() <= 128,
+                "invalid persisted relay redirect ports"
+            );
+        }
         Ok(())
     }
 
@@ -202,6 +220,7 @@ impl Persisted {
             cleanup_verified: false,
             mirror: None,
             flag_pattern: String::new(),
+            relay_redirect_ports: std::collections::BTreeMap::new(),
         }
     }
 

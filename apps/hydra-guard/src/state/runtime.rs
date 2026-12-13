@@ -277,8 +277,17 @@ impl State {
         // last-known-good configuration).
         let plan = self.full_plan();
         let mut persisted = Persisted::from_plan(&self.instance_id, &plan, applied_revision);
-        let (_, flag_pattern) = self.relay();
+        let (relay_specs, flag_pattern) = self.relay();
         persisted.flag_pattern = flag_pattern;
+        // The assigned redirect ports are recorded with the plan (DECISIONS067)
+        // so a restart reuses them even if the configured range changed.
+        for spec in &relay_specs {
+            persisted
+                .relay_redirect_ports
+                .entry(spec.service_id.clone())
+                .or_default()
+                .insert(spec.listen.port(), spec.redirect_port);
+        }
         persisted.desired_revision = self.desired_services_revision();
         persisted.kernel_available = self.kernel_status().available;
         persisted.cleanup_verified = false;
