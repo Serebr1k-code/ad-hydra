@@ -25,7 +25,7 @@ use tonic::{Request, Response, Status};
 /// page plus metadata always fits one response. Whole-packet prefixes are
 /// stored by Guard, so a 64 KiB message is paged in 32 KiB chunks: paging
 /// always works, never one oversized response.
-pub const MAX_BODY_CHUNK: u32 = 32 * 1024;
+pub const MAX_BODY_CHUNK: u32 = hydra_wire::DIAGNOSTICS_BODY_CHUNK;
 
 #[tonic::async_trait]
 impl GuardDiagnostics for Rpc {
@@ -46,7 +46,7 @@ impl GuardDiagnostics for Rpc {
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("guard capture is unavailable"))?;
         let now_ms = now_ms();
-        let outcome = pipeline.read_sample(&request.message_id, request.limit as usize, now_ms);
+        let outcome = pipeline.read_sample(&request.message_id, now_ms);
         match outcome {
             ReadOutcome::Found {
                 preview,
@@ -70,17 +70,22 @@ impl GuardDiagnostics for Rpc {
                         "generation {requested} does not match the retained generation {generation}"
                     )));
                 }
+                // One page of the whole retained prefix: the store never cuts
+                // the view to the page bound, so every page of a whole-packet
+                // message is reachable and `eof` is truthful against the full
+                // preview. `total_len` is the servable prefix length — the
+                // same value `eof` is computed against — so a client can page
+                // to the end without ever hitting a truncation boundary.
                 let offset = request.offset as usize;
                 if offset > preview.len() {
                     return Err(Status::out_of_range("offset is past the retained prefix"));
                 }
-                let page = &preview[offset..];
-                let eof = offset + page.len() >= preview.len();
+                let end = (offset + request.limit as usize).min(preview.len());
+                let page = &preview[offset..end];
+                let eof = end >= preview.len();
                 let reply = GetCaptureBodyReply {
                     data: page.to_vec(),
-                    // The stored generation is the retained prefix length, the
-                    // same value the `body_ref` advertised to Core.
-                    total_len: generation,
+                    total_len: preview.len() as u64,
                     generation,
                     eof,
                     placement: "ram".into(),

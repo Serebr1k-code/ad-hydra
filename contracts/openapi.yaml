@@ -2146,7 +2146,9 @@ paths:
           minimum: 0
       - name: limit
         in: query
-        description: Bytes to read; default 65,536, maximum 262,144.
+        description: |-
+          Bytes to read; default 65,536, maximum 262,144. Served in 32 KiB
+          diagnostics chunks: continue at `offset + received` until `eof`.
         required: false
         schema:
           type: integer

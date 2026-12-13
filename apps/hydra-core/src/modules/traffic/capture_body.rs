@@ -23,7 +23,9 @@ use serde_json::json;
 use std::path::Path as StdPath;
 use utoipa::IntoParams;
 
-/// Default page size for a body read.
+/// Default page size for a body read. The Guard serves at most one 32 KiB
+/// diagnostics chunk (`hydra_wire::DIAGNOSTICS_BODY_CHUNK`); larger requests
+/// are paged, never failed.
 pub const DEFAULT_BODY_LIMIT: u32 = 65_536;
 /// Hard maximum for one body read, independent of `MAX_MESSAGE_BYTES`.
 pub const MAX_BODY_LIMIT: u32 = 262_144;
@@ -314,6 +316,10 @@ impl Traffic {
             return Err(BodyError::Unavailable("invalid_range"));
         }
         let limit = limit.clamp(1, MAX_BODY_LIMIT);
+        // The Guard serves one bounded diagnostics page (32 KiB, see
+        // `hydra_wire::DIAGNOSTICS_BODY_CHUNK`); a larger request is paged, not
+        // failed: the caller resumes at `offset + data.len()` until `eof`.
+        let guard_limit = limit.min(hydra_wire::DIAGNOSTICS_BODY_CHUNK);
         let target = self.body_target(id).await?;
         // The row owns the generation. A caller that names another generation
         // must reload the row rather than receive a different prefix.
@@ -324,7 +330,7 @@ impl Traffic {
         }
         // Provenance routing: the Guard serves its own bytes. A Guard that is
         // absent or unreachable is an honest `unavailable`.
-        self.fetch_guard_chunk(&target, generation, offset, limit, actor, request_id)
+        self.fetch_guard_chunk(&target, generation, offset, guard_limit, actor, request_id)
             .await
     }
 
@@ -504,7 +510,8 @@ fn validate_reply(
 pub struct BodyQuery {
     /// Byte offset within the committed prefix; defaults to 0.
     pub offset: Option<u64>,
-    /// Bytes to read; default 65,536, maximum 262,144.
+    /// Bytes to read; default 65,536, maximum 262,144. Served in 32 KiB
+    /// diagnostics chunks: continue at `offset + received` until `eof`.
     pub limit: Option<u32>,
     /// Optional generation guard from the message row.
     pub generation: Option<u64>,
@@ -872,6 +879,161 @@ mod tests {
         assert_eq!(chunk.data, payload, "guard bytes must round-trip exactly");
         assert!(chunk.eof);
         assert_eq!(chunk.generation, 27);
+    }
+
+    /// A 40 KiB whole-packet message is paged, never failed: the default UI
+    /// page size (65,536) exceeds the Guard's diagnostics chunk bound, and
+    /// Core must clamp the page and let the caller continue at `eof=false`
+    /// instead of answering 503 on every read of a large message.
+    #[tokio::test]
+    async fn a_default_page_size_message_is_paged_below_the_guard_chunk_bound() {
+        let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        let (_traffic, path) = setup().await;
+        let traffic = seeded_guard(&path, &payload).await;
+        let payload_for_guard = payload.clone();
+        let (server, guard_socket_rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        tokio::spawn(async move {
+            let socket =
+                std::env::temp_dir().join(format!("hydra-guard-body-{}", uuid::Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            server.send(socket.clone()).unwrap();
+            tonic::transport::Server::builder()
+                .add_service(
+                    guard::guard_diagnostics_server::GuardDiagnosticsServer::new(PagedGuardStub {
+                        data: payload_for_guard,
+                    }),
+                )
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let guard_socket = guard_socket_rx.await.unwrap();
+        let traffic = traffic.with_guard_socket(&guard_socket);
+
+        // Default page size (what the UI sends): served, not 503.
+        let first = traffic
+            .capture_body(
+                "gflow:2:1".into(),
+                Some(27),
+                0,
+                DEFAULT_BODY_LIMIT,
+                actor(),
+                "req-page-1".into(),
+            )
+            .await
+            .expect("a default-size body read must be paged, never failed");
+        assert_eq!(first.data.len(), 32 * 1024);
+        assert!(!first.eof);
+        assert_eq!(first.data, payload[..32 * 1024]);
+
+        // Paging continues where the first chunk stopped.
+        let second = traffic
+            .capture_body(
+                "gflow:2:1".into(),
+                Some(27),
+                first.data.len() as u64,
+                DEFAULT_BODY_LIMIT,
+                actor(),
+                "req-page-2".into(),
+            )
+            .await
+            .expect("the second page must succeed");
+        assert_eq!(second.data, payload[32 * 1024..]);
+        assert!(second.eof);
+    }
+
+    /// A truly large message (> MAX_BODY_LIMIT) pages across several reads.
+    #[tokio::test]
+    async fn a_large_message_pages_across_maximum_size_reads() {
+        // Printable bytes only: control bytes would expand under JSON escaping
+        // and push the stored row over `MAX_ROW_BYTES`, which is a different
+        // (row-cap) failure than the paging contract under test.
+        let payload: Vec<u8> = (0..65_536u32).map(|i| b'A' + (i % 26) as u8).collect();
+        let (_traffic, path) = setup().await;
+        let traffic = seeded_guard(&path, &payload).await;
+        let payload_for_guard = payload.clone();
+        let (server, guard_socket_rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        tokio::spawn(async move {
+            let socket =
+                std::env::temp_dir().join(format!("hydra-guard-body-{}", uuid::Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            server.send(socket.clone()).unwrap();
+            tonic::transport::Server::builder()
+                .add_service(
+                    guard::guard_diagnostics_server::GuardDiagnosticsServer::new(PagedGuardStub {
+                        data: payload_for_guard,
+                    }),
+                )
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let guard_socket = guard_socket_rx.await.unwrap();
+        let traffic = traffic.with_guard_socket(&guard_socket);
+
+        let mut collected = Vec::new();
+        let mut offset = 0u64;
+        let reads = 4;
+        for i in 0..reads {
+            let chunk = traffic
+                .capture_body(
+                    "gflow:2:1".into(),
+                    Some(27),
+                    offset,
+                    MAX_BODY_LIMIT,
+                    actor(),
+                    format!("req-max-{i}"),
+                )
+                .await
+                .expect("every maximum-size read must succeed");
+            assert!(chunk.data.len() <= MAX_BODY_LIMIT as usize);
+            collected.extend_from_slice(&chunk.data);
+            offset += chunk.data.len() as u64;
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(collected, payload, "paged reads must reassemble the prefix");
+    }
+
+    /// Guard side of the paging contract: refuses pages above the diagnostics
+    /// chunk bound and serves `offset..offset+limit` of the retained prefix.
+    struct PagedGuardStub {
+        data: Vec<u8>,
+    }
+
+    #[tonic::async_trait]
+    impl guard::guard_diagnostics_server::GuardDiagnostics for PagedGuardStub {
+        async fn get_flow_history(
+            &self,
+            _: RpcRequest<v1::GetFlowHistoryRequest>,
+        ) -> Result<RpcResponse<v1::GetFlowHistoryReply>, Status> {
+            Err(Status::unimplemented("unused in this test"))
+        }
+        async fn get_capture_body(
+            &self,
+            request: RpcRequest<v1::GetCaptureBodyRequest>,
+        ) -> Result<RpcResponse<v1::GetCaptureBodyReply>, Status> {
+            let request = request.into_inner();
+            // The real Guard refuses any page above its chunk bound.
+            if request.limit == 0 || request.limit > hydra_wire::DIAGNOSTICS_BODY_CHUNK {
+                return Err(Status::invalid_argument("limit is out of range"));
+            }
+            let offset = request.offset as usize;
+            if offset > self.data.len() {
+                return Err(Status::out_of_range("offset past the retained prefix"));
+            }
+            let end = (offset + request.limit as usize).min(self.data.len());
+            Ok(RpcResponse::new(v1::GetCaptureBodyReply {
+                data: self.data[offset..end].to_vec(),
+                total_len: self.data.len() as u64,
+                generation: request.generation.unwrap_or(27),
+                eof: end >= self.data.len(),
+                placement: "ram".into(),
+                state: "final".into(),
+                reason: String::new(),
+            }))
+        }
     }
 
     /// REPORT remediation 34: the audit row exists **before** the Guard call is

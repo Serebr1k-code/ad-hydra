@@ -1485,3 +1485,205 @@ async fn a_failed_relay_activation_reports_the_snapshot_as_not_applied() {
         "the applied revision must be restored so the snapshot is retried"
     );
 }
+
+/// The diagnostics body read pages the WHOLE retained prefix: a page bound
+/// (`limit`) selects one offset..offset+limit slice of the stored preview, it
+/// never truncates the stored view. The old behavior cut the stored preview to
+/// `min(limit, sample_max_bytes)` and answered `eof` at that cut, so any
+/// whole-packet message larger than the page could never be read past the
+/// first cut — Core's reply validation (eof must equal `end >= total_len`)
+/// rejected every page of a 60 KiB message as `invalid_range` and the UI's
+/// "Show bytes" always answered 503.
+#[tokio::test]
+async fn the_body_read_pages_the_whole_retained_prefix() {
+    let (rpc, pipeline, dir) = supervised_rpc(FakeScript::ok(Vec::new()));
+    // 120 bytes: the supervised_rpc pipeline's preview cap is 128 bytes.
+    let payload: Arc<[u8]> = (0..120u32)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    let message = crate::flows::table::MessageEvent {
+        flow_id: "body-flow".into(),
+        message_id: "body-flow:2:1".into(),
+        service_id: "svc".into(),
+        key: crate::flows::key::FlowKey {
+            ifindex: 1,
+            transport: Transport::Tcp,
+            local: "192.0.2.1:24001".parse().unwrap(),
+            remote: "192.0.2.2:40000".parse().unwrap(),
+        },
+        generation: 1,
+        direction: crate::flows::Direction::ClientToServer,
+        ordinal: 1,
+        payload_len: payload.len() as u32,
+        payload: payload.clone(),
+        truncated_bytes: 0,
+        coverage: crate::flows::Coverage::CompleteForScope,
+        state: crate::flows::table::MessageState::Partial,
+        reason: "",
+        occurred_at_ns: 0,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let report = pipeline.publish(&[crate::flows::FlowEvent::Message(message)], now_ms);
+    assert_eq!(report.loss_events, 0);
+    assert_eq!(pipeline.history_stats().entries, 1, "preview stored");
+
+    let request = |offset: u64, limit: u32| v1::GetCaptureBodyRequest {
+        flow_id: "body-flow".into(),
+        message_id: "body-flow:2:1".into(),
+        generation: None,
+        offset,
+        limit,
+        actor: Some(actor()),
+        request_id: "paging".into(),
+    };
+
+    // Page 1: exactly `limit` bytes, honestly NOT the end.
+    let page1 = rpc
+        .get_capture_body(tonic::Request::new(request(0, 16)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page1.data.as_slice(), &payload[..16]);
+    assert_eq!(page1.total_len, 120);
+    assert!(
+        !page1.eof,
+        "a 16-byte page of a 120-byte prefix must not claim eof, got {page1:?}"
+    );
+
+    // Page 2 continues the paging walk.
+    let page2 = rpc
+        .get_capture_body(tonic::Request::new(request(16, 16)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page2.data.as_slice(), &payload[16..32]);
+    assert!(!page2.eof);
+
+    // The last page reaches the true end of the retained prefix.
+    let last = rpc
+        .get_capture_body(tonic::Request::new(request(104, 16)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(last.data.as_slice(), &payload[104..]);
+    assert!(last.eof);
+
+    // A page bound above the prefix serves the whole prefix and eof.
+    let whole = rpc
+        .get_capture_body(tonic::Request::new(request(0, 4096)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(whole.data.as_slice(), payload.as_ref());
+    assert!(whole.eof);
+
+    // Offset past the retained prefix is refused, not served as empty.
+    let past = rpc
+        .get_capture_body(tonic::Request::new(request(121, 16)))
+        .await
+        .unwrap_err();
+    assert_eq!(past.code(), tonic::Code::OutOfRange);
+    let _ = dir;
+}
+
+/// A whole-packet (60 KiB) message pages in 32 KiB diagnostics chunks: two
+/// reads reassemble the retained prefix instead of failing every read.
+#[tokio::test]
+async fn a_whole_packet_message_pages_in_diagnostics_chunks() {
+    // A dedicated pipeline with a whole-packet preview cap: the supervised
+    // helper's 128-byte cap would cut the fixture itself.
+    let dir = temp_dir("e2e");
+    let spool = open_spool(&SpoolConfig {
+        path: dir.join("spool"),
+        quota_bytes: 8 * 1024 * 1024,
+    })
+    .unwrap();
+    let identity = DeterministicIdentity::new(IdSource::new_run("inst", spool.epoch()));
+    let pipeline = Arc::new(CapturePipeline::new(
+        identity,
+        ClockAnchor {
+            mono_ns: 0,
+            wall_ms: 1_765_000_000_000,
+        },
+        spool.clone(),
+        crate::history::HistoryStore::new(crate::history::HistoryConfig::default()).unwrap(),
+        Arc::new(NullMirror),
+        crate::capture::MAX_PREVIEW_BYTES,
+    ));
+    let counters = Arc::new(FakeCounters::default());
+    let state = Arc::new(State::new(
+        "inst",
+        Box::new(FakeKernel::new(
+            counters.clone(),
+            FakeScript::ok(Vec::new()),
+        )),
+    ));
+    let rpc = Rpc::new(state, CancellationToken::new()).with_capture(
+        spool,
+        dir.join("spool"),
+        pipeline.clone(),
+    );
+    let payload: Arc<[u8]> = (0..60 * 1024u32)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    let message = crate::flows::table::MessageEvent {
+        flow_id: "big-flow".into(),
+        message_id: "big-flow:2:1".into(),
+        service_id: "svc".into(),
+        key: crate::flows::key::FlowKey {
+            ifindex: 1,
+            transport: Transport::Tcp,
+            local: "192.0.2.1:24002".parse().unwrap(),
+            remote: "192.0.2.2:40001".parse().unwrap(),
+        },
+        generation: 1,
+        direction: crate::flows::Direction::ServerToClient,
+        ordinal: 1,
+        payload_len: payload.len() as u32,
+        payload: payload.clone(),
+        truncated_bytes: 0,
+        coverage: crate::flows::Coverage::CompleteForScope,
+        state: crate::flows::table::MessageState::Partial,
+        reason: "",
+        occurred_at_ns: 0,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    pipeline.publish(&[crate::flows::FlowEvent::Message(message)], now_ms);
+    assert_eq!(pipeline.history_stats().entries, 1);
+
+    let request = |offset: u64, limit: u32| v1::GetCaptureBodyRequest {
+        flow_id: "big-flow".into(),
+        message_id: "big-flow:2:1".into(),
+        generation: None,
+        offset,
+        limit,
+        actor: Some(actor()),
+        request_id: "paging".into(),
+    };
+    let first = rpc
+        .get_capture_body(tonic::Request::new(request(0, 32 * 1024)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.data.len(), 32 * 1024);
+    assert!(!first.eof, "the first 32 KiB chunk is not the end");
+    let second = rpc
+        .get_capture_body(tonic::Request::new(request(32 * 1024, 32 * 1024)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second.data.len(), 60 * 1024 - 32 * 1024);
+    assert!(second.eof);
+    let mut reassembled = first.data.clone();
+    reassembled.extend_from_slice(&second.data);
+    assert_eq!(reassembled.as_slice(), payload.as_ref());
+    let _ = dir;
+}

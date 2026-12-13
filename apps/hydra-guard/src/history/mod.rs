@@ -23,7 +23,6 @@ pub struct HistoryConfig {
     pub quota_bytes: u64,
     pub ttl_ms: u64,
     pub max_preview_bytes: usize,
-    pub sample_max_bytes: usize,
 }
 
 impl Default for HistoryConfig {
@@ -32,7 +31,6 @@ impl Default for HistoryConfig {
             quota_bytes: 32 * 1024 * 1024,
             ttl_ms: 3_600_000,
             max_preview_bytes: crate::capture::MAX_PREVIEW_BYTES,
-            sample_max_bytes: 4096,
         }
     }
 }
@@ -51,9 +49,6 @@ impl HistoryConfig {
                 "history preview must be 1..={} bytes",
                 crate::capture::MAX_PREVIEW_BYTES
             ));
-        }
-        if self.sample_max_bytes == 0 || self.sample_max_bytes > 4096 {
-            return Err("sample_max_bytes must be 1..=4096".into());
         }
         Ok(())
     }
@@ -94,11 +89,13 @@ impl UnavailableReason {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReadOutcome {
-    /// The stored preview, possibly cut to the caller's bound.
+    /// The stored preview, the whole retained prefix.
     ///
     /// `flow_id` and `generation` describe the *stored* observation, so a body
     /// reader can reject a message id from another flow and a generation that
     /// does not match the retained prefix instead of serving the wrong bytes.
+    /// `truncated_by_request` is the capture-time truncation flag
+    /// (`truncated_bytes > 0`): the store never cuts the preview to a page.
     Found {
         preview: Arc<[u8]>,
         truncated_by_request: bool,
@@ -214,19 +211,18 @@ impl HistoryStore {
         }
     }
 
-    /// Read at most `max_bytes` of the stored prefix. The caller's bound is
-    /// always applied; `truncated_by_request` distinguishes a page limit from a
-    /// capture truncation already recorded in `truncated_bytes`.
-    pub fn read(&mut self, message_id: &str, max_bytes: usize, now_ms: u64) -> ReadOutcome {
-        let Some((expired, stored_bytes, preview_len)) =
-            self.entries.get(message_id).map(|entry| {
-                (
-                    now_ms.saturating_sub(entry.stored_at_ms) > self.config.ttl_ms,
-                    entry.bytes,
-                    entry.preview.preview.len(),
-                )
-            })
-        else {
+    /// Read the whole retained prefix. Paging is the diagnostics handler's
+    /// job (`offset`/`limit` against this preview): the store must never cut
+    /// the view to the caller's page bound, because a page-sized cut would
+    /// answer `eof` at the cut and make every later page of a whole-packet
+    /// message unreadable.
+    pub fn read(&mut self, message_id: &str, now_ms: u64) -> ReadOutcome {
+        let Some((expired, stored_bytes)) = self.entries.get(message_id).map(|entry| {
+            (
+                now_ms.saturating_sub(entry.stored_at_ms) > self.config.ttl_ms,
+                entry.bytes,
+            )
+        }) else {
             return ReadOutcome::Unavailable(if self.evicted_ids.contains(message_id) {
                 UnavailableReason::Evicted
             } else {
@@ -240,14 +236,13 @@ impl HistoryStore {
             self.stats.expired = self.stats.expired.saturating_add(1);
             return ReadOutcome::Unavailable(UnavailableReason::Expired);
         }
-        let bound = max_bytes.min(self.config.sample_max_bytes);
-        let truncated = preview_len > bound;
         let entry = self.entries.get(message_id).expect("entry checked above");
-        let preview: Arc<[u8]> =
-            Arc::from(&entry.preview.preview[..bound.min(entry.preview.preview.len())]);
         ReadOutcome::Found {
-            preview,
-            truncated_by_request: truncated,
+            preview: entry.preview.preview.clone(),
+            // No longer a page-bound flag: the store never cuts the view to a
+            // page. It reports the capture-time truncation instead, which is
+            // what the reply's `state` honestly describes.
+            truncated_by_request: entry.preview.truncated_bytes > 0,
             flow_id: entry.preview.flow_id.clone(),
             generation: entry.preview.prefix_len,
         }
@@ -313,7 +308,6 @@ mod tests {
             quota_bytes: 1024 * 1024,
             ttl_ms: 1000,
             max_preview_bytes: 128,
-            sample_max_bytes: 4096,
         }
     }
 
@@ -321,7 +315,7 @@ mod tests {
     fn zero_length_preview_is_found_not_missing() {
         let mut store = HistoryStore::new(config()).unwrap();
         store.insert(preview("empty", &[]), 1);
-        match store.read("empty", 4096, 2) {
+        match store.read("empty", 2) {
             ReadOutcome::Found {
                 preview,
                 truncated_by_request,
@@ -333,15 +327,18 @@ mod tests {
             other => panic!("expected found, got {other:?}"),
         }
         assert_eq!(
-            store.read("absent", 4096, 2),
+            store.read("absent", 2),
             ReadOutcome::Unavailable(UnavailableReason::NotFound)
         );
     }
 
     /// Whole-packet capture (DECISIONS066): with the default configuration a
     /// 60 KiB preview is stored byte-exactly (the historical 128-byte window
-    /// would have cut it at insert time); reads stay bounded by the
-    /// sample limit, which is the body-view paging bound.
+    /// would have cut it at insert time) and read back whole: the page bound
+    /// belongs to the diagnostics handler (offset/limit pages), never to the
+    /// store. Cutting the view to the caller's page here is what made every
+    /// page of a large message answer `eof` at the cut — the 2026-12-13
+    /// "Show bytes is always 503" incident.
     #[test]
     fn a_whole_packet_preview_is_retained_under_the_default_config() {
         let mut store = HistoryStore::new(HistoryConfig::default()).unwrap();
@@ -350,16 +347,16 @@ mod tests {
         assert!(matches!(outcome, ReadOutcome::Found { .. }));
         // Nothing was cut at insert time: the whole preview is accounted.
         assert_eq!(store.stats().bytes, bytes.len() as u64);
-        // Reads are bounded by sample_max_bytes (4096): the first sample is
-        // byte-exact and honestly marked as cut by the request bound.
-        match store.read("whole", 65_536, 2) {
+        // The read serves the WHOLE retained prefix regardless of any page
+        // bound; paging happens above this store.
+        match store.read("whole", 2) {
             ReadOutcome::Found {
                 preview,
                 truncated_by_request,
                 ..
             } => {
-                assert_eq!(preview.as_ref(), &bytes[..4096], "byte-exact prefix");
-                assert!(truncated_by_request);
+                assert_eq!(preview.as_ref(), bytes, "byte-exact whole prefix");
+                assert!(!truncated_by_request);
             }
             other => panic!("expected found, got {other:?}"),
         }
@@ -398,7 +395,7 @@ mod tests {
         store.insert(preview("c", b"90ab"), 3);
         assert!(store.stats().evicted >= 1);
         assert_eq!(
-            store.read("a", 4096, 4),
+            store.read("a", 4),
             ReadOutcome::Unavailable(UnavailableReason::Evicted)
         );
     }
@@ -408,10 +405,7 @@ mod tests {
         let mut store = HistoryStore::new(config()).unwrap();
         store.insert(preview("m1", b"PING"), 1);
         store.acknowledge(9);
-        assert!(matches!(
-            store.read("m1", 4096, 2),
-            ReadOutcome::Found { .. }
-        ));
+        assert!(matches!(store.read("m1", 2), ReadOutcome::Found { .. }));
         assert_eq!(store.stats().acked_through, 9);
     }
 
@@ -424,31 +418,41 @@ mod tests {
         .unwrap();
         store.insert(preview("m1", b"PING"), 1);
         assert_eq!(
-            store.read("m1", 4096, 200),
+            store.read("m1", 200),
             ReadOutcome::Unavailable(UnavailableReason::Expired)
         );
         assert_eq!(store.stats().expired, 1);
     }
 
+    /// A page bound no longer truncates the stored view: the read serves the
+    /// whole retained prefix and the entry survives (paging is the handler's
+    /// job). The honest truncation flag is the capture-time one.
     #[test]
-    fn request_bound_truncates_without_losing_the_entry() {
+    fn the_page_bound_never_truncates_the_stored_view() {
         let mut store = HistoryStore::new(config()).unwrap();
         store.insert(preview("m1", &[7u8; 100]), 1);
-        match store.read("m1", 10, 2) {
+        match store.read("m1", 2) {
             ReadOutcome::Found {
                 preview,
                 truncated_by_request,
                 ..
             } => {
-                assert_eq!(preview.len(), 10);
-                assert!(truncated_by_request);
+                assert_eq!(preview.len(), 100, "the whole retained prefix");
+                assert!(!truncated_by_request);
             }
             other => panic!("expected found, got {other:?}"),
         }
-        assert!(matches!(
-            store.read("m1", 4096, 2),
-            ReadOutcome::Found { .. }
-        ));
+        // A capture-time truncation is reported honestly.
+        let mut truncated = preview("m2", &[7u8; 10]);
+        truncated.truncated_bytes = 40;
+        store.insert(truncated, 3);
+        match store.read("m2", 4) {
+            ReadOutcome::Found {
+                truncated_by_request,
+                ..
+            } => assert!(truncated_by_request, "capture truncation is reported"),
+            other => panic!("expected found, got {other:?}"),
+        }
     }
 
     #[test]

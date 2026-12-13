@@ -20,6 +20,15 @@ pub use hydra::guard::v1;
 /// Guard package, re-exported for convenience.
 pub use hydra::guard::v1 as guard;
 
+/// Maximum raw-bytes page one `GetCaptureBody` diagnostics call may carry.
+///
+/// Shared by both sides of the diagnostics socket so paging always works: the
+/// Guard refuses larger pages and Core never asks for one. The bound keeps a
+/// full page plus reply metadata strictly inside the diagnostics encoding
+/// limit, so a whole-packet capture (a preview up to 64 KiB) is served in
+/// chunks instead of failing every read of a large message.
+pub const DIAGNOSTICS_BODY_CHUNK: u32 = 32 * 1024;
+
 pub mod capture;
 pub mod mirror;
 use hydra_domain::{
