@@ -96,6 +96,11 @@ fn main() -> std::process::ExitCode {
         });
         hydra_guard::app::run(config, shutdown).await
     });
+    // A bounded runtime shutdown: any lingering blocking task (the inline
+    // worker already had its token cancelled inside `run`) must not turn a
+    // graceful stop into an indefinite hang. The last-known-good state and
+    // every owned table are already torn down inside `run`.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(15));
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

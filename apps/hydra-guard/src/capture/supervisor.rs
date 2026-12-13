@@ -211,6 +211,7 @@ impl CaptureSupervisor {
         &self,
         validated: &ValidatedSnapshot,
     ) -> Result<ApplyReport, SupervisorError> {
+        let apply_started = std::time::Instant::now();
         let mut inner = self.inner.lock().await;
         if validated.plan.is_empty() {
             self.detach_locked(&mut inner, validated.revision).await?;
@@ -278,6 +279,10 @@ impl CaptureSupervisor {
             return Err(SupervisorError::from_kernel(error));
         }
 
+        tracing::info!(
+            elapsed_ms = apply_started.elapsed().as_millis() as u64,
+            "kernel scope applied (maps and links live)"
+        );
         // The kernel maps/links are live; take the ring and start the task before
         // swapping the userspace index, so no packet is normalised without a
         // running producer.

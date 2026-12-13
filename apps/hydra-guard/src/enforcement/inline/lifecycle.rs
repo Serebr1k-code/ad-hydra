@@ -685,10 +685,11 @@ mod tests {
     //! failed install restores the previous plan or degrades explicitly, a
     //! failed teardown is degraded and never lazily rebound, and a failed
     //! verdict submission is owned without duplicate submissions.
-    use super::super::backend::fake::FakeBackend;
     use super::super::{InlineEngine, InlineScope};
     use super::*;
     use crate::config::InlineConfig;
+    use crate::enforcement::inline::backend::InlineBackend;
+    use crate::enforcement::inline::backend::fake::FakeBackend;
     use std::sync::Mutex as StdMutex;
 
     fn inline_scope(service_id: &str) -> InlineScope {
@@ -1296,6 +1297,39 @@ mod tests {
         assert!(
             !text.contains("10.213.77.1"),
             "the activation log must not carry scope addresses"
+        );
+    }
+    /// Regression pin for the 2026-12-13 SIGTERM hang: `app::run` must cancel the
+    /// inline worker's token at process shutdown. The worker is a blocking task,
+    /// so a tokio runtime drop waits for it — with a never-cancelled token the
+    /// worker looped forever and every SIGTERM left the process hanging (the lab's
+    /// stop then degraded to SIGKILL, whose dead TCX programs delayed the next
+    /// start's attach by many seconds).
+    #[tokio::test]
+    async fn the_worker_terminates_when_shutdown_is_requested() {
+        let lifecycle = InlineLifecycle::with_lease(
+            "worker-shutdown-test",
+            InlineConfig {
+                enabled: true,
+                ..InlineConfig::default()
+            },
+            Box::new(|| Box::new(FakeBackend::default()) as Box<dyn InlineBackend>),
+            Arc::new(NftLease),
+        );
+        let handle = spawn_worker(lifecycle.clone());
+        // Give the worker one idle loop, then request shutdown.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        lifecycle.shutdown();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        assert!(
+            joined.is_ok(),
+            "the inline worker must terminate after shutdown() — a never-\
+         terminating blocking task hangs the runtime drop and every SIGTERM"
+        );
+        // Deactivation ran: the lifecycle is no longer live after shutdown.
+        assert!(
+            !lifecycle.is_live(),
+            "shutdown must deactivate the queue worker"
         );
     }
 }

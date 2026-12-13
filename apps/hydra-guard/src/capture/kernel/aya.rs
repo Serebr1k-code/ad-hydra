@@ -305,6 +305,7 @@ impl AyaKernel {
     }
 
     fn attach_links(&mut self, plan: &AttachPlan) -> Result<AyaAttachment, KernelError> {
+        let started = std::time::Instant::now();
         let object = self
             .object
             .as_mut()
@@ -372,6 +373,11 @@ impl AyaKernel {
                 .take_link(egress)
                 .map_err(|error| KernelError::new("tcx_take_link", error.to_string()))?
         };
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            interface = %plan.interface,
+            "tcx programs loaded and attached"
+        );
         Ok(AyaAttachment {
             info: AttachmentInfo {
                 interface: plan.interface.clone(),

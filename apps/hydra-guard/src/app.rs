@@ -210,7 +210,6 @@ pub async fn build_with_kernel_factory(
             quota_bytes: config.capture.history_bytes,
             ttl_ms: config.capture.history_ttl_ms,
             max_preview_bytes: config.capture.preview_bytes as usize,
-            sample_max_bytes: config.capture.sample_max_bytes as usize,
         })
         .map_err(anyhow::Error::msg)?;
         let mirror_sink: Arc<dyn crate::telemetry::MirrorSink> = match mirror.as_ref() {
@@ -557,26 +556,48 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
         .add_service(telemetry_server)
         .add_service(diagnostics_server)
         .serve_with_incoming_shutdown(incoming, serve_shutdown.cancelled_owned());
-    let outcome = tokio::select! {
-        result = serve => result,
-        _ = shutdown.cancelled() => Ok(()),
+    let outcome = match serve_with_bounded_grace(serve, shutdown.clone(), SHUTDOWN_GRACE).await {
+        ServeOutcome::Finished(result) => result,
+        // An open Core stream must not hold the process hostage: proceed with
+        // the bounded teardown below and exit cleanly.
+        ServeOutcome::GraceExpired => Ok(()),
     };
 
-    if let Some(supervisor) = runtime.supervisor.as_ref() {
-        supervisor.shutdown().await;
-    }
-    if let Some(relay) = runtime.relay.as_ref() {
-        relay.shutdown().await;
-    }
-    if let Some(engine) = runtime.rpc.mirror.as_ref() {
-        let report = engine.shutdown(std::time::Duration::from_millis(2_000));
-        if !report.drained {
-            tracing::warn!(
-                remaining_records = report.remaining_records,
-                remaining_bytes = report.remaining_bytes,
-                "diagnostic mirror did not fully drain before shutdown"
-            );
+    // The teardown stages are independent (kernel capture, relay listeners,
+    // mirror drain), so they run concurrently: the whole graceful exit stays
+    // inside the widest single bound plus the gRPC grace, instead of their
+    // sum. A stop that exceeds the service manager's kill timeout turns into
+    // SIGKILL, and a SIGKILLed Guard leaves its TCX programs attached for the
+    // kernel to reap — delaying the restarted Guard's attach by many seconds.
+    let supervisor_shutdown = async {
+        if let Some(supervisor) = runtime.supervisor.as_ref() {
+            supervisor.shutdown().await;
         }
+    };
+    let relay_shutdown = async {
+        if let Some(relay) = runtime.relay.as_ref() {
+            relay.shutdown().await;
+        }
+    };
+    let mirror_shutdown = async {
+        if let Some(engine) = runtime.rpc.mirror.as_ref() {
+            let report = engine.shutdown(std::time::Duration::from_millis(2_000));
+            if !report.drained {
+                tracing::warn!(
+                    remaining_records = report.remaining_records,
+                    remaining_bytes = report.remaining_bytes,
+                    "diagnostic mirror did not fully drain before shutdown"
+                );
+            }
+        }
+    };
+    let ((), (), ()) = tokio::join!(supervisor_shutdown, relay_shutdown, mirror_shutdown);
+    // The inline queue worker is a blocking task with its own token; it must
+    // be cancelled explicitly or the runtime's shutdown waits for it forever
+    // (the 2026-12-13 SIGTERM hang: every stop degraded to SIGKILL, whose dead
+    // TCX programs delayed the next start's kernel attach).
+    if let Some(lifecycle) = runtime.rpc.inline.as_ref() {
+        lifecycle.shutdown();
     }
     let persisted = runtime
         .state
@@ -588,6 +609,64 @@ pub async fn run(config: Config, shutdown: CancellationToken) -> anyhow::Result<
     outcome.map_err(Into::into)
 }
 
+/// Bounded graceful shutdown for the gRPC server.
+///
+/// `serve_with_incoming_shutdown` stops accepting on `shutdown` but then waits
+/// for every open connection to finish — and the durable capture consumer is a
+/// long-lived Core stream that only ends when *Core* closes it. A SIGTERM would
+/// therefore hang the Guard indefinitely while Core kept the stream open: the
+/// operator's stop never completed, every supervisor sent SIGKILL instead, and
+/// the killed Guard left its TCX programs attached for the kernel to reap, so
+/// the restarted Guard's attach (and inline enforcement) lagged many seconds.
+///
+/// After cancellation the server still gets `SHUTDOWN_GRACE` to drain cleanly;
+/// past that the process proceeds with the rest of the shutdown (state save,
+/// relay/kernel teardown) and exits, exactly like every other bounded stage.
+///
+/// Two seconds: long enough for an in-flight reply, short enough that the
+/// concurrent teardown below finishes well inside a service manager's kill
+/// timeout, so a stop never degrades into SIGKILL.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The outcome of the bounded gRPC server run.
+#[derive(Debug)]
+pub(crate) enum ServeOutcome<T, E> {
+    /// The server ended by itself (listener error or clean full shutdown).
+    Finished(Result<T, E>),
+    /// Shutdown was requested and peers (an open Core stream) kept the server
+    /// alive past the grace: proceed with the rest of the shutdown.
+    GraceExpired,
+}
+
+/// Drive `serve` to completion, bounded by `grace` after `shutdown`.
+/// A testable helper so the hang cannot drift back in silently.
+pub(crate) async fn serve_with_bounded_grace<T, E>(
+    serve: impl std::future::Future<Output = Result<T, E>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    grace: std::time::Duration,
+) -> ServeOutcome<T, E> {
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => ServeOutcome::Finished(result),
+        _ = shutdown.cancelled() => {
+            match tokio::time::timeout(grace, &mut serve).await {
+                Ok(result) => ServeOutcome::Finished(result),
+                // The grace is up: the process must finish its shutdown (last
+                // -known-good save, kernel and relay teardown) instead of
+                // waiting forever on a peer that never closes its stream.
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        grace_seconds = grace.as_secs(),
+                        "gRPC graceful shutdown exceeded the bound; \
+                         proceeding with teardown while peers stay connected"
+                    );
+                    ServeOutcome::GraceExpired
+                }
+            }
+        }
+    }
+}
+
 /// Whether this Guard build can attach a scope at all. It is a compile-time
 /// property of the features plus a runtime probe.
 pub fn kernel_build_available() -> bool {
@@ -597,12 +676,79 @@ pub fn kernel_build_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn mirror_epoch_projection_is_stable_and_never_zero_for_a_uuid() {
         let a = epoch_number("6f1e6ce1-0000-4000-8000-000000000001");
         assert_eq!(a, epoch_number("6f1e6ce1-0000-4000-8000-000000000001"));
         assert_ne!(a, epoch_number("6f1e6ce1-0000-4000-8000-000000000002"));
+    }
+
+    /// A server that finishes by itself returns its result directly — the
+    /// bounded grace never interferes with a clean shutdown.
+    #[tokio::test]
+    async fn the_bounded_grace_returns_a_finished_server() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let outcome = serve_with_bounded_grace(
+            async { Ok::<u8, u8>(7) },
+            shutdown,
+            Duration::from_millis(50),
+        )
+        .await;
+        match outcome {
+            ServeOutcome::Finished(Ok(value)) => assert_eq!(value, 7),
+            other => panic!("expected a finished server, got {other:?}"),
+        }
+    }
+
+    /// An open peer stream (the Core durable capture consumer) must not hold
+    /// the process hostage: once shutdown is requested and the grace expires,
+    /// the helper reports `GraceExpired` promptly so the process can save its
+    /// last-known-good state and exit. This is the SIGTERM hang fix.
+    #[tokio::test]
+    async fn the_bounded_grace_expires_while_a_peer_stays_connected() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        // A "server" that only completes when its peer disconnects — nobody
+        // does, so without the bound this future never resolves.
+        let peer_holds_server = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            let _ = peer_holds_server.1.await;
+            Ok::<u8, u8>(0)
+        };
+        let started = std::time::Instant::now();
+        shutdown.cancel();
+        let outcome = serve_with_bounded_grace(server, shutdown, Duration::from_millis(100)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the grace must bound the wait, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(outcome, ServeOutcome::GraceExpired),
+            "an open peer past the grace must be reported as GraceExpired"
+        );
+    }
+
+    /// A server that finishes during the grace window after shutdown still
+    /// reports its own result.
+    #[tokio::test]
+    async fn the_bounded_grace_still_reports_a_server_that_finishes_in_time() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let outcome = serve_with_bounded_grace(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<u8, u8>(9)
+            },
+            shutdown,
+            Duration::from_secs(2),
+        )
+        .await;
+        match outcome {
+            ServeOutcome::Finished(Ok(value)) => assert_eq!(value, 9),
+            other => panic!("expected the in-grace result, got {other:?}"),
+        }
     }
 
     #[tokio::test]
