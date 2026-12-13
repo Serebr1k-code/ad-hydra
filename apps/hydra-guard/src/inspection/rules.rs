@@ -120,25 +120,37 @@ impl RuleCoordinator {
             .map_err(|e| Rejection::new("invalid_rule", e.to_string()))?;
         {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((revision, _)) = current.as_ref() {
-                if *revision == request.revision {
-                    if self.applied_fingerprint().as_deref() == Some(fingerprint.as_slice()) {
-                        return Ok(request.revision);
+            if let Some((applied, _)) = current.as_ref() {
+                match request.revision.cmp(applied) {
+                    // Same revision: an identical-rules retry is idempotent
+                    // (no recompile, no state change); different rules under
+                    // the applied revision are a typed conflict, never a
+                    // silent apply.
+                    std::cmp::Ordering::Equal => {
+                        if self.applied_fingerprint().as_deref() == Some(fingerprint.as_slice()) {
+                            return Ok(request.revision);
+                        }
+                        return Err(Rejection::new(
+                            "revision_conflict",
+                            "rule snapshot revision is already applied with different rules",
+                        ));
                     }
-                    return Err(Rejection::new(
-                        "stale_revision",
-                        "rule snapshot revision is already applied with different rules",
-                    ));
+                    // A lower revision is stale; the applied state is never
+                    // replaced or rolled back (report finding on rules.rs:101).
+                    std::cmp::Ordering::Less => {
+                        return Err(Rejection::new(
+                            "stale_revision",
+                            format!(
+                                "rule snapshot revision {request_revision} is older than the \
+                                 applied revision {applied}",
+                                request_revision = request.revision,
+                                applied = *applied,
+                            ),
+                        ));
+                    }
+                    // A greater revision falls through and is compiled below.
+                    std::cmp::Ordering::Greater => {}
                 }
-                return Err(Rejection::new(
-                    "stale_revision",
-                    format!(
-                        "rule snapshot revision {request_revision} is older than the applied \
-                         revision {applied}",
-                        request_revision = request.revision,
-                        applied = *revision,
-                    ),
-                ));
             }
         }
         let services = services_for(plan);
@@ -682,9 +694,40 @@ mod tests {
         assert_eq!(error.code, "invalid_revision");
     }
 
+    /// The lab regression: apply rev 1 succeeds, then every later revision
+    /// was refused with `stale_revision`, so Core showed a permanent
+    /// `last_error` and no filter change ever reached a running Guard. The
+    /// contract: a GREATER revision always compiles and applies; only a LOWER
+    /// one is stale.
+    #[test]
+    fn later_revisions_apply_after_the_first_snapshot() {
+        let coordinator = RuleCoordinator::new();
+        let plan = scope_plan();
+        // Lab sequence step 1: apply rev 1.
+        coordinator
+            .apply(&rule_request(1, "svc", 1), &plan)
+            .expect("first apply");
+        // Step 2: filter created → rev 2 with an extra rule.
+        let mut request = rule_request(2, "svc", 1);
+        let extra = request.rules[0].clone();
+        let mut second = extra.clone();
+        second.id = "flag-rule-2".into();
+        request.rules.push(second);
+        coordinator
+            .apply(&request, &plan)
+            .expect("a greater revision must always apply");
+        assert_eq!(coordinator.applied_revision(), 2);
+        // Step 3: filter deleted → rev 3 back to the original ruleset.
+        coordinator
+            .apply(&rule_request(3, "svc", 1), &plan)
+            .expect("rev 3 applies");
+        assert_eq!(coordinator.applied_revision(), 3);
+    }
+
     /// A snapshot with an older revision is stale, and a same-revision request
-    /// whose rules differ from the applied ones is not an idempotent retry:
-    /// only identical retries are accepted (report finding on rules.rs:101).
+    /// whose rules differ from the applied ones is a typed conflict, never a
+    /// silent apply; an identical retry is idempotent (report finding on
+    /// rules.rs:101).
     #[test]
     fn stale_snapshot_is_rejected() {
         let coordinator = RuleCoordinator::new();
@@ -698,13 +741,13 @@ mod tests {
             .expect_err("older revision must be refused");
         assert_eq!(error.code, "stale_revision");
         assert_eq!(coordinator.applied_revision(), 5);
-        // Same revision, different rules: not a retry.
+        // Same revision, different rules: a typed conflict.
         let mut request = rule_request(5, "svc", 2);
         request.rules[0].id = "different-rule".into();
         let error = coordinator
             .apply(&request, &plan)
             .expect_err("same revision with different rules must be refused");
-        assert_eq!(error.code, "stale_revision");
+        assert_eq!(error.code, "revision_conflict");
         assert_eq!(coordinator.applied_revision(), 5);
         // Identical retry: accepted without recompiling.
         coordinator
