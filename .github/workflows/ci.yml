@@ -70,7 +70,16 @@ jobs:
             --component rustfmt --component clippy \
             --target x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler musl-tools llvm zstd bubblewrap libseccomp2 apparmor apparmor-profiles
+          sudo apt-get install -y protobuf-compiler musl-tools zstd bubblewrap libseccomp2 apparmor apparmor-profiles
+          # The kernel object's static checks read disassembly; they are written
+          # against LLVM 23 (same major as the pinned bpf-linker), not the
+          # distribution default.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y llvm-23
+          sudo ln -sf /usr/bin/llvm-readelf-23 /usr/local/bin/llvm-readelf
+          sudo ln -sf /usr/bin/llvm-objdump-23 /usr/local/bin/llvm-objdump
           sudo test -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           bwrap --unshare-all --uid 0 --gid 0 --die-with-parent \
