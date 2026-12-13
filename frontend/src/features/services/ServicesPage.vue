@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { ListResponse, RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
+import { applyErrorBanner, applyErrorCode, splitErrorReference } from '@/shared/api/errors'
 import { guardStatusLabel, parseGuardCapability, RELAY_HINT, relayListenerLines, type GuardCapability } from '@/shared/guard'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -12,6 +13,7 @@ import { applyStatusLabel, decoderShortLabel } from '@/shared/labels'
 import type { FramingProfileInput } from './decoders'
 import type { RelayInput } from './relay'
 import ServiceColorDialog from './ServiceColorDialog.vue'
+import { deleteWithFreshRevision } from './revisionDelete'
 import { resolveServiceColors } from './colors'
 import { useRoute, useRouter } from 'vue-router'
 import { api as apiClient } from '@/shared/api/client'
@@ -141,12 +143,20 @@ async function remove(service: Service) {
   busy.value = true
   error.value = ''
   try {
-    const current = await api<ListResponse>('/services')
-    await api(`/services/${encodeURIComponent(service.id)}?expected_revision=${current.revision}`, 'DELETE')
+    // Delete against a fresh list revision; a pending or failed apply used to
+    // surface as a misleading "unknown service" instead of a revision conflict.
+    await deleteWithFreshRevision({
+      id: service.id,
+      list: () => api<ListResponse>('/services'),
+      remove: (id, revision) => api(`/services/${encodeURIComponent(id)}?expected_revision=${revision}`, 'DELETE'),
+    })
     await load()
   } catch (cause) { error.value = errorMessage(cause) }
   finally { busy.value = false }
 }
+const applyBanner=computed(()=>data.value?.apply_error?applyErrorBanner(data.value.apply_error,data.value.revision):'')
+const applyErrorDetails=computed(()=>data.value?.apply_error?applyErrorCode(data.value.apply_error):undefined)
+const errorLine=computed(()=>splitErrorReference(error.value))
 const route = useRoute(), router = useRouter()
 // The traffic view links here when a TLS stream needs a certificate.
 onMounted(async () => {
@@ -171,7 +181,8 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
       <Button :disabled="busy || !data" @click="edit()">Add service</Button>
       <Button variant="outline" :disabled="busy" @click="load()">Refresh</Button>
     </div>
-    <p v-if="error || data?.apply_error" role="alert" class="text-sm text-destructive">{{ error || data?.apply_error }}</p>
+    <div v-if="applyBanner" role="alert" class="text-sm text-destructive" data-apply-error-banner>{{ applyBanner }}<details v-if="applyErrorDetails" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>{{ applyErrorDetails }}</code></details></div>
+    <p v-else-if="errorLine.sentence" role="alert" class="text-sm text-destructive">{{ errorLine.sentence }}<details v-if="errorLine.reference" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>Reference: {{ errorLine.reference }}</code></details></p>
     <p v-if="data?.apply_error" class="space-y-1 text-sm text-muted-foreground">
       <span class="block">If the Guard rejected the snapshot, resolve the reported failure, then retry.</span>
       <span class="block">Pending service and filter changes are applied together.</span>

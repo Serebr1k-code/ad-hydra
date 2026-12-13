@@ -11,7 +11,7 @@ describe('service save error text', () => {
 
   test('a revision conflict keeps the server code readable', () => {
     expect(serviceErrorText(new ApiError('revision moved', 409, 'revision_conflict'))).toBe(
-      'Could not save the service (revision_conflict). Someone changed this item in the meantime. Reload the page and try again.',
+      'Could not save the service (revision_conflict). This item changed since you opened it; reload and try again.',
     )
   })
 

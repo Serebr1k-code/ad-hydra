@@ -11,7 +11,9 @@ export type ApplicationMark = { state: 'enabled' | 'disabled' | 'pending' | 'err
 
 /** Desired configuration alone never establishes that a rule was applied. */
 export function filterApplication(filter: FilterApplicationState, applyStatus: string): ApplicationMark {
-  if (applyStatus === 'error') return { state: 'error', label: 'Application error' }
+  // The Guard-level apply error text belongs to the page banner; the row only
+  // states that the rule is not applied, without repeating the global sentence.
+  if (applyStatus === 'error') return { state: 'error', label: 'Not applied' }
   if (applyStatus !== 'applied' || filter.applied_enabled === null || filter.applied_revision !== filter.desired_revision || filter.applied_enabled !== filter.desired_enabled) {
     return { state: 'pending', label: 'Pending Guard acknowledgement' }
   }

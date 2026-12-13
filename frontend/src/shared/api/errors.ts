@@ -44,12 +44,18 @@ export function parseErrorBody(body: unknown, status: number, requestId?: string
 export const ERROR_HINTS: Record<string, string> = {
   invalid_request: 'Check the fields and try again.',
   conflict: 'Someone changed this item in the meantime. Reload the page and try again.',
-  revision_conflict: 'Someone changed this item in the meantime. Reload the page and try again.',
+  revision_conflict: 'This item changed since you opened it; reload and try again.',
   not_found: 'This item no longer exists. Reload the page.',
   quota_exhausted: 'A storage or count limit was reached. Remove old items first.',
   rate_limited: 'Too many requests at once. Wait a moment and try again.',
   unavailable: 'Hydra is temporarily unavailable. Try again shortly.',
   request_failed: 'Hydra reported a problem it could not describe. Try again or reload the page.',
+  // Guard capability and scope failures: the operator needs the "what to do",
+  // not the internal capability vocabulary.
+  unsupported_scope: 'Guard watches one service per interface; remove the other service on this interface or use a different port.',
+  synchronous_enforcement: 'This action needs Inline blocking; change the service’s blocking strictness to Inline.',
+  capability_unsupported: 'This action needs Inline blocking; change the service’s blocking strictness to Inline.',
+  unsupported_capability: 'This action needs Inline blocking; change the service’s blocking strictness to Inline.',
   farm_request_failed: 'The farm request could not be completed. Check the entry and try again.',
   flags_request_failed: 'The flag operation could not be completed. Try again.',
   authentication_failed: 'Sign-in failed. Check the user name and password.',
@@ -146,4 +152,38 @@ export function errorText(value: unknown, action: string, options: { preferHint?
   if (value instanceof Error && value.message) return value.message
   if (typeof value === 'string' && value) return value
   return `Could not ${action} (request_failed). ${GENERIC}`
+}
+
+/** A known error code mentioned anywhere in a server sentence, for the banner's Details line. */
+export function applyErrorCode(applyError: string): string | undefined {
+  for (const code of Object.keys(ERROR_HINTS)) {
+    if (new RegExp(`\\b${code}\\b`).test(applyError)) return code
+  }
+  return undefined
+}
+
+/** One safe operator line for a Guard apply failure; the code stays in the Details line. */
+export function applyErrorBanner(applyError: string, revision: number | undefined): string {
+  const prefix = revision === undefined ? 'Guard could not apply the change: ' : `Guard could not apply change ${revision}: `
+  const code = applyErrorCode(applyError)
+  const hint = code ? errorHint(code) : undefined
+  // One line, no raw JSON, markup or internal paths: the same sanitation rule
+  // the shared error text uses for server sentences.
+  const base = (hint ?? applyError.replace(/\{[^}]*\}/g, ' '))
+    .replace(/[\\<>`{}"\n\r]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const sentence = /[.!?]$/.test(base) ? base : `${base}.`
+  const suffix = code && !sentence.endsWith(`(${code})`) ? ` (${code})` : ''
+  return `${prefix}${sentence}${suffix}`
+}
+
+/**
+ * Split the trailing `· Reference: <id>` off an `apiErrorText` line. Pages show
+ * the sentence in the banner and the reference in a collapsed Details line,
+ * instead of printing code and reference inline.
+ */
+export function splitErrorReference(text: string): { sentence: string; reference?: string } {
+  const match = /^(.*) · Reference: (\S+)$/.exec(text)
+  return match ? { sentence: match[1]!, reference: match[2] } : { sentence: text }
 }

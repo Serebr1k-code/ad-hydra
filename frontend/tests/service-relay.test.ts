@@ -50,7 +50,7 @@ describe('relay validation', () => {
     expect(validateRelay({ ...relayDraft(), mode: 'relay', host: '10.0.0.5', port: '0' })).toContain('1')
     expect(validateRelay({ ...relayDraft(), mode: 'relay', host: '10.0.0.5', port: '65536' })).toContain('65535')
     expect(validateRelay({ ...relayDraft(), mode: 'relay', host: '10.0.0.5', port: '' })).toContain('port')
-    expect(validateRelay({ ...relayDraft(), mode: 'relay', host: '10.0.0.5', port: '80.5' })).toContain('whole number')
+    expect(validateRelay({ ...relayDraft(), mode: 'relay', host: '10.0.0.5', port: '80.5' })).toContain('relay port')
   })
 })
 

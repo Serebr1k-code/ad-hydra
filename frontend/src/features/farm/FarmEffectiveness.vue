@@ -48,7 +48,7 @@ onUnmounted(()=>{mounted=false;request++;if(timer)clearInterval(timer)})
     <TableBody><TableRow v-for="row in matrix.rows" :key="JSON.stringify([row.exploit_id,row.service_id])"><TableCell class="align-top"><div class="font-medium">{{row.name}}</div><div class="text-xs text-muted-foreground">{{row.service_name}}</div></TableCell>
      <TableCell v-for="team in matrix.teams" :key="team.key" class="align-top">
       <template v-if="cell(row,team)?.latest">
-       <div class="flex items-baseline justify-between gap-2"><span class="font-medium">{{cell(row,team)?.latest?.process_status??'Target outcome unknown'}}</span><Button variant="link" class="h-auto p-0" :aria-label="`Logs for ${row.name} against ${team.name}`" @click="emit('logs',cell(row,team)!.latest!.id)">Logs</Button></div>
+       <div class="flex items-baseline justify-between gap-2"><span class="font-medium">{{cell(row,team)?.latest?.process_status??'Target outcome unknown'}}</span><Button variant="link" class="h-auto p-0" :aria-label="`Open output for ${row.name} against ${team.name}`" @click="emit('logs',cell(row,team)!.latest!.id)">Open output</Button></div>
        <div class="text-xs text-muted-foreground">{{cell(row,team)?.runs}} runs · {{cell(row,team)?.target_attempts}} recorded target attempts</div>
        <div class="mt-1 text-sm">{{cell(row,team)?.new_flags}} new / {{cell(row,team)?.duplicate_flags}} duplicate<span v-if="cell(row,team)?.flag_counts_complete===false" title="Historical flag counts are partial"> *</span></div>
        <div class="text-sm">{{cell(row,team)?.accepted_flags}} accepted</div>

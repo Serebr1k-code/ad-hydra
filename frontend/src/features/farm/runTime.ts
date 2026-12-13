@@ -14,3 +14,11 @@ const RUN_STATUS_LABELS:Record<string,string>={
 export function runStatusLabel(status:string):string {
  return RUN_STATUS_LABELS[status]??status
 }
+/** A run that never started has no exit code: say so instead of "Pending". */
+export function exitCodeLabel(exitCode:number|null|undefined):string {
+ return exitCode===null||exitCode===undefined?'Not run':String(exitCode)
+}
+/** The team name for a per-team flag count; unknown ids stay visible as-is. */
+export function targetFlagLabel(targetId:string,teams:Array<{id:string;name:string}>|undefined):string {
+ return teams?.find(team=>team.id===targetId)?.name??targetId
+}

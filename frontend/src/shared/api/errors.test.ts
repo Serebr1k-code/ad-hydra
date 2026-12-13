@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, errorMessage } from './client'
-import { ERROR_HINTS, errorHint, errorText, parseErrorBody } from './errors'
+import { ERROR_HINTS, applyErrorBanner, applyErrorCode, errorHint, errorText, parseErrorBody, splitErrorReference } from './errors'
 
 describe('parseErrorBody', () => {
   test('the typed {error:{code,message}} envelope keeps both parts', () => {
@@ -119,5 +119,67 @@ describe('errorText', () => {
     expect(errorMessage(new ApiError('m', 409, 'conflict', 'req-3'))).toContain('Reference: req-3')
     expect(errorMessage(new Error('offline'))).toBe('offline')
     expect(errorMessage(undefined)).toBe('Request failed')
+  })
+
+  test('internal capability and scope codes get operator sentences', () => {
+    expect(errorHint('unsupported_scope')).toBe(
+      'Guard watches one service per interface; remove the other service on this interface or use a different port.',
+    )
+    expect(errorHint('synchronous_enforcement')).toBe(
+      'This action needs Inline blocking; change the service’s blocking strictness to Inline.',
+    )
+    expect(errorHint('capability_unsupported')).toBe(
+      'This action needs Inline blocking; change the service’s blocking strictness to Inline.',
+    )
+    expect(errorHint('revision_conflict')).toBe(
+      'This item changed since you opened it; reload and try again.',
+    )
+  })
+})
+
+describe('applyErrorBanner', () => {
+  test('a known code inside the apply error is replaced by its sentence with the code appended', () => {
+    const banner = applyErrorBanner('unsupported_scope: interface eth0 already watched', 12)
+    expect(banner).toBe(
+      'Guard could not apply change 12: Guard watches one service per interface; remove the other service on this interface or use a different port. (unsupported_scope)',
+    )
+  })
+
+  test('an unknown apply error is shown once, without raw JSON or internal paths', () => {
+    const banner = applyErrorBanner('something odd happened {"internal":1}', 3)
+    expect(banner).toBe('Guard could not apply change 3: something odd happened.')
+    expect(banner).not.toContain('{')
+  })
+
+  test('the banner fits on one line and never repeats itself', () => {
+    const banner = applyErrorBanner('unavailable: Guard is not connected\ncheck the Guard service', 8)
+    expect(banner).not.toContain('\n')
+    expect(banner.startsWith('Guard could not apply change 8: ')).toBe(true)
+  })
+
+  test('applyErrorCode extracts the literal code for the collapsed Details line', () => {
+    expect(applyErrorCode('unsupported_scope: interface eth0 already watched')).toBe('unsupported_scope')
+    expect(applyErrorCode('something odd happened')).toBeUndefined()
+  })
+
+  test('an unknown revision still produces a readable banner', () => {
+    expect(applyErrorBanner('unavailable: Guard is not connected', undefined)).toBe(
+      'Guard could not apply the change: Hydra is temporarily unavailable. Try again shortly. (unavailable)',
+    )
+  })
+})
+
+describe('splitErrorReference', () => {
+  test('the reference id moves out of the visible sentence into the collapsed Details line', () => {
+    const line = errorMessage(new ApiError('m', 409, 'conflict', 'req-3'))
+    const { sentence, reference } = splitErrorReference(line)
+    expect(sentence).not.toContain('Reference')
+    expect(sentence).toContain('(conflict)')
+    expect(reference).toBe('req-3')
+  })
+
+  test('a line without a reference passes through unchanged', () => {
+    expect(splitErrorReference('offline').reference).toBeUndefined()
+    expect(splitErrorReference('offline').sentence).toBe('offline')
   })
 })

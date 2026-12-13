@@ -42,3 +42,19 @@ test('live parsed invalid spans carry bytes separately from valid UTF-8 text',()
  const rows=messageRows({items:[{message_id:'a',direction:2,fields:{'utf8.text':{type:'string',value:'A�B'},'utf8.spans':{type:'list',value:[{type:'string',value:'A'},{type:'bytes',value:[255]},{type:'string',value:'B'}]}}}],next_cursor:null})
  expect(terminalMessages(rows,'both').chunks.map(c=>[c.kind??'text',c.text])).toEqual([['text','A'],['hex','[ff]'],['text','B']])
 })
+test('messages whose text arrives only as display_text still render in the terminal',()=>{
+ // Core synthesizes display_text for utf8 messages whose parsed fields are not
+ // retained; the decoded view shows it, so the terminal must too instead of
+ // showing "0 captured text chunks".
+ const rows=messageRows({items:[
+  {message_id:'a',stream_sequence:1,direction:1,display_text:'login: ',fields:{}},
+  {message_id:'b',stream_sequence:2,direction:2,display_text:'welcome\n',fields:{}}],
+  next_cursor:null})
+ const transcript=terminalMessages(mergeMessages([],rows),'both')
+ expect(transcript.chunks.map(c=>[c.direction,c.text])).toEqual([[1,'login: '],[2,'welcome\n']])
+})
+test('a server text preview is used as a terminal fallback only when nothing else carries text',()=>{
+ const rows=messageRows({items:[{message_id:'a',direction:1,preview:'boot loader starting',preview_mode:'prefix',fields:{}}],next_cursor:null})
+ const transcript=terminalMessages(mergeMessages([],rows),'both')
+ expect(transcript.chunks.map(c=>c.text)).toEqual(['boot loader starting'])
+})

@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test'
-import {runDuration,runStatusLabel} from './runTime'
+import {runDuration,runStatusLabel,exitCodeLabel,targetFlagLabel} from './runTime'
 import type {FarmRun} from './types'
 const run:FarmRun={id:'r',exploit_id:'e',status:'running',created_at:100,started_at:110,initiated_by:'u',version:'1'}
 test('run duration excludes queue time, advances while running and stops at finish',()=>{
@@ -18,4 +18,16 @@ test('run status labels are plain and keep unknown values visible',()=>{
  expect(runStatusLabel('timeout')).toBe('Timed out')
  expect(runStatusLabel('interrupted')).toBe('Interrupted')
  expect(runStatusLabel('mystery')).toBe('mystery')
+})
+test('a run that never started shows "Not run", never a fake "Pending" exit code',()=>{
+ expect(exitCodeLabel(undefined)).toBe('Not run')
+ expect(exitCodeLabel(null)).toBe('Not run')
+ expect(exitCodeLabel(0)).toBe('0')
+ expect(exitCodeLabel(2)).toBe('2')
+})
+test('the per-team flag counts use the team name, never a raw target id',()=>{
+ const teams=[{id:'t-1',name:'Aquarius'},{id:'t-2',name:'Pisces'}]
+ expect(targetFlagLabel('t-1',teams)).toBe('Aquarius')
+ expect(targetFlagLabel('t-1',[])).toBe('t-1')
+ expect(targetFlagLabel('t-missing',teams)).toBe('t-missing')
 })

@@ -3,6 +3,7 @@ import {username} from '@/shared/users/directory'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { FilterInput, ListResponse } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
+import { applyErrorBanner, applyErrorCode, splitErrorReference } from '@/shared/api/errors'
 import { enforceSavedFilter } from './filterWorkflow'
 import { saveDraft, type Draft } from './programState'
 import FilterEditorDialog, { type FilterRecord } from './FilterEditorDialog.vue'
@@ -11,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import FilterRow from './FilterRow.vue'
+import { deleteWithFreshRevision } from '@/features/services/revisionDelete'
 import { applyStatusLabel } from '@/shared/labels'
 import { setFilterEnabled, type FilterRule } from './filterState'
 import { createPendingReconciliation } from './pendingReconciliation'
@@ -43,6 +45,9 @@ const reconciliationError = ref('')
 const route = useRoute()
 const linkError = ref('')
 const linkNotice = ref('')
+const applyBanner = computed(() => data.value?.apply_error ? applyErrorBanner(data.value.apply_error, data.value.revision) : '')
+const applyErrorDetails = computed(() => data.value?.apply_error ? applyErrorCode(data.value.apply_error) : undefined)
+const errorLine = computed(() => splitErrorReference(error.value || reconciliationError.value))
 async function copyEditingLink() {
   if (!editing.value?.id) return
   try { await navigator.clipboard.writeText(objectLink('filters', editing.value.id)); linkNotice.value = 'Filter link copied to the clipboard.' }
@@ -175,8 +180,13 @@ async function bulk(enabled: boolean) {
 async function remove(filter: Filter) {
   if (!window.confirm('Delete this filter?')) return
   await mutate(async () => {
-    const current = await api<ListResponse>('/filters')
-    await api(`/filters/${encodeURIComponent(filter.id)}?expected_revision=${current.revision}`, 'DELETE')
+    // Same contract as Services: delete against a fresh list revision and retry
+    // once on a conflict, so a pending apply never reads as "unknown filter".
+    await deleteWithFreshRevision({
+      id: filter.id,
+      list: () => api<ListResponse>('/filters'),
+      remove: (id, revision) => api(`/filters/${encodeURIComponent(id)}?expected_revision=${revision}`, 'DELETE'),
+    })
   })
 }
 async function enforce(filter: Filter) {
@@ -210,7 +220,8 @@ onMounted(async () => {
       <Button variant="outline" :disabled="busy || !selected.length" @click="bulk(true)">Enable selected</Button><Button variant="outline" :disabled="busy || !selected.length" @click="bulk(false)">Disable selected</Button>
       <Button variant="outline" :disabled="busy || !data?.items.length" @click="selected = data?.items.map(item => item.id) ?? []">Select page</Button>
     </div>
-    <p v-if="error || reconciliationError || data?.apply_error" role="alert" class="text-sm text-destructive">{{ error || reconciliationError || data?.apply_error }}</p>
+    <div v-if="applyBanner" role="alert" class="text-sm text-destructive" data-apply-error-banner>{{ applyBanner }}<details v-if="applyErrorDetails" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>{{ applyErrorDetails }}</code></details></div>
+    <p v-if="errorLine.sentence" role="alert" class="text-sm text-destructive">{{ errorLine.sentence }}<details v-if="errorLine.reference" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>Reference: {{ errorLine.reference }}</code></details></p>
     <p v-if="linkError" role="alert" class="text-sm text-destructive">{{ linkError }}</p>
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="linkNotice" role="status" class="text-sm text-muted-foreground">{{ linkNotice }}</p>

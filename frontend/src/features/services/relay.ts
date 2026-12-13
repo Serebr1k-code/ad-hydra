@@ -28,7 +28,12 @@ const relayFitsContract: RelayFitsContract = true
 export interface RelayDraft {
   mode: RelayMode
   host: string
-  port: string
+  /**
+   * Kept stringly-typed on purpose: Vue's `v-model` on an `<input type="number">`
+   * yields a number, so every helper below accepts both and never assumes a
+   * string method exists. The wire value is always a number.
+   */
+  port: string | number
   substitute: FlagSubstitution
 }
 
@@ -42,8 +47,8 @@ export const RELAY_NOTICE =
   'Relay works through a firewall rule: Guard redirects traffic arriving for the service port to its own relay listener, so the service can keep listening on its port as it is.'
 
 /** Load an existing service's relay state, defaulting to capture in place. */
-export function relayDraft(relay?: { host?: string; port?: number; substitute?: string } | null): RelayDraft {
-  if (!relay || typeof relay.host !== 'string' || relay.host === '' || typeof relay.port !== 'number') {
+export function relayDraft(relay?: { host?: string; port?: number | string; substitute?: string } | null): RelayDraft {
+  if (!relay || typeof relay.host !== 'string' || relay.host === '' || !isWholeNumber(relay.port)) {
     return { mode: 'capture', host: '', port: '', substitute: 'responses' }
   }
   const substitute: FlagSubstitution =
@@ -53,30 +58,40 @@ export function relayDraft(relay?: { host?: string; port?: number; substitute?: 
   return { mode: 'relay', host: relay.host, port: String(relay.port), substitute }
 }
 
-function wholeNumber(value: string): number | undefined {
-  if (!value.trim()) return undefined
+/** Accepts the number a `type="number"` input emits and any text the operator typed. */
+function isWholeNumber(value: string | number | undefined): boolean {
+  return parsePort(value) !== undefined
+}
+
+/** The port as a finite whole number, or `undefined` when empty or malformed. */
+function parsePort(value: string | number | undefined): number | undefined {
+  if (typeof value === 'number') return Number.isInteger(value) && Number.isFinite(value) ? value : undefined
+  if (typeof value !== 'string' || !value.trim()) return undefined
   const parsed = Number(value)
-  return Number.isInteger(parsed) ? parsed : undefined
+  return Number.isInteger(parsed) && Number.isFinite(parsed) ? parsed : undefined
 }
 
 /** Human-readable relay validation; empty when capture in place is selected. */
 export function validateRelay(draft: RelayDraft): string {
   if (draft.mode !== 'relay') return ''
-  const host = draft.host.trim()
-  if (!host) return 'Enter the destination host the real service runs on.'
-  if (new TextEncoder().encode(host).length > 253) return 'The destination host must be at most 253 bytes.'
-  const port = wholeNumber(draft.port)
-  if (port === undefined) return 'Destination port must be a whole number.'
-  if (port < 1 || port > 65535) return 'Destination port must be between 1 and 65535.'
+  const host = typeof draft.host === 'string' ? draft.host.trim() : ''
+  if (!host) return 'Enter the relay destination host.'
+  if (new TextEncoder().encode(host).length > 253) return 'The relay destination host must be at most 253 bytes.'
+  if (parsePort(draft.port) === undefined) return 'Enter the relay port (1–65535)'
+  const port = parsePort(draft.port)!
+  if (port < 1 || port > 65535) return 'The relay port must be between 1 and 65535.'
   return ''
 }
 
-/** The optional `relay` service field; `undefined` means capture in place. */
+/** The optional `relay` service field; `undefined` means capture in place or an invalid draft. */
 export function relayPayload(draft: RelayDraft): RelayInput | undefined {
   if (draft.mode !== 'relay') return undefined
+  // An invalid draft must never reach the wire as a silently-degraded relay
+  // block (for example port 0); `validateRelay` blocks the save instead.
+  if (validateRelay(draft) !== '') return undefined
   return {
     host: draft.host.trim(),
-    port: wholeNumber(draft.port) ?? 0,
+    port: parsePort(draft.port)!,
     substitute: draft.substitute,
   }
 }

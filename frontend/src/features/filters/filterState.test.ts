@@ -10,7 +10,9 @@ test('enabled desired state is pending until the same revision is acknowledged',
 })
 
 test('an application error overrides previously acknowledged state without calling it active', () => {
-  expect(filterApplication(enabled, 'error')).toEqual({ state: 'error', label: 'Application error' })
+  // The Guard-level apply error text belongs to the page banner; the row only
+  // says the rule is not applied, without repeating the global sentence.
+  expect(filterApplication(enabled, 'error')).toEqual({ state: 'error', label: 'Not applied' })
   expect(filterApplication({ ...enabled, desired_enabled: false, applied_enabled: false }, 'applied')).toEqual({ state: 'disabled', label: 'Applied: disabled' })
   expect(filterApplication({ ...enabled, applied_enabled: false }, 'applied').state).toBe('pending')
 })
