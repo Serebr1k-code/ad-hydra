@@ -22,8 +22,9 @@ use tonic::{Request, Response, Status};
 
 /// Maximum bytes one `GetCaptureBody` call may request. Kept below the
 /// diagnostics encoding limit (`DIAGNOSTICS_ENCODING_LIMIT`, 64 KiB) so a full
-/// page plus metadata always fits one response. The retained prefix is smaller
-/// still (`sample_max_bytes`), so the served bytes are always bounded.
+/// page plus metadata always fits one response. Whole-packet prefixes are
+/// stored by Guard, so a 64 KiB message is paged in 32 KiB chunks: paging
+/// always works, never one oversized response.
 pub const MAX_BODY_CHUNK: u32 = 32 * 1024;
 
 #[tonic::async_trait]
