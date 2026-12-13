@@ -82,6 +82,15 @@ pub trait InlineBackend: Send {
     /// Submit the verdict for a previously received ticket. Unknown tickets
     /// are an error, never a second verdict.
     fn verdict(&mut self, ticket: u32, verdict: InlineVerdict) -> Result<(), InlineError>;
+    /// Release the queue binding without removing installed selectors. Used
+    /// on the commit path of `update`, where the new plan has already
+    /// replaced the owned table atomically: outstanding packets are released
+    /// (accepted) and the queue sockets are unbound, but the nft table is
+    /// never touched. Idempotent.
+    fn release_queue(&mut self) -> Result<(), InlineError>;
+    /// Remove the owned selector table only, without any queue interaction.
+    /// Used when the engine is gone but the table may still exist. Idempotent.
+    fn remove_table(&mut self) -> Result<(), InlineError>;
     /// Remove every selector and release the queue. Idempotent.
     fn remove_all(&mut self) -> Result<(), InlineError>;
 }
@@ -223,6 +232,36 @@ mod real {
                 )),
             }
         }
+        /// Release outstanding packets with accept verdicts so the kernel
+        /// does not wait on verdicts for packets we will never evaluate.
+        fn drain_pending(&mut self) {
+            while let Some((queue_num, mut message)) = self.pending.pop_front() {
+                message.set_verdict(Verdict::Accept);
+                let queue = if queue_num == self.queue_num {
+                    self.queue.as_mut()
+                } else {
+                    self.reply_queue.as_mut()
+                };
+                if let Some(queue) = queue
+                    && let Err(error) = queue.verdict(message)
+                {
+                    tracing::debug!(%error, "nfqueue drain verdict failed");
+                }
+            }
+            self.pending.clear();
+        }
+
+        /// Unbind both direction sockets. Closing a queue socket releases the
+        /// kernel queue; queued-but-unverdicted packets are dropped by the
+        /// kernel with the nft `bypass` flag semantics for later packets.
+        fn unbind_queues(&mut self) {
+            if let Some(mut queue) = self.queue.take() {
+                let _ = queue.unbind(self.queue_num);
+            }
+            if let Some(mut queue) = self.reply_queue.take() {
+                let _ = queue.unbind(self.reply_queue_num);
+            }
+        }
     }
 
     impl InlineBackend for NfqBackend {
@@ -305,33 +344,31 @@ mod real {
             })
         }
 
-        fn remove_all(&mut self) -> Result<(), InlineError> {
-            // Release any pending messages as accepts so the kernel does not
-            // wait on verdicts for packets we will never evaluate.
-            while let Some((queue_num, mut message)) = self.pending.pop_front() {
-                message.set_verdict(Verdict::Accept);
-                let queue = if queue_num == self.queue_num {
-                    self.queue.as_mut()
-                } else {
-                    self.reply_queue.as_mut()
-                };
-                if let Some(queue) = queue
-                    && let Err(error) = queue.verdict(message)
-                {
-                    tracing::debug!(%error, "nfqueue drain verdict failed");
-                }
+        fn release_queue(&mut self) -> Result<(), InlineError> {
+            // Commit path: the new plan already replaced the owned table, so
+            // the previous engine releases only its queue — never the table.
+            self.drain_pending();
+            self.unbind_queues();
+            Ok(())
+        }
+
+        fn remove_table(&mut self) -> Result<(), InlineError> {
+            // Unconditional: this backend may be a fresh cleanup handle that
+            // never installed anything, while the table still exists.
+            let result = super::super::ruleset::remove_plan(&self.instance);
+            if result.is_ok() {
+                self.installed = false;
             }
-            self.pending.clear();
+            result
+        }
+
+        fn remove_all(&mut self) -> Result<(), InlineError> {
+            self.drain_pending();
             if self.installed {
                 super::super::ruleset::remove_plan(&self.instance)?;
                 self.installed = false;
             }
-            if let Some(mut queue) = self.queue.take() {
-                let _ = queue.unbind(self.queue_num);
-            }
-            if let Some(mut queue) = self.reply_queue.take() {
-                let _ = queue.unbind(self.reply_queue_num);
-            }
+            self.unbind_queues();
             Ok(())
         }
     }
@@ -435,6 +472,23 @@ pub(crate) mod fake {
                 ));
             }
             state.verdicts.push((ticket, verdict));
+            Ok(())
+        }
+
+        fn release_queue(&mut self) -> Result<(), InlineError> {
+            // Commit path: drain queued packets (release, not verdict) and
+            // leave the installed plan untouched — the new activation owns
+            // the table now.
+            self.gate()?;
+            self.state.lock().unwrap().queued.clear();
+            Ok(())
+        }
+
+        fn remove_table(&mut self) -> Result<(), InlineError> {
+            self.gate()?;
+            let mut state = self.state.lock().unwrap();
+            state.installed_plans.clear();
+            state.removed += 1;
             Ok(())
         }
 

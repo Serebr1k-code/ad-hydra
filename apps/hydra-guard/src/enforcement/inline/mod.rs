@@ -506,6 +506,14 @@ impl InlineEngine {
         self.backend.remove_all()
     }
 
+    /// Release the queue without removing the installed selectors. Used on
+    /// the commit path of `update`: the new plan has already replaced the
+    /// owned table atomically, so the previous engine drains its outstanding
+    /// verdicts and unbinds, never deleting the table.
+    pub fn release_queue(&mut self) -> Result<(), InlineError> {
+        self.backend.release_queue()
+    }
+
     /// Probe the queue mechanism without installing anything.
     pub fn probe(&mut self) -> Result<QueueFacts, InlineError> {
         self.backend.probe()

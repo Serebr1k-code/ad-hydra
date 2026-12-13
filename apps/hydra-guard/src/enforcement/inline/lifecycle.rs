@@ -233,11 +233,26 @@ impl InlineLifecycle {
             Err(error) => tracing::warn!(%error, "initial inline lease write failed"),
         }
 
-        // Commit: tear the previous activation down and take the new one.
-        if let Err(error) = self.teardown_engine_locked(&mut state) {
-            // The new selectors are live; the old engine's failed drain is a
-            // degraded note, not a rollback of the committed state.
-            state.degraded = Some(error);
+        // Commit: the new plan is already live — `apply_plan` replaced the
+        // single owned table atomically during the install above. The
+        // previous engine therefore releases ONLY its queue: outstanding
+        // packets are drained as accepts and the sockets unbind. Removing
+        // the table here (with the old engine's `remove_all` or with a bare
+        // `remove_plan` when no previous engine exists) would delete the
+        // table this very activation just installed, leaving the queue bound
+        // with no selectors — the kernel would then queue every scoped
+        // packet into a queue nobody owns and the lease refresh would tear
+        // the half-alive activation down moments later.
+        if let Some(mut previous) = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Err(error) = previous.release_queue()
+        {
+            // The old engine's sockets close on drop, releasing any packet
+            // the drain could not reach; the new activation stays fully live
+            // and honest, so this is a logged note, not a degraded state.
+            tracing::warn!(
+                %error,
+                "previous inline queue release failed; its sockets close on drop"
+            );
         }
         *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
         state.active = true;
@@ -254,7 +269,7 @@ impl InlineLifecycle {
     fn rollback_locked(&self, state: &mut InlineState, error: InlineError) -> InlineError {
         let Some(plan) = state.active_plan.clone() else {
             // Nothing was previously active: clear any leftovers and report.
-            let _ = ruleset::remove_plan(&self.instance);
+            let _ = self.remove_table_best_effort();
             return error;
         };
         let mut engine = InlineEngine::new(
@@ -282,7 +297,7 @@ impl InlineLifecycle {
                 error
             }
             Err(restore_error) => {
-                let _ = ruleset::remove_plan(&self.instance);
+                let _ = self.remove_table_best_effort();
                 *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 state.active = false;
                 state.next_lease_refresh = None;
@@ -323,6 +338,15 @@ impl InlineLifecycle {
         }
     }
 
+    /// Best-effort removal of the owned table through a fresh backend
+    /// handle. Used where no engine exists but the table may still: the
+    /// backend's `remove_table` is unconditional, idempotent and routed
+    /// through the same contract as every other backend interaction.
+    fn remove_table_best_effort(&self) -> Result<(), InlineError> {
+        let mut cleaner = (self.backend_factory)();
+        cleaner.remove_table()
+    }
+
     /// Tear the current engine down and clear it. Idempotent and best-effort:
     /// a failure is returned (the caller decides between degraded status and a
     /// logged note) and the postcondition "no owned table" is attempted on
@@ -334,11 +358,11 @@ impl InlineLifecycle {
         let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
         let result = match engine {
             Some(mut engine) => engine.remove_all(),
-            None => ruleset::remove_plan(&self.instance),
+            None => self.remove_table_best_effort(),
         };
         if let Err(error) = &result {
             tracing::warn!(%error, "inline teardown failed; retrying remove is safe");
-            let _ = ruleset::remove_plan(&self.instance);
+            let _ = self.remove_table_best_effort();
         }
         result
     }
@@ -359,6 +383,37 @@ impl InlineLifecycle {
         let _ = self.deactivate_locked(&mut state);
     }
 
+    /// One lease-refresh step: when a refresh is due, rewrite the lease; on a
+    /// write failure deactivate. Separated from the worker loop so tests can
+    /// drive a single tick deterministically.
+    fn lease_refresh_tick(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = state
+            .next_lease_refresh
+            .is_some_and(|next| SystemTime::now() >= next);
+        if !due {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        state.refresh_count += 1;
+        let refresh = state.refresh_count;
+        let expiry = now + LEASE_TTL_SECS;
+        match self.lease.write(&self.instance, expiry, refresh) {
+            Ok(()) => {
+                state.last_lease_expiry = Some(expiry);
+                state.next_lease_refresh =
+                    Some(SystemTime::now() + Duration::from_millis(LEASE_REFRESH_MS));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "inline lease refresh failed; deactivating");
+                let _ = self.deactivate_locked(&mut state);
+            }
+        }
+    }
+
     /// Worker loop: recv, decide, submit, refresh the lease. Runs until the
     /// shutdown token fires or the activation is torn down by `update`.
     /// Errors are logged with counters, never propagated as a crash: the
@@ -376,32 +431,7 @@ impl InlineLifecycle {
                 return;
             }
             // Lease refresh phase.
-            {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let due = state
-                    .next_lease_refresh
-                    .is_some_and(|next| SystemTime::now() >= next);
-                if due {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    state.refresh_count += 1;
-                    let refresh = state.refresh_count;
-                    let expiry = now + LEASE_TTL_SECS;
-                    match self.lease.write(&self.instance, expiry, refresh) {
-                        Ok(()) => {
-                            state.last_lease_expiry = Some(expiry);
-                            state.next_lease_refresh =
-                                Some(SystemTime::now() + Duration::from_millis(LEASE_REFRESH_MS));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "inline lease refresh failed; deactivating");
-                            let _ = self.deactivate_locked(&mut state);
-                        }
-                    }
-                }
-            }
+            self.lease_refresh_tick();
             // Packet phase: recv, decide, submit.
             let wait = {
                 let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,6 +493,20 @@ impl InlineLifecycle {
             queue_max_len: self.queue_cfg.queue_len_default,
             copy_range_bytes: self.queue_cfg.copy_range_bytes.min(u16::MAX as u32),
         })
+    }
+
+    /// Whether an activation is live right now: an engine is bound and the
+    /// lifecycle may honestly claim INLINE state. `supported_inspection_modes`
+    /// advertises INLINE only on this, never on mere compile-time presence.
+    pub fn is_live(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active
+            && state.degraded.is_none()
+            && self
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     /// The explicit degraded status, if the lifecycle is currently unable to
@@ -555,6 +599,105 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+    }
+
+    /// A successful update commits the new plan and must NOT remove the
+    /// owned table afterwards: the previous engine releases only its queue,
+    /// and when no previous engine exists nothing is removed at all. The
+    /// committed activation survives facts/counters reads, a lease refresh
+    /// tick and a later refused update.
+    #[test]
+    fn committed_update_never_removes_the_owned_table() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("first activation");
+        lc.update(&[inline_scope("b")]).expect("second activation");
+
+        // Reads never remove anything.
+        assert!(lc.facts().expect("activation is live").bound);
+        assert!(lc.counters().is_some());
+
+        // A lease refresh tick keeps the activation alive.
+        lc.state.lock().unwrap().next_lease_refresh =
+            Some(SystemTime::now() - Duration::from_millis(1));
+        lc.lease_refresh_tick();
+        assert!(lc.facts().expect("refresh kept the activation").bound);
+
+        // A refused (failed) update never removes the plan either.
+        let error = lc
+            .update(&[inline_scope("a"), inline_scope("b")])
+            .expect_err("two scopes are refused");
+        assert_eq!(error.code, "too_many_inline_scopes");
+
+        let state = backend.state.lock().unwrap();
+        let last = state.installed_plans.last().expect("plan survived");
+        assert_eq!(last.scopes[0].service_id, "b", "the new plan is live");
+        assert_eq!(state.removed, 0, "the owned table was never removed");
+        drop(state);
+        assert!(lc.facts().expect("still live after refusals").bound);
+        assert_eq!(lc.activations.load(Ordering::Relaxed), 2);
+        assert_eq!(lc.failed_updates.load(Ordering::Relaxed), 1);
+        assert_eq!(lc.degraded(), None);
+    }
+
+    /// A failed verdict submission is counted exactly once and never tears
+    /// the activation down: the queue stays bound and the lifecycle claims
+    /// live facts.
+    #[test]
+    fn failed_verdict_counts_once_and_activation_stays_alive() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("activation");
+
+        backend.state.lock().unwrap().fail_verdicts = 1;
+        let verdict = {
+            let mut engine = lc.engine.lock().unwrap_or_else(|e| e.into_inner());
+            engine.as_mut().expect("activation engine").process_packet(
+                super::super::queue::QueuedPacket {
+                    ticket: 7,
+                    queue_num: 100,
+                    skb: Vec::new(),
+                    original_len: 0,
+                    gso: false,
+                },
+            )
+        };
+        assert_eq!(verdict, super::super::backend::InlineVerdict::Accept);
+
+        let snapshot = lc.counters().expect("live counters");
+        assert_eq!(snapshot["verdict_errors"], 1, "counted exactly once");
+        assert_eq!(snapshot["submitted"], 0);
+        assert!(
+            lc.facts()
+                .expect("activation survived the verdict failure")
+                .bound,
+            "a failed verdict must never deactivate the activation"
+        );
+        assert_eq!(lc.degraded(), None);
+        assert_eq!(backend.state.lock().unwrap().removed, 0);
+    }
+
+    /// An explicit empty-scope update is the only update path that removes
+    /// the owned table: the activation ends honestly with no bound queue.
+    #[test]
+    fn empty_scope_update_is_the_only_update_that_removes() {
+        let backend = FakeBackend::with_facts(facts());
+        let lease: Arc<dyn LeaseStore> = Arc::new(FakeLease::default());
+        let lc = lifecycle(&backend, lease);
+        lc.update(&[inline_scope("a")]).expect("activation");
+
+        let result = lc.update(&[]).expect("empty update deactivates");
+        assert!(!result.bound);
+        assert!(lc.facts().is_none());
+        assert_eq!(lc.counters(), None);
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.removed, 1, "the owned table was removed exactly once");
+        assert!(state.installed_plans.is_empty());
+        drop(state);
+        assert_eq!(lc.activations.load(Ordering::Relaxed), 1);
+        assert_eq!(lc.degraded(), None);
     }
 
     /// Validation and lease refusals happen before any teardown: the previous
