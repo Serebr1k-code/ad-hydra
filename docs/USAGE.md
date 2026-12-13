@@ -142,22 +142,34 @@ enabled service shows a **Retry snapshot** button to try again.
 
 ### Traffic
 
-Live streams captured from your services. The left list shows one card per
-stream (client address, destination, transport, service, start time), with
-**Contains flag** and **Blocked** badges where applicable. Use the
-**Service** selector, **Show blocked** and **Favourites only** checkboxes and
-the "Find address or stream…" box to narrow the list. Select a stream to read
-the conversation in the right pane — as a **Decoded conversation** or a
-**Stream · terminal** view, filtered to **Both directions**,
-**Client → server** or **Server → client**. Above the workspace you can
-**Expand traffic** for a full-screen view, **Search all traffic** across
-everything retained (text, regex or hex), **Copy link** to the selected
-stream, and select up to 50 streams with the checkboxes to
-**Create filter from N streams**, which opens the filter editor pre-filled.
+Select a TCP stream or UDP conversation on the left. Read the exchange on
+the right: **red** is sent by the client, **blue** is received from the
+server, and **amber** marks flags. Use the direction selector to isolate
+one side. Switch between decoded messages, the terminal transcript and
+the retained bytes (hex, UTF-8 or ASCII). A preview can be shorter than
+the saved bytes; check the capture status if part of the exchange is missing.
 
-Extra filters (**More filters**) let you search by source/destination IP,
-time range, parsed field, matched rule, transport, direction, flag finding,
-and packet size bounds.
+- **Pause live** freezes the display while capture continues. You can still
+  page through older streams and messages or run a search. **Resume live**
+  returns the list to the newest streams. In a conversation, use **First**,
+  **Older**, **Newer** and **Latest** to move through retained messages.
+  With a stream card focused, Ctrl+↑/↓ moves between cards, Ctrl+Home/End
+  jumps to the first/last visible card, and Enter opens it.
+- **Search all traffic** searches retained records, including streams outside
+  the current list. Choose case-insensitive text, a case-sensitive regex or
+  hex byte pairs such as `48 54 54 50`. **Find in stream** limits the search
+  to the open conversation. Each record is searched separately.
+- Select a message result to see it with surrounding exchanges. The results
+  stay beside the conversation. **Continue search** or **More results**
+  checks the next range, even if the current range has no hits. **Previous**
+  revisits the preceding range.
+- Use **More filters** for source or destination IP, UTC time range, parsed
+  field, rule, transport, direction, flag finding or packet size. Both size
+  bounds apply to one packet's payload. **Clear filters** resets these fields.
+- **Copy link** shares the selected stream with another signed-in operator.
+  The link works while the stream is retained. **Expand traffic** fills the
+  screen. Select up to 50 streams using the checkboxes to **Create filter
+  from N streams**.
 
 Farm page
 : titled **Exploit farm**. Work top to bottom:
