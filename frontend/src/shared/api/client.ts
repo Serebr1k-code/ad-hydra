@@ -1,5 +1,6 @@
 import { apiBaseUrl } from '@/shared/config/env'
 import { path as operationPath } from '@/generated/operations'
+import { apiErrorText, parseErrorBody } from './errors'
 import { EventFrames, isEventFrame } from './sse'
 let token = '', expires = 0
 let refreshing: Promise<void> | undefined
@@ -7,7 +8,7 @@ const sessions = typeof window === 'undefined' ? undefined : new BroadcastChanne
 const changed = () => window.dispatchEvent(new Event('hydra-session-changed'))
 if (sessions) sessions.onmessage = () => { clear(); changed() }
 export class ApiError extends Error {
-  constructor(message: string, public status: number, public requestId?: string) { super(message) }
+  constructor(message: string, public status: number, public code?: string, public requestId?: string) { super(message) }
 }
 export function clear(): void { token = ''; expires = 0 }
 /** Access token for in-band WebSocket auth. Never put this value in a URL. */
@@ -22,16 +23,11 @@ const operation = (id: Parameters<typeof operationPath>[0], values: Record<strin
 const csrf = () => document.cookie.split(';').map(x => x.trim()).find(x => x.startsWith('hydra_csrf='))?.slice(11) || ''
 async function error(response: Response): Promise<never> {
   const body: unknown = await response.json().catch(() => undefined)
-  let message = `Request failed (${response.status})`, requestId = response.headers.get('x-request-id') || undefined
-  if (body && typeof body === 'object') {
-    if ('request_id' in body && typeof body.request_id === 'string') requestId = body.request_id
-    if ('error' in body && typeof body.error === 'string') message = body.error
-    if ('error' in body && body.error && typeof body.error === 'object' && 'message' in body.error && typeof body.error.message === 'string') message = body.error.message
-  }
-  throw new ApiError(message, response.status, requestId)
+  const parsed = parseErrorBody(body, response.status, response.headers.get('x-request-id') || undefined)
+  throw new ApiError(parsed.message, response.status, parsed.code, parsed.requestId)
 }
 export function errorMessage(value: unknown): string {
-  if (value instanceof ApiError) return value.message + (value.requestId ? ` · Reference: ${value.requestId}` : '')
+  if (value instanceof ApiError) return apiErrorText(value)
   return value instanceof Error ? value.message : 'Request failed'
 }
 export async function login(username: string, password: string): Promise<void> {

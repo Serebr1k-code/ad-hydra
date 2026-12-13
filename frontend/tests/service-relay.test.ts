@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  RELAY_NOTICE,
   RELAY_SUBSTITUTION_OPTIONS,
   relayDraft,
   relayPayload,
@@ -22,6 +23,15 @@ describe('traffic handling draft', () => {
 
   test('a new relay draft defaults to responses-only substitution', () => {
     expect(relayDraft().substitute).toBe('responses')
+  })
+
+  test('the form hint keeps the real service on its port', () => {
+    // The service port is redirected by a Guard firewall rule; the service
+    // itself must not be asked to give up its port.
+    expect(RELAY_NOTICE).toContain('firewall rule')
+    expect(RELAY_NOTICE).toContain('keep listening')
+    expect(RELAY_NOTICE).not.toContain('must not listen')
+    expect(RELAY_NOTICE).not.toContain('give up')
   })
 })
 

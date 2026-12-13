@@ -31,10 +31,10 @@ function prettyJson(text:string|undefined,contentType:string):string|undefined{
  return output
 }
 
-export function isHttpMessage(message:Pick<Message,'fields'>):boolean{return Boolean(stringField(message,'http.method'))||/^[1-5][0-9]{2}$/.test(String(record(message.fields['http.status_code']).value??''))}
+export function isHttpMessage(message:Pick<Message,'fields'>):boolean{return Boolean(stringField(message,'http.method'))||/^[1-5][0-9]{2}$/.test(String(record(message.fields['http.status_code']).value??record(message.fields['http.status']).value??''))}
 export function httpMessage(message:Pick<Message,'fields'|'truncated'>){
  if(!isHttpMessage(message))return undefined
- const method=stringField(message,'http.method'),target=stringField(message,'http.path')??'',status=String(record(message.fields['http.status_code']).value??''),reason=stringField(message,'http.reason')??'',version=stringField(message,'http.version')
+ const method=stringField(message,'http.method'),target=stringField(message,'http.path')??'',status=String(record(message.fields['http.status_code']).value??record(message.fields['http.status']).value??''),reason=stringField(message,'http.reason')??'',version=stringField(message,'http.version')
  const headers=headerRows(message.fields['http.headers']),trailers=headerRows(message.fields['http.trailers']),query:{items:HttpPair[];truncated:boolean}={items:[],truncated:false}
  if(method&&target){try{const url=new URL(target,'http://hydra.invalid');for(const [name,value]of url.searchParams){if(query.items.length===128){query.truncated=true;break}query.items.push({name,value})}}catch{/* Keep the original target visible even if it is not a URL. */}}
  const body=stringField(message,'http.body_text'),contentType=stringField(message,'http.content_type')??headers.items.find(h=>h.name.toLowerCase()==='content-type')?.value.trim()??''

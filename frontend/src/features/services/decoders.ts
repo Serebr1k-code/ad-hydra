@@ -3,9 +3,12 @@
  *
  * Guard supports exactly the six ids below; the three framing decoders carry
  * parameters in the additive `framing` service field (DECISIONS064), sent only
- * for those ids. The generated contract types do not include `framing` yet, so
- * the wire shapes below are local; switch to generated types when they land.
+ * for those ids. The generated contract type for that field is deliberately
+ * loose (`Record<string, unknown>`), so the precise shape below is checked
+ * against it at compile time; the payload bytes stay identical.
  */
+
+import type { ServiceInput } from '@/generated/contracts'
 
 export type DecoderId = 'raw' | 'utf8' | 'http' | 'delimiter' | 'fixed_size' | 'length_prefix'
 
@@ -15,6 +18,13 @@ export type FramingInput =
   | { kind: 'length_prefix'; offset: number; width: number; little_endian: boolean; includes_header: boolean }
 
 export type FramingProfileInput = { framing: FramingInput; max_frame: number }
+
+/** The generated contract's optional `framing` service field. */
+export type ServiceFramingField = NonNullable<ServiceInput['framing']>
+
+/** Compile-time guarantee the local wire shape still fits the contract. */
+type FramingFitsContract = FramingProfileInput extends ServiceFramingField ? true : ['framing shape drifted from contracts.d.ts']
+const framingFitsContract: FramingFitsContract = true
 
 export interface DecoderOption {
   value: DecoderId

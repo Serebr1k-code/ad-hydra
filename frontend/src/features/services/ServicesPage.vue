@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { ListResponse, RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
-import { guardStatusLabel, parseGuardCapability, type GuardCapability } from '@/shared/guard'
+import { guardStatusLabel, parseGuardCapability, RELAY_HINT, relayListenerLines, type GuardCapability } from '@/shared/guard'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import DataTable from '@/components/DataTable.vue'
@@ -33,6 +33,8 @@ const guardCountersLine=computed(()=>{
   if (!counters) return ''
   return `INLINE packets: ${counters.dropped} dropped · ${counters.accepts} accepted · checker fail-open ${counters.checker_fail_allow} · fail-closed ${counters.checker_fail_deny} · kernel overflow ${counters.queue_overflow}`
 })
+// Relay listener state as reported by Guard; names come from the loaded services.
+const relayLines=computed(()=>relayListenerLines(guardStatus.value?.relay,id=>data.value?.items.find(item=>item.id===id)?.name||undefined))
 async function loadGuardStatus(){
   try {
     // Distinguish "not published" (older Core) from a live report: both leave the form on OBSERVE
@@ -176,6 +178,10 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
     <p v-if="notice" role="status" class="text-sm text-muted-foreground">{{ notice }}</p>
     <p v-if="guardStatusText" class="text-sm text-muted-foreground" data-services-guard-status>{{ guardStatusText }}</p>
     <p v-if="guardCountersLine" class="text-sm text-muted-foreground" data-services-guard-counters>{{ guardCountersLine }}</p>
+    <p v-if="relayLines.length" class="text-sm text-muted-foreground" data-services-guard-relay>
+      <span v-for="line in relayLines" :key="line" class="block">{{ line }}</span>
+      <span class="block">{{ RELAY_HINT }}</span>
+    </p>
     <p v-if="busy" role="status">Loading services…</p>
     <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services configured. Add a service to observe it in place.</p>
     <DataTable v-if="data?.items.length" :columns="columns" :rows="data.items">

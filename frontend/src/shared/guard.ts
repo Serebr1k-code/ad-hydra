@@ -11,6 +11,9 @@
  * row, so this module never invents one current mode for the whole Guard.
  */
 
+import type { RelayListenerView } from '@/generated/contracts'
+import { errorHint } from '@/shared/api/errors'
+
 export const INSPECTION_MODES = ['observe', 'inline', 'shadow', 'fast', 'strict_response'] as const
 
 export type InspectionMode = (typeof INSPECTION_MODES)[number]
@@ -28,7 +31,21 @@ export interface GuardCapability {
   reason?: string
   /** Cumulative INLINE packet-decision counters, when Guard reported them. */
   inline_counters?: InlineGuardCounters
+  /** Measured relay listener state per service, when Guard reported it. */
+  relay?: RelayListener[]
 }
+
+/** One relay listener exactly as the generated contract types it. */
+export type RelayListener = RelayListenerView
+
+/** True only for a real boolean; absent reports are not invented. */
+function optionalBool(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined
+}
+
+/** One operator-facing line: a firewall rule redirects the service port to Guard's relay. */
+export const RELAY_HINT =
+  'Relay works through a firewall rule: the service port is redirected to a Guard relay listener that forwards traffic to the configured destination.'
 
 /** The five operator-facing INLINE counters; absent fields are omitted, never zero-filled. */
 export interface InlineGuardCounters {
@@ -76,6 +93,54 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+/**
+ * Narrow the relay listener list. Malformed rows are dropped, never guessed
+ * into `running`: a listener is only `running` or `failed` when Guard said so.
+ */
+function relayListeners(value: unknown): RelayListener[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const rows: RelayListener[] = []
+  for (const item of value) {
+    const row = record(item)
+    const serviceId = typeof row.service_id === 'string' ? row.service_id : ''
+    const port = optionalCount(row.port)
+    const state = row.state === 'running' || row.state === 'failed' ? row.state : undefined
+    const errorCode = typeof row.error_code === 'string' ? row.error_code : ''
+    if (!serviceId || port === undefined || !state) continue
+    // Additive (DECISIONS066): redirect state; older Core omits it, which is
+    // honestly "not reported" and reads as not installed / no redirect port.
+    const redirectInstalled = optionalBool(row.redirect_installed) ?? false
+    const redirectPort = optionalCount(row.redirect_port) ?? 0
+    rows.push({
+      service_id: serviceId,
+      port,
+      state,
+      error_code: errorCode,
+      redirect_installed: redirectInstalled,
+      redirect_port: redirectPort,
+    })
+  }
+  return rows
+}
+
+/** Readable per-listener lines, e.g. "Relay — service X, port N: Running". */
+export function relayListenerLines(
+  relay: RelayListener[] | undefined,
+  serviceName: (id: string) => string | undefined,
+): string[] {
+  return (relay ?? []).map(row => {
+    const name = serviceName(row.service_id) || row.service_id
+    // The redirect port is where Guard actually listens; the service port is
+    // redirected there by the firewall rule (DECISIONS066).
+    const redirect =
+      row.redirect_port && row.redirect_port > 0 ? ` (redirect ${row.redirect_port})` : ''
+    if (row.state === 'running') return `Relay — service ${name}, port ${row.port}${redirect}: Running`
+    if (!row.error_code) return `Relay — service ${name}, port ${row.port}${redirect}: Failed.`
+    const sentence = errorHint(row.error_code) ?? 'the relay listener reported a failure.'
+    return `Relay — service ${name}, port ${row.port}${redirect}: Failed: ${sentence} (${row.error_code})`
+  })
 }
 
 export function isInspectionMode(value: unknown): value is InspectionMode {
@@ -145,6 +210,7 @@ export function parseGuardCapability(value: unknown): GuardCapability | undefine
         ? source.reason
         : undefined,
     inline_counters: inlineCounters(source.inline_counters),
+    relay: relayListeners(source.relay),
   }
 }
 

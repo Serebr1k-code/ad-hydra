@@ -8,9 +8,11 @@ import { Button } from '@/components/ui/button'
 import { Alert,AlertDescription } from '@/components/ui/alert'
 import { Select,SelectContent,SelectItem,SelectTrigger,SelectValue } from '@/components/ui/select'
 import HttpMessage from './HttpMessage.vue'
+import FrameMessage from './FrameMessage.vue'
 import CaptureBytes from './CaptureBytes.vue'
 import {captureBytesProps,captureCounters,captureView} from './capture'
 import {isHttpMessage} from './http'
+import {isFramedMessage} from './frameView'
 import {terminalMessages} from './terminal'
 const TerminalStream=defineAsyncComponent(()=>import('./TerminalStream.vue'))
 import { eventMessage,mergeMessages,type TrafficEvent } from './live'
@@ -157,6 +159,7 @@ onUnmounted(()=>{disposed=true;request++})
      <div v-if="guardPacketEnforced(message)" data-packet-enforcement-banner role="note" class="mb-1 rounded-sm border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-400">{{PACKET_ENFORCEMENT_BANNER}}</div>
      <div class="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground"><span :class="message.direction===1?'text-red-300':message.direction===2?'text-blue-300':''">{{direction(message.direction)}}</span><span>{{timestamp(message.occurred_ms)}}</span><span>{{message.message_type||message.protocol_id}}</span><span v-if="message.truncated">Truncated</span><span v-if="capture(message).showBytes" data-capture-state>{{capture(message).stateLabel}}</span><span v-if="capture(message).showBytes&&capture(message).bytesLabel">· {{capture(message).bytesLabel}}</span><span v-if="capture(message).showBytes">· Body: {{capture(message).bodyState}}</span><span v-if="provenance(message).source !== 'Source: not reported' || provenance(message).coverage !== 'Unknown'" data-capture-provenance class="flex flex-wrap items-center gap-1" :title="provenance(message).detail"><span>{{provenance(message).source}}</span><span aria-hidden="true">·</span><span>{{provenance(message).coverage}}</span><span v-if="provenance(message).coverage !== 'Complete for scope' && provenance(message).coverage !== 'Unknown'" class="text-amber-400">· not a full-payload verdict source</span></span><template v-if="inspection(message)"><span v-for="hitRecord in inspection(message)!.hits" :key="hitRecord.rule_id" data-inspection-hit class="rounded-sm px-1 font-medium" :class="hitRecord.outcome==='hit'?'bg-amber-500/25 text-amber-300':'bg-muted text-muted-foreground'" :title="hitRecord.reason||hitRecord.action">{{inspectionBadge(hitRecord)}}</span><span v-if="inspection(message)!.hitsTruncated" class="text-amber-400">· more inspection records were dropped</span></template></div>
      <HttpMessage v-if="isHttpMessage(message)" :message="message" @bytes="mode='decoded'" />
+     <FrameMessage v-else-if="isFramedMessage(message)" :message="message" />
      <pre v-else class="!max-h-none !rounded-none !border-0 !bg-transparent !p-0 font-mono !text-[13px] !leading-6"><template v-for="(part,index) in messageSegments(message)" :key="index"><mark v-if="part.flag" class="rounded-sm bg-amber-500/25 px-0.5 text-inherit">{{part.text}}</mark><template v-else>{{part.text}}</template></template></pre>
      <div v-if="!isHttpMessage(message)&&capture(message).hasCapture" class="mt-2 space-y-1 rounded-sm border p-2">
       <div class="flex flex-wrap items-center gap-2 text-xs"><span class="font-medium">Raw message bytes</span><span class="text-muted-foreground">Parsed fields above are supplemental.</span><Button size="sm" variant="outline" :aria-expanded="openCapture[message.message_id]===true" :disabled="!capture(message).showBytes" @click="toggleCapture(message.message_id)">{{openCapture[message.message_id]?'Hide bytes':'Show bytes'}}</Button></div>

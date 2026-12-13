@@ -1,5 +1,111 @@
 import { describe, expect, it } from 'bun:test'
-import { parseGuardCapability } from './guard'
+import { parseGuardCapability, RELAY_HINT, relayListenerLines } from './guard'
+
+describe('parseGuardCapability relay listeners', () => {
+  it('narrows running and failed listeners from the GuardView relay list', () => {
+    const status = parseGuardCapability({
+      installed: true,
+      connected: true,
+      relay: [
+        { service_id: 'svc-1', port: 40000, state: 'running', error_code: '', redirect_installed: false, redirect_port: 0 },
+        { service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'relay_bind_failed', redirect_installed: false, redirect_port: 0 },
+        { service_id: '', port: 40002, state: 'running', error_code: '' },
+        { service_id: 'svc-3', port: -1, state: 'running', error_code: '' },
+        { service_id: 'svc-4', port: 40004, state: 'crashed', error_code: 'x' },
+        'nope',
+      ],
+    })
+    expect(status?.relay).toEqual([
+      { service_id: 'svc-1', port: 40000, state: 'running', error_code: '', redirect_installed: false, redirect_port: 0 },
+      { service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'relay_bind_failed', redirect_installed: false, redirect_port: 0 },
+    ])
+  })
+
+  it('keeps the additive redirect state when Core reports it', () => {
+    const status = parseGuardCapability({
+      installed: true,
+      connected: true,
+      relay: [
+        { service_id: 'svc-1', port: 40000, state: 'running', error_code: '', redirect_installed: true, redirect_port: 21443 },
+        { service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'relay_bind_failed', redirect_installed: false, redirect_port: 0 },
+      ],
+    })
+    expect(status?.relay?.[0]).toEqual({
+      service_id: 'svc-1',
+      port: 40000,
+      state: 'running',
+      error_code: '',
+      redirect_installed: true,
+      redirect_port: 21443,
+    })
+    expect(status?.relay?.[1]).toEqual({
+      service_id: 'svc-2',
+      port: 40001,
+      state: 'failed',
+      error_code: 'relay_bind_failed',
+      redirect_installed: false,
+      redirect_port: 0,
+    })
+  })
+
+  it('leaves relay undefined when the response has no relay list', () => {
+    expect(parseGuardCapability({ installed: true, connected: true })?.relay).toBeUndefined()
+    expect(parseGuardCapability({ installed: true, connected: true, relay: 'nope' })?.relay).toBeUndefined()
+  })
+})
+
+describe('relayListenerLines', () => {
+  const names = (id: string) => (id === 'svc-1' ? 'Web' : undefined)
+
+  it('shows running listeners plainly', () => {
+    expect(
+      relayListenerLines([{ service_id: 'svc-1', port: 40000, state: 'running', error_code: '', redirect_installed: false, redirect_port: 0 }], names),
+    ).toEqual(['Relay — service Web, port 40000: Running'])
+  })
+
+  it('shows the redirect port when Guard reports one', () => {
+    expect(
+      relayListenerLines(
+        [
+          { service_id: 'svc-1', port: 40000, state: 'running', error_code: '', redirect_installed: true, redirect_port: 21443 },
+          { service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'relay_bind_failed', redirect_installed: false, redirect_port: 0 },
+        ],
+        names,
+      ),
+    ).toEqual([
+      'Relay — service Web, port 40000 (redirect 21443): Running',
+      'Relay — service svc-2, port 40001: Failed: Guard could not open the relay listener port on this host. (relay_bind_failed)',
+    ])
+  })
+
+  it('shows failed listeners with a plain sentence and the code', () => {
+    expect(
+      relayListenerLines([{ service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'relay_bind_failed', redirect_installed: false, redirect_port: 0 }], names),
+    ).toEqual([
+      'Relay — service svc-2, port 40001: Failed: Guard could not open the relay listener port on this host. (relay_bind_failed)',
+    ])
+  })
+
+  it('an unknown or missing failure code still yields a readable line', () => {
+    expect(
+      relayListenerLines(
+        [
+          { service_id: 'svc-2', port: 40001, state: 'failed', error_code: 'brand_new_code', redirect_installed: false, redirect_port: 0 },
+          { service_id: 'svc-3', port: 40003, state: 'failed', error_code: '', redirect_installed: false, redirect_port: 0 },
+        ],
+        names,
+      ),
+    ).toEqual([
+      'Relay — service svc-2, port 40001: Failed: the relay listener reported a failure. (brand_new_code)',
+      'Relay — service svc-3, port 40003: Failed.',
+    ])
+  })
+
+  it('the hint explains the firewall redirect in one line', () => {
+    expect(RELAY_HINT).toContain('firewall rule')
+    expect(RELAY_HINT).toContain('redirect')
+  })
+})
 
 describe('parseGuardCapability inline counters', () => {
   it('narrows the inline counter message when present', () => {

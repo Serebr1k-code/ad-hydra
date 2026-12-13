@@ -84,6 +84,14 @@ export function streamText(message: Pick<Message,'fields'>): string {
   if(headers){lines.push(`${key}:`,...headers);continue}
   if(truncated)continue
   const value=record(field).value
+  // Framed payloads are byte arrays: summarize them instead of dumping JSON.
+  if(key==='frame.bytes'&&Array.isArray(value)){
+   const total=value.reduce((sum,item)=>sum+(Array.isArray(record(item).value)?(record(item).value as unknown[]).length:0),0)
+   const line=`frame.bytes: ${value.length} ${value.length===1?'frame':'frames'} (${total} bytes)`
+   lines.push(line.slice(0,Math.max(0,8192-length)));length+=line.length+1
+   if(length>8192){lines.push('[preview truncated]');truncated=true}
+   continue
+  }
   const line=`${key}: ${typeof value==='string'?value:JSON.stringify(value)??''}`
   lines.push(line.slice(0,Math.max(0,8192-length)));length+=line.length+1
   if(length>8192){lines.push('[preview truncated]');truncated=true}

@@ -14,6 +14,12 @@ test('response view exposes status, trailers and missing or truncated text hones
  expect(view.title).toBe('404 Not Found');expect(view.body).toBeUndefined();expect(view.bodyLength).toBe('9007199254740993');expect(view.truncated).toBe(true);expect(view.trailers.items[0]!.name).toBe('Checksum')
  expect(httpMessage(messageRows({items:[{fields:{'utf8.text':str('hello')}}],next_cursor:null})[0]!)).toBeUndefined()
 })
+test('Guard status field http.status (uint) is read like the legacy status_code field',()=>{
+ const message=messageRows({items:[{message_id:'s2',direction:2,fields:{'http.status':{type:'uint',value:'200'},'http.version':str('HTTP/1.1'),'http.body_length':{type:'uint',value:'512'}}}],next_cursor:null})[0]!
+ expect(isHttpMessage(message)).toBe(true)
+ const view=httpMessage(message)!
+ expect(view.title).toBe('200');expect(view.status).toBe('200');expect(view.version).toBe('HTTP/1.1');expect(view.bodyLength).toBe('512')
+})
 test('pretty JSON and query/header previews are bounded',()=>{
  const fields={'http.method':str('GET'),'http.path':str('/?'+Array.from({length:200},(_,i)=>'a='+i).join('&')),'http.headers':headers(Array.from({length:200},()=>['X',' value'])),'http.body_text':str('['.repeat(100)+'0'+']'.repeat(100))}
  const view=httpMessage(messageRows({items:[{fields}],next_cursor:null})[0]!)!

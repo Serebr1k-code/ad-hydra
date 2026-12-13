@@ -23,7 +23,7 @@ import {
 import { RELAY_NOTICE, RELAY_SUBSTITUTION_OPTIONS, relayDraft, relayPayload, validateRelay, type RelayInput } from './relay'
 import { serviceErrorText, serviceRequest } from './serviceApi'
 
-/** Local wire fields until the generated contract types gain `framing`/`relay`. */
+/** Wire fields narrowed to the typed shapes checked against the generated contract (see decoders.ts / relay.ts). */
 type ServiceSaveInput = ServiceInput & { name?: string; framing?: FramingProfileInput; relay?: RelayInput }
 const props = defineProps<{ service?: Omit<ServiceInput, 'expected_revision'> & { id: string;name?:string; framing?: FramingProfileInput; relay?: RelayInput }; revision: number;guardStatus?:GuardCapability }>()
 const emit = defineEmits<{ saved: []; busy: [value: boolean] }>()

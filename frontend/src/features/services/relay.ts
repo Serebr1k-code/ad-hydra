@@ -4,9 +4,12 @@
  * substitution. The Core contract is an optional `relay` object on the service
  * body (`docs/superpowers/specs/2026-12-13-relay-with-fake-flags-design.md`).
  *
- * The generated contract types do not include `relay` yet, so the wire shape
- * below is local; switch to generated types when they land.
+ * The generated contract type for that field is deliberately loose
+ * (`Record<string, unknown>`), so the precise shape below is checked against it
+ * at compile time; the payload bytes stay identical.
  */
+
+import type { ServiceInput } from '@/generated/contracts'
 
 export type RelayMode = 'capture' | 'relay'
 
@@ -14,6 +17,13 @@ export type RelayMode = 'capture' | 'relay'
 export type FlagSubstitution = 'none' | 'responses' | 'both'
 
 export type RelayInput = { host: string; port: number; substitute: FlagSubstitution }
+
+/** The generated contract's optional `relay` service field. */
+export type ServiceRelayField = NonNullable<ServiceInput['relay']>
+
+/** Compile-time guarantee the local wire shape still fits the contract. */
+type RelayFitsContract = RelayInput extends ServiceRelayField ? true : ['relay shape drifted from contracts.d.ts']
+const relayFitsContract: RelayFitsContract = true
 
 export interface RelayDraft {
   mode: RelayMode
@@ -29,7 +39,7 @@ export const RELAY_SUBSTITUTION_OPTIONS: { value: FlagSubstitution; label: strin
 ]
 
 export const RELAY_NOTICE =
-  'The real service must not listen on the relayed port any more; it now runs at the destination.'
+  'Relay works through a firewall rule: Guard redirects traffic arriving for the service port to its own relay listener, so the service can keep listening on its port as it is.'
 
 /** Load an existing service's relay state, defaulting to capture in place. */
 export function relayDraft(relay?: { host?: string; port?: number; substitute?: string } | null): RelayDraft {
