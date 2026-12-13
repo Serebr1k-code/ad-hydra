@@ -42,8 +42,11 @@ class PythonSubmitter(unittest.TestCase):
             operations.write_text(json.dumps({
                 'auto_submit_captured': False,
                 'host_runtime': {'uv': uv, 'work_dir': str(root / 'runtime')},
-                # The API-selected pattern must replace this operator fallback for Farm.
-                'flag_pattern': 'OPERATOR_ONLY_[A-Z]+',
+                # One flag pattern for all of Hydra: the system setting decides what
+                # Farm collects and what is submitted. The submitter configuration
+                # may still carry a pattern for compatibility, but it never
+                # overrides this one while a system pattern is configured.
+                'flag_pattern': 'TESTFLAG_[A-Z]+',
             }))
             operations.chmod(0o600)
             base = [str(BIN / 'hydra-core'), '--database', str(root / 'db'),
