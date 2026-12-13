@@ -242,8 +242,15 @@ function onFrame(frame:ServerFrame){
    const message=frame.message||'Live traffic request failed.'
    const request=frame.request_id?` (request ${frame.request_id})`:''
    if(frame.code==='flow_unavailable'){clearSelectionTimer();selectionError.value=`Stream details are unavailable; the result may have expired or the live connection may be recovering${request}.`;wsSelectionStatus.value='unavailable';liveNotice.value=selectionError.value;break}
-   if(searchLoading.value&&(frame.code?.startsWith('search')||frame.code==='invalid_query'||frame.code==='client_timeout')){lookup.fail(message+(frame.code?` (${frame.code})`:''));break}
-   if(loading.value){loading.value=false;liveNotice.value=message;break}
+   if(frame.requestKind==='search_page'||frame.code?.startsWith('search')){
+    if(searchLoading.value)lookup.fail(message+(frame.code?` (${frame.code})`:''))
+    break
+   }
+   if(frame.requestKind==='snapshot'||frame.requestKind==='flows_page'||(!frame.requestKind&&loading.value)){
+    loading.value=false
+    liveNotice.value=message
+    break
+   }
    if(selected.value||pendingSelect.value){clearSelectionTimer();selectionError.value=message;wsSelectionStatus.value='unavailable';liveNotice.value=message;break}
    liveNotice.value=message
    break

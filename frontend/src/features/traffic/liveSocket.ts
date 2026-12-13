@@ -113,7 +113,8 @@ export interface MessageUpdateFrame { type: 'message_update'; generation?: numbe
 export interface CountersFrame { type: 'counters'; generation?: number; flows_open?: number; flows_seen?: number; messages_seen?: number; bytes_c2s?: number; bytes_s2c?: number; sockets?: number; at_ms?: number }
 export interface SearchPageFrame extends SearchPage { type: 'search_page'; generation?: number }
 export interface LossFrame { type: 'loss'; generation?: number; dropped?: number; reason?: string }
-export interface ErrorFrame { type: 'error'; request_id?: string; code?: string; message?: string; retryable?: boolean }
+type RequestKind = 'snapshot' | 'flows_page' | 'selected' | 'messages_page' | 'search_page'
+export interface ErrorFrame { type: 'error'; request_id?: string; requestKind?: RequestKind; code?: string; message?: string; retryable?: boolean }
 export interface ReauthRequiredFrame { type: 'reauth_required'; reason?: string }
 /** Core's selection acknowledgement: actual flow metadata for the requested flow. */
 export interface SelectedFrame { type: 'selected'; request_id?: string; generation?: number; flow_id?: string; flow?: Record<string, unknown> }
@@ -164,7 +165,7 @@ export function errorCodeText(code: string | undefined, retryable?: boolean): st
   switch (code) {
     case 'search_busy': return 'The search engine is busy with another search; it was retried automatically and is still busy.'
     case 'search_timeout': return 'The search took too long and was stopped; retry it.'
-    case 'client_timeout': return 'The request did not answer in time; it was timed out client-side. Retrying.'
+    case 'client_timeout': return 'The request timed out. Please retry.'
     case 'invalid_query': return 'The search query was rejected as invalid; shorten it or use a simpler pattern.'
     case 'search_failed': return 'The search failed; retry it.'
     case 'audit_unavailable': return 'The result could not be recorded in the audit log, so it is withheld; retry shortly.'
@@ -309,7 +310,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   let authDeadline: ReturnType<typeof setTimeout> | undefined
   let healthTimer: ReturnType<typeof setTimeout> | undefined
   let healthAttempts = 0
-  const latest = new Map<string, string>()
+  const latest = new Map<RequestKind, string>()
   /** Request ids whose client-side timeout already fired; late answers are dropped. */
   const expired = new Set<string>()
   /** One bounded waiter per request kind; superseding a request clears its waiter. */
@@ -343,8 +344,13 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     if (expired.size > 256) expired.delete(expired.values().next().value!)
   }
 
-  function armRequestTimeout(kind: string, requestId: string, ms: number): void {
-    for (const [id, active] of timerKinds) if (active === kind) expire(id)
+  function track(kind: RequestKind, id: string) {
+    const previous = latest.get(kind)
+    if (previous && previous !== id) expire(previous)
+    latest.set(kind, id)
+  }
+
+  function armRequestTimeout(kind: RequestKind, requestId: string, ms: number): void {
     clearRequestTimer(kind)
     requestTimers.set(
       kind,
@@ -357,9 +363,10 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
         expire(requestId)
         opts.onFrame({
           type: 'error',
+          requestKind: kind,
           request_id: requestId,
           code: 'client_timeout',
-          message: 'The request did not answer in time; it was timed out client-side. Retrying.',
+          message: errorCodeText('client_timeout'),
           retryable: true,
         })
       }, ms),
@@ -375,7 +382,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   /** One search request on the wire: fresh request id, armed client timeout. */
   function sendSearchRequest(value: SearchQuery): string {
     const request_id = newRequestId()
-    latest.set('search_page', request_id)
+    track('search_page', request_id)
     armRequestTimeout('search_page', request_id, SEARCH_TIMEOUT_MS)
     send({ type: 'search', request_id, ...value })
     return request_id
@@ -393,7 +400,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
 
   function sendSubscribe(): void {
     const request_id = newRequestId()
-    latest.set('snapshot', request_id)
+    track('snapshot', request_id)
     subscribed = true
     needsSubscribe = false
     send({ type: 'subscribe', request_id, query })
@@ -401,7 +408,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
 
   function sendSelectFrame(flowId: string | null): void {
     const request_id = newRequestId()
-    latest.set('selected', request_id)
+    track('selected', request_id)
     selectionGeneration = -1
     send({ type: 'select', request_id, flow_id: flowId })
   }
@@ -410,7 +417,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     if (!pendingMessages) return false
     const pending = pendingMessages
     pendingMessages = null
-    latest.set('messages_page', pending.requestId)
+    track('messages_page', pending.requestId)
     armRequestTimeout('messages_page', pending.requestId, MESSAGES_TIMEOUT_MS)
     send({ type: 'messages', request_id: pending.requestId, flow_id: pending.flowId, after: pending.after ?? null, limit: pending.limit, ...pending.options })
     return true
@@ -420,7 +427,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
   function resendMessages(): void {
     if (!lastMessages) return
     const request_id = newRequestId()
-    latest.set('messages_page', request_id)
+    track('messages_page', request_id)
     armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
     send({ type: 'messages', request_id, flow_id: lastMessages.flowId, after: lastMessages.after ?? null, limit: lastMessages.limit, ...lastMessages.options })
   }
@@ -560,10 +567,14 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
     }
     if (frame.type === 'error' && frame.request_id) {
       // A server-side answer (including an error) completes the request.
+      for (const [kind, id] of latest) {
+        if (id === frame.request_id) frame.requestKind = kind
+      }
       clearRequestTimerFor(frame.request_id)
-    }    if (frame.type === 'loss' && !paused) {
+    }
+    if (frame.type === 'loss' && !paused) {
       const request_id = newRequestId()
-      latest.set('snapshot', request_id)
+      track('snapshot', request_id)
       send({ type: 'resync', request_id, reason: frame.reason ?? 'loss' })
     }
     opts.onFrame(frame)
@@ -623,10 +634,12 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
 
   return {
     subscribe(next) { if (next) query = { ...next }; if (ready && !paused) sendSubscribe(); else needsSubscribe = true },
-    page(after, limit = 100) { const request_id = newRequestId(); latest.set('flows_page', request_id); send({ type: 'page', request_id, after, limit }) },
+    page(after, limit = 100) { const request_id = newRequestId(); track('flows_page', request_id); send({ type: 'page', request_id, after, limit }) },
     select(flowId) {
       selected = flowId ? { id: flowId } : null
       if (lastMessages?.flowId !== flowId) {
+        const old = latest.get('messages_page')
+        if (old) expire(old)
         lastMessages = null
         pendingMessages = null
         clearRequestTimer('messages_page')
@@ -641,7 +654,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       sendSelectFrame(flowId)
     },
     messages(flowId, after, limit = 100, options) {
-      const request_id = newRequestId(); latest.set('messages_page', request_id)
+      const request_id = newRequestId(); track('messages_page', request_id)
       lastMessages = { flowId, after, limit, options }
       if (paused) { pendingMessages = { ...lastMessages, requestId: request_id }; return }
       armRequestTimeout('messages_page', request_id, MESSAGES_TIMEOUT_MS)
@@ -655,7 +668,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
       lastSearch = { ...value, after: value.after ?? null }
       return sendSearchRequest(lastSearch)
     },
-    resync() { const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resync', request_id, reason: 'loss' }) },
+    resync() { const request_id = newRequestId(); track('snapshot', request_id); send({ type: 'resync', request_id, reason: 'loss' }) },
     pause() { paused = true; send({ type: 'pause' }) },
     resume() {
       // A reconnect while paused sends `pause` to the fresh Core session, and
@@ -682,7 +695,7 @@ export function openLive(opts: OpenLiveOptions): LiveSocket {
         flushPendingMessages()
       }
       if (!resuming) return
-      const request_id = newRequestId(); latest.set('snapshot', request_id); send({ type: 'resume', request_id })
+      const request_id = newRequestId(); track('snapshot', request_id); send({ type: 'resume', request_id })
     },
     close() { closed = true; clearTimers(); clearTimeout(searchBusyTimer); for (const kind of [...requestTimers.keys()]) clearRequestTimer(kind); connection++; try { socket?.close(1000) } catch { /* already closed */ } socket = undefined; opts.onState('retrying') },
   }

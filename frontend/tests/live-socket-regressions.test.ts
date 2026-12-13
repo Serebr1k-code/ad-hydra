@@ -311,6 +311,36 @@ test('a selected frame for a closed out-of-page UDP flow is forwarded with reque
   live.close()
 })
 
+test('message timeouts and search errors reach the correct pane during concurrent reads', async () => {
+  const { live, frames } = await connect()
+  const ws = socket()
+  ws.serverOpen()
+  ws.serverSend(ready)
+  live.select('one')
+  live.messages('one')
+  const id = live.search({ q: 'sample' })
+  clock.advance(10_001)
+  ws.serverSend({ type: 'error', request_id: id, code: 'audit_unavailable' })
+  const errors = frames.filter(f => f.type === 'error')
+  expect(errors.map(f => [f.code, f.requestKind])).toEqual([
+    ['client_timeout', 'messages_page'], ['audit_unavailable', 'search_page'],
+  ])
+})
+
+test('errors for a previous selection cannot replace the current conversation', async () => {
+  const { live, frames } = await connect()
+  const ws = socket()
+  ws.serverOpen()
+  ws.serverSend(ready)
+  live.select('old')
+  live.messages('old')
+  const old = wire(ws).filter(f => f.type === 'select' || f.type === 'messages')
+  live.select('new')
+  live.messages('new')
+  for (const f of old) ws.serverSend({type:'error', request_id:f.request_id, code:'flow_unavailable'})
+  expect(frames.filter(f => f.type === 'error')).toHaveLength(0)
+})
+
 // Task 9 (report V7): Core answers every periodic re-auth with a fresh `ready`
 // frame on the SAME connection. That ready is an acknowledgement, not a new
 // session: it must not re-subscribe, reset the snapshot or invalidate request ids

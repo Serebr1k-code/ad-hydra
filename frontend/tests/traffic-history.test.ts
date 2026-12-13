@@ -24,6 +24,19 @@ test('jump to an old hit collects both sides using exclusive sequence cursors, w
   expect(history.older.value).toBe(true)
 })
 
+test('First starts at the oldest retained record, while Latest follows new messages', () => {
+  const history = useConversationHistory()
+  history.open()
+  history.receive(messages(998,995), 995)
+  expect(history.move('first')).toMatchObject({ after: undefined, newest_first: false })
+  history.receive(messages(9,12), 12)
+  expect(history.newer.value).toBe(true)
+  expect(history.older.value).toBe(false)
+  expect(history.following.value).toBe(false)
+  expect(history.move('latest').newest_first).toBe(true)
+  expect(history.following.value).toBe(true)
+})
+
 test('an evicted hit does not silently substitute a different message', () => {
   const history = useConversationHistory()
   history.open({ kind: 'message', message_id: 'm10', stream_sequence: 10, flow_id: 'a', service_id: 's', occurred_ms: 0, snippet: 'gone' })
