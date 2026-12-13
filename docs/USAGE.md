@@ -474,7 +474,10 @@ execution** by ticking **Run exploits as host child processes** (the fields
 are pre-filled with the standard paths; a `uv` installation must exist, the
 installer provides it). On a hand-installed server the same setting lives in
 the operations configuration file; see `deploy/README.md`. Farm runs need this
-before any exploit can start.
+before any exploit can start. The **Settings** page shows the current state as
+**Exploit host execution configured: Yes/No**; if a run still reports it as not
+configured right after saving, restart the Core service on the VM
+(`systemctl restart hydra-core`) and try the run again.
 
 **A stream link no longer opens.**
 Links open an exact stream; if that stream has expired or was evicted by the

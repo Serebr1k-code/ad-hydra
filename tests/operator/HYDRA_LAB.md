@@ -36,7 +36,7 @@ fixed flags in `lab/flags.txt`), `lab/generator.py` (background traffic in
 | Guard config / state / spool | `lab/guard.toml`, `lab/guard/` |
 | Guard process | inside `hlab_srv`, log `lab/logs/guard.log` |
 | Core database + JWT key | `lab/core/hydra.sqlite3`, `lab/core/jwt.pem` |
-| Core operations file (flag pattern) | `lab/operations.json` (0600) |
+| Core operations file (flag pattern + host runtime) | `lab/operations.json` (0600) |
 | Core process | host, loopback HTTPS, log `lab/logs/core.log` |
 | Credentials (mode 0600) | `lab/credentials` (user `lab`) |
 | Fixture flags | `lab/flags.txt` |
@@ -50,6 +50,37 @@ fixed flags in `lab/flags.txt`), `lab/generator.py` (background traffic in
 inline phase (kernel scope on TCP 24005, BLOCKME drop rule, both relays) so a
 clean start exercises first-apply inline activation directly; `verify`
 reconfigures phases itself and restores "capture" at the end.
+
+## Farm on the lab (host runtime)
+
+`start` writes a `host_runtime` block into `lab/operations.json` so Farm runs
+work out of the box. What Farm needs (same keys an operator must set in their
+operations file — Core fails runs with "host runtime not configured" without
+it):
+
+```json
+"host_runtime": {
+  "uv": "/usr/local/bin/uv",
+  "python_runtime": "system",
+  "system_python": "/usr/bin/python3",
+  "work_dir": "/root/hydra-rc-20261213/lab/farm-work"
+}
+```
+
+- `work_dir` must be absolute, private (`0700`) and owned by the Core user; the
+  runner creates it (plus `uv-cache/` and `home/` inside) if missing. The lab
+  Core runs as root (see above), so the work dir lives under `lab/`.
+- `python_runtime: "system"` runs exploits with `system_python` and resolves
+  declared packages from a persistent pip tree; `"uv"` (the default) resolves
+  them per run with `uv`. The stock `uv` default path is `/usr/bin/uv`, which
+  does not exist on team1 — use `/usr/local/bin/uv`.
+- Core only reads the operations file at startup: after adding `host_runtime`
+  the lab Core must be restarted for Farm runs to work.
+- A run needs: a Farm target (`PUT /api/v1/farm/targets`), an exploit with a
+  manifest (`PUT /api/v1/farm/exploits`, runtime `python`/`shell`/`elf`, mode
+  `per_target`/`batch`, timeout 1–120 s, memory 32–256 MiB, CPU 10–100 %), an
+  uploaded version (`PUT /api/v1/farm/exploits/{id}/versions/{version}`) and a
+  run request with an `Idempotency-Key` header (`POST /api/v1/farm/runs`).
 
 ## Status quirks on this build (do not panic)
 
@@ -116,6 +147,27 @@ still works around them and reports the rest verbatim in
 4. **The runtime flag pattern is only compiled on a settings save.** Startup
    never seeds it from the operations settings, so nothing is marked until a
    save happens. The lab ships an operations file and saves once in `verify`.
+
+## Second browser pass (2026-12-13)
+
+All previously reported UI defects re-checked with a real browser (Playwright/
+Chromium) against the lab: relay form validation, stream terminal rendering,
+"Show bytes" for a 60 kB message, per-page delete, absolute copy links, the
+"More filters" toggle, Farm end to end (host runtime configured above) and
+flagged-stream marking/search all work. Remaining observations, ranked:
+
+1. Rapid successive "Search all traffic" queries can hit the server's
+   `search_busy` limit (2 concurrent searches; the client auto-continues a
+   truncated scan into more searches). The UI then shows a red "Streams
+   request failed" with no code and no retry, although the error frame is
+   retryable.
+2. The Farm help text still says "Sandboxed farm runs currently have no
+   persistent writable directory." — the sandbox execution mode is removed;
+   the sentence is stale next to the correct host-execution sentences.
+3. The SPA ships no `favicon.ico`: every fresh page load logs a console 404.
+4. A desired mirror snapshot that the Guard cannot satisfy (no mirror engine,
+   e.g. in this lab build) is retried and rejected about every 2 seconds,
+   filling the apply history with `mirror_unavailable` rows.
 
 Lab-side note: the inline BLOCKME/ALLOW checks (generator and `verify` probe)
 use two separate TCP connections — a dropped packet on a single shared

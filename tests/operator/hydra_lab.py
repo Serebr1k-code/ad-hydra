@@ -664,12 +664,22 @@ def write_lab_files():
     # so the runtime flag highlighting can be refreshed (the product only
     # compiles the runtime pattern on a settings save — reported as a finding).
     operations = LAB / "operations.json"
+    # host_runtime enables Farm exploit runs on the host. The lab Core runs as
+    # root (see HYDRA_LAB.md), so the work dir lives under lab/ and is created
+    # private (0700) by the runner itself; the uv default (/usr/bin/uv) does not
+    # exist on team1, so point uv at /usr/local/bin/uv and use system python.
     operations.write_text(json.dumps({
         "traffic_storage_mib": 1024,
         "traffic_history_compression_level": 1,
         "flag_pattern": FLAG_PATTERN,
         "auto_submit_captured": False,
         "checker": None,
+        "host_runtime": {
+            "uv": "/usr/local/bin/uv",
+            "python_runtime": "system",
+            "system_python": "/usr/bin/python3",
+            "work_dir": str(LAB / "farm-work"),
+        },
     }))
     operations.chmod(0o600)
     if not (TLS_CERT.exists() and TLS_KEY.exists()):
