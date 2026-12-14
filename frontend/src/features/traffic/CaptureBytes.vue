@@ -26,6 +26,7 @@ import {
 const props=defineProps<CaptureBytesProps>()
 const mode=ref<CaptureBytesMode>('hex'),bytes=ref<Uint8Array>(new Uint8Array()),offset=ref(0)
 const totalLen=ref<number|undefined>(props.wireBytes),eof=ref(false),loading=ref(false),loaded=ref(false)
+const retained=ref(false)
 const error=ref(''),requestReference=ref(''),failure=ref<BodyFailureState|undefined>(),fetchedAvailability=ref<'available'|undefined>(),rowStart=ref(0)
 const view=computed(()=>captureView(captureBytesViewInput(props)))
 const pageEnd=computed(()=>offset.value+bytes.value.length)
@@ -58,7 +59,7 @@ async function load(at:number) {
  loading.value=true;error.value='';requestReference.value='';failure.value=undefined;fetchedAvailability.value=undefined
  const requestedGeneration=props.generation
  try {
-  const response=await fetchCaptureBody({messageId:props.messageId,generation:requestedGeneration,offset:at,limit:CAPTURE_PAGE_BYTES,totalLen:effectiveTotal.value,signal:controller.signal})
+  const response=await fetchCaptureBody({messageId:props.messageId,generation:requestedGeneration,retainedHex:props.retainedHex,offset:at,limit:CAPTURE_PAGE_BYTES,totalLen:effectiveTotal.value,signal:controller.signal})
   if(current!==request)return
   if(requestedGeneration!==undefined&&response.generation!==undefined&&response.generation!==requestedGeneration){
    failure.value='unavailable'
@@ -68,6 +69,7 @@ async function load(at:number) {
   }
   failure.value=undefined
   fetchedAvailability.value='available'
+  retained.value=response.retained===true
   bytes.value=response.data
   offset.value=response.offset
   rowStart.value=0
@@ -78,10 +80,10 @@ async function load(at:number) {
  } catch(e) {
   if(current!==request||controller.signal.aborted)return
   const status=e instanceof ApiError?e.status:0
-  const code=e instanceof ApiError?captureErrorCode(e.message):undefined
+  const code=e instanceof ApiError?captureErrorCode(e.code??e.message):undefined
   const mapped=bodyFetchFailure(status,code,props.retentionState??'',props.bodyAvailability??'')
   failure.value=mapped.state
-  error.value=mapped.text
+  error.value=code?`${mapped.text} (${code})`:mapped.text
   requestReference.value=e instanceof ApiError?e.requestId??'':''
   loaded.value=false
  } finally {
@@ -135,7 +137,7 @@ onUnmounted(()=>{request++;controller?.abort()})
   <Alert v-if="error" :variant="failure==='unavailable'||failure==='error'?'destructive':'default'"><AlertDescription>{{error}}<span v-if="requestReference"> Reference: {{requestReference}}</span></AlertDescription></Alert>
   <p v-else-if="stateMessage" role="status" class="text-xs text-muted-foreground">{{stateMessage}}</p>
   <template v-if="loaded&&bytes.length">
-   <p class="text-[11px] text-muted-foreground" data-capture-page>{{pageLabel}}<span v-if="!eof"> · more available</span><span v-else> · end of capture</span></p>
+    <p class="text-[11px] text-muted-foreground" data-capture-page>{{pageLabel}}<span v-if="retained"> · from retained history</span><span v-if="!eof"> · more available</span><span v-else> · end of capture</span></p>
    <pre v-if="mode==='hex'" data-capture-hex class="max-h-[32rem] overflow-auto whitespace-pre rounded-sm bg-muted/40 p-2 font-mono text-[12px] leading-5">{{hex.lines.join('\n')}}</pre>
    <pre v-else :key="offset" data-capture-text class="max-h-[32rem] overflow-auto whitespace-pre-wrap break-words rounded-sm bg-muted/40 p-2 font-mono text-[12px] leading-5"><FlagText :text="text.text" /></pre>
    <p v-if="mode!=='hex'&&text.truncated" class="text-[11px] text-muted-foreground">Showing the first {{Math.round(CAPTURE_TEXT_RENDER_BYTES/1024)}} KiB of this page. Use paging to inspect the rest.</p>

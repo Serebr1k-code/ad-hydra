@@ -90,6 +90,7 @@ export interface CaptureView {
 
 export interface CaptureBytesProps {
   messageId: string
+  retainedHex?: string
   generation?: number
   prefixLen?: number
   state: string
@@ -319,8 +320,16 @@ export function captureView(input: unknown): CaptureView {
 /** Props for `CaptureBytes.vue`; kept in one place so every caller sends the same truth. */
 export function captureBytesProps(message: Message): CaptureBytesProps {
   const view = captureView(message)
+  const hex = record(message).preview_hex
+  // Only an exact snapshot of this generation can replace a missing spool
+  // page. The display preview may have been decoded lossily.
+  const retainedHex = typeof hex === 'string' && view.retentionState === 'retained' &&
+    view.previewOffset === 0 && view.previewTruncated === false &&
+    view.generation === view.prefixLen && view.generation === view.wireBytes
+    ? hex : undefined
   return {
     messageId: message.message_id,
+    retainedHex,
     generation: view.generation,
     prefixLen: view.prefixLen,
     state: view.parseState,

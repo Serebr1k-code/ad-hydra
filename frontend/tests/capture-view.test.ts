@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
+import { clear,login } from '../src/shared/api/client'
 import {
  applyMessageUpdate,
  bodyAvailabilityText,
@@ -28,12 +29,35 @@ import { mergeMessages,eventMessage } from '../src/features/traffic/live'
 import { receiveMessageUpdate } from '../src/features/traffic/live'
 import { messageRows, type Message } from '../src/features/traffic/traffic'
 import { parseServerFrame } from '../src/features/traffic/liveSocket'
-import { captureBodyPath } from '../src/features/traffic/captureClient'
+import { captureBodyPath,fetchCaptureBody } from '../src/features/traffic/captureClient'
 import { captureHaltView, formatHaltedDuration } from '../src/features/traffic/captureStatus'
 
 function message(row: Record<string, unknown>): Message {
  return messageRows({ items: [row], next_cursor: null })[0]!
 }
+
+test('missing spool body uses only the exact retained original bytes for this generation', async () => {
+ const http = spyOn(globalThis, 'fetch')
+ const row = { message_id:'f:1:0', generation:4, prefix_len:4, wire_bytes:4, preview_hex:'00ff8041',
+  preview:'lossy', preview_offset:0, preview_truncated:false, retention_state:'retained' }
+ const load = (change:Record<string,unknown>={}, status=404) => {
+  http.mockResolvedValueOnce(Response.json({error:status===404?'not_found':'generation_mismatch'}, {status}))
+  return fetchCaptureBody({...captureBytesProps(message({...row,...change})),totalLen:4, offset:1,limit:2})
+ }
+ try {
+  http.mockResolvedValueOnce(Response.json({access_token:'test',expires_in:60}))
+  await login('test','test')
+  const page = await load()
+  expect([...page.data]).toEqual([255,128])
+  expect(page.eof).toBe(false)
+  expect(page.retained).toBe(true)
+  for(const change of [{preview_truncated:true},{preview_offset:1},{preview_hex:'00ff'},
+   {preview_hex:'ffgg0041'},{generation:5},{retention_state:'expired'}]){
+   await expect(load(change)).rejects.toMatchObject({code:'not_found'})
+  }
+  await expect(load({},409)).rejects.toMatchObject({code:'generation_mismatch'})
+ } finally { clear(); http.mockRestore() }
+})
 
 test('opaque_message_still_shows_bytes', () => {
  const view = captureView({ parse_state: 'opaque', reason: 'obs_fold', prefix_len: 812 })
