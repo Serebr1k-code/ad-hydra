@@ -1,4 +1,4 @@
-/** Flat filter rows: one regex over the raw stream window, with a free-text tag. */
+/** Flat filter rows: one regex over the selected inspection scope, with a free-text tag. */
 import type { Expression } from './ruleBuilder'
 
 export type RowDirection = 'both' | 'client_to_server' | 'server_to_client'

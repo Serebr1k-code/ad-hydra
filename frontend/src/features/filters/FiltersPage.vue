@@ -211,7 +211,7 @@ onMounted(async () => {
   <section class="space-y-4">
     <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" @save="saveFilter" />
     <h1 class="text-2xl font-semibold">Filters</h1>
-    <p class="text-sm text-muted-foreground">A filter is a rule that blocks or flags traffic for one service: write a regex pattern or paste a Python program, pick the service, and save. Enabled filters start working as soon as Guard applies them.</p>
+    <p class="text-sm text-muted-foreground">Write a regex or paste a Python program, choose a service and save. Enabled filters take effect when Guard applies them. Hits count matches. See Services for eBPF and queue drops.</p>
     <div class="flex flex-wrap items-center gap-3">
       <Input v-model="query" :disabled="busy" class="max-w-xs" placeholder="Search filters" aria-label="Search filters" @change="load('')" />
       <p v-if="data" class="text-sm text-muted-foreground">{{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template><template v-if="data.applied_revision!==data.revision"> (saved change {{ data.revision }} is not applied yet)</template></p>

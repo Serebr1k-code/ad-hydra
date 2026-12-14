@@ -62,7 +62,7 @@ const inspectionError = computed(() => validateInspectionDraft(
 ))
 const inspectionSection = computed(() => ({
   scopes: [
-    { value: 'packet_payload', label: 'Packet payload (one queued packet)' },
+    { value: 'packet_payload', label: 'Packet payload (one packet)' },
     { value: 'datagram', label: 'Datagram (whole UDP datagram)' },
     { value: 'stream_window', label: 'Stream window (reconstructed direction)' },
   ].filter(option => !isPythonRule.value || option.value !== 'stream_window'),
@@ -370,7 +370,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         <section v-else-if="tab === 'regex'" class="space-y-2" :aria-disabled="!expressionEditable">
           <div><h3 class="font-medium">Match conditions</h3><p class="text-sm text-muted-foreground">Groups add parentheses. Choose whether all or any conditions inside a group must match. Each condition has its own direction.</p></div>
           <RuleGroupEditor :group="form.rules" :fields="availableFields" />
-          <p v-if="allGuardInline" class="text-sm text-muted-foreground">Choose Raw bytes (hex) → contains bytes → Drop packet. For one IPv4 service, eBPF can check a top-priority 1–32 byte pattern in the first 256 incoming payload bytes. Inline checks the full packet on a miss.</p>
+          <p v-if="allGuardInline" class="text-sm text-muted-foreground">For exact bytes, choose Raw bytes (hex) → contains bytes → Drop packet.</p>
           <Button type="button" variant="outline" size="sm" @click="patternMode = true">Simple pattern</Button>
         </section>
 
@@ -402,7 +402,10 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
           </div>
         </section>
         <div v-if="tab === 'regex'" class="grid gap-4 md:grid-cols-2">
-          <div class="space-y-2"><Label>Action</Label><Select v-model="form.actionType"><SelectTrigger aria-label="Filter action"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-if="!supportsChosenAction" :value="form.actionType" disabled>Action unavailable for selected services</SelectItem><SelectItem v-if="form.actionType === '__preserve__'" value="__preserve__">Keep existing advanced action</SelectItem><SelectItem v-if="supportsHttp" value="block">Block HTTP request</SelectItem><SelectItem value="alert">Alert</SelectItem><SelectItem value="log">Log</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem v-if="supportsTcp" value="drop_connection">Block transfer (close TCP connection)</SelectItem><SelectItem v-if="supportsUdp" value="drop_datagram">Block transfer (drop UDP datagram)</SelectItem><SelectItem v-if="allGuardInline" value="drop_packet">Drop packet (NFQUEUE, before delivery)</SelectItem><SelectItem value="tag">Tag</SelectItem></SelectContent></Select></div>
+          <div class="space-y-2"><Label>Action</Label><Select v-model="form.actionType"><SelectTrigger aria-label="Filter action"><SelectValue /></SelectTrigger><SelectContent><SelectItem v-if="!supportsChosenAction" :value="form.actionType" disabled>Action unavailable for selected services</SelectItem><SelectItem v-if="form.actionType === '__preserve__'" value="__preserve__">Keep existing advanced action</SelectItem><SelectItem v-if="supportsHttp" value="block">Block HTTP request</SelectItem><SelectItem value="alert">Alert</SelectItem><SelectItem value="log">Log</SelectItem><SelectItem value="allow">Allow</SelectItem><SelectItem v-if="supportsTcp" value="drop_connection">Block transfer (close TCP connection)</SelectItem><SelectItem v-if="supportsUdp" value="drop_datagram">Block transfer (drop UDP datagram)</SelectItem><SelectItem v-if="allGuardInline" value="drop_packet">Drop packet (before delivery)</SelectItem><SelectItem value="tag">Tag</SelectItem></SelectContent></Select></div>
+          <p v-if="allGuardInline && form.actionType === 'drop_packet' && inspection.scope === 'packet_payload'" class="text-sm text-muted-foreground md:col-span-2">
+            With a single IPv4 Inline service, eBPF can check the top rule if it’s set to Enforce with no expiry. Fixed patterns like <code>deny[0-9]{3}</code> must fit in 1–32 bytes and match within the first 256 incoming payload bytes. Inline checks the full packet on a miss and handles other regexes.
+          </p>
           <div v-if="form.actionType === 'block'" class="space-y-2"><Label for="filter-status">HTTP block status</Label><Input id="filter-status" v-model.number="form.httpStatus" type="number" min="400" max="599" /></div>
           <div v-else-if="form.actionType === 'tag'" class="space-y-2"><Label for="filter-tag">Tag</Label><Input id="filter-tag" v-model="form.tag" required maxlength="128" /></div>
           <div v-if="!patternMode" class="space-y-2"><Label for="filter-expires">Expires (optional)</Label><Input id="filter-expires" v-model="form.expires" type="datetime-local" /></div>

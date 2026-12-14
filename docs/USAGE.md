@@ -382,13 +382,19 @@ keeps traffic flowing, **Deny (fail closed)** drops it.
 
 For an exact byte match, use **Regex → Advanced expression → Raw bytes
 (hex) → contains bytes**. For example, `41 00 ff` matches those three
-bytes anywhere in one packet. Select **Drop packet**, **Enforce** and a
-packet payload scope. With one IPv4 Inline service, Guard can check a
-leading, non-expiring 1–32 byte pattern in the first 256 incoming payload
-bytes using eBPF. **Services** shows **eBPF drops** (`kernel_literal_drops`)
-separately from **Queue drops**.
-Packets that continue to Inline are checked against the full rules in
-userspace, including later bytes, regexes and Python. The queue now
+bytes anywhere in one packet. For a regex, enter a pattern such as
+`deny[0-9]{3}`. Select **Drop packet**, **Enforce** and **Packet payload**.
+
+With one IPv4 Inline service, Guard can check the first enabled rule for
+incoming packets in eBPF. It must be a non-expiring drop rule for a single
+byte pattern or a regex that reduces to 1–32 fixed byte positions. Examples
+include `deny[0-9]{3}` and `[A-Z0-9]{31}=`. The whole match must fit in the
+first 256 payload bytes. **Services → eBPF drops** counts both kinds of
+matches in `kernel_literal_drops`, separately from **Queue drops**.
+
+Later matches, variable lengths like `deny[0-9]+`, anchors, and other
+unsupported expressions are checked automatically in the Inline queue.
+Packets that reach the queue still use the full rules, including Python. The queue
 requests up to 65,535 bytes by default. An explicit smaller copy range
 still applies the configured incomplete-capture policy.
 
