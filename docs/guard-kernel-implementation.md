@@ -12,7 +12,16 @@ to `LITERAL`, a one-entry, non-preallocated hash keyed by the four scope
 words. The value holds 256 Shift-And masks and one accepting bit. Updating
 the whole entry avoids torn patterns. Service publication clears it first.
 The rule must be enabled, non-expiring, Enforce, and match incoming packet
-payload by a single `raw.bytes contains` literal of 1–32 bytes.
+payload by a single `raw.bytes contains` literal or a packet regex on
+`stream.text` / `raw.bytes`. Only the first port's scope gets the table.
+
+The userspace compiler must prove that the *entire* pattern is 1–32
+independent byte sets, with no assertions or variable-length parts.
+For example `deny[0-9]{3}` has seven positions; the last three each accept
+any ASCII digit. A literal is the special case of one byte per position.
+`deny[0-9]+` stays in userspace. Guard never drops based on a required
+substring alone. Replacing a table with an unsupported regex removes the
+old table. Both kinds of table hit increment slot 9.
 
 Ingress checks at most 256 payload bytes on a complete, non-GSO capture.
 Only a hit submits the record **and** returns `TC_ACT_SHOT` (2). All other

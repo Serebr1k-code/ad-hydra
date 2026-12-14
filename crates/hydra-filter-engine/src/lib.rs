@@ -2,6 +2,7 @@
 mod budget;
 pub mod capability;
 mod expression;
+mod positions;
 mod rate;
 use expression::CompiledExpression;
 pub use hydra_domain::{
@@ -49,50 +50,6 @@ pub struct CompiledSnapshot {
     windows: std::sync::Mutex<rate::Windows>,
 }
 impl CompiledSnapshot {
-    /// Only a leading, unconditional packet drop can bypass userspace.
-    /// Keep the compiler's order (including the ID tiebreaker); never walk
-    /// past an allow, a rate counter, or an earlier diagnostic rule.
-    pub fn ingress_drop_literal(&self, service_id: &str) -> Option<&[u8]> {
-        let rule = &self
-            .rules
-            .iter()
-            .find(|c| {
-                c.rule.enabled
-                    && c.services.contains_key(service_id)
-                    && c.rule.filter_type == FilterType::Regex
-            })?
-            .rule;
-        let spec = rule.inspection.as_ref()?;
-        if rule.mode != Mode::Enforce
-            || rule.action != Action::DropPacket
-            || rule.expires_at_ms.is_some()
-            || spec.scope != InspectionScope::PacketPayload
-            || spec.direction == InspectionDirection::ServerToClient
-        {
-            return None;
-        }
-        let mut expr = &rule.expression;
-        loop {
-            match expr {
-                Expression::Scoped {
-                    direction: hydra_domain::RuleDirection::ClientToServer,
-                    scoped,
-                } => expr = scoped,
-                Expression::All { all: children } | Expression::Any { any: children }
-                    if children.len() == 1 =>
-                {
-                    expr = &children[0]
-                }
-                Expression::Predicate {
-                    field,
-                    op: Comparison::Contains,
-                    value: FieldValue::Bytes(bytes),
-                } if field == "raw.bytes" => return Some(bytes),
-                _ => return None,
-            }
-        }
-    }
-
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().map(|r| r.rule.id.as_str())
     }
@@ -570,6 +527,8 @@ impl NetworkFilterBackend for UserspaceBackend {
 
 #[cfg(test)]
 mod tests {
+    mod positions;
+
     use super::*;
     use hydra_domain::{Backend, GuardBackend};
     use std::collections::BTreeMap;

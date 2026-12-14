@@ -196,7 +196,10 @@ pub trait KernelBackend: Send {
     fn status(&self) -> KernelStatus;
     /// Optional acceleration only. Backends without TCX always use the
     /// complete INLINE userspace rules.
-    fn set_literal(&mut self, _literal: Option<&[u8]>) -> Result<(), KernelError> {
+    fn set_packet_masks(
+        &mut self,
+        _masks: Option<&hydra_ebpf_common::literal::Masks>,
+    ) -> Result<(), KernelError> {
         Ok(())
     }
     /// Publish the scope maps. This must not attach or modify qdiscs.

@@ -202,7 +202,7 @@ impl AyaKernel {
     /// the kernel's matcher and this writer cannot drift.
     fn publish(&mut self, plan: &AttachPlan) -> Result<(), KernelError> {
         // Never carry an old rule across a service, endpoint or mode change.
-        self.set_literal(None)?;
+        self.set_packet_masks(None)?;
         self.literal_scope = None;
         let object = self
             .object
@@ -484,11 +484,13 @@ impl AyaKernel {
 }
 
 impl KernelBackend for AyaKernel {
-    fn set_literal(&mut self, literal: Option<&[u8]>) -> Result<(), KernelError> {
+    fn set_packet_masks(
+        &mut self,
+        masks: Option<&hydra_ebpf_common::literal::Masks>,
+    ) -> Result<(), KernelError> {
         let Some(key) = self.literal_scope else {
             return Ok(());
         };
-        let masks = literal.and_then(hydra_ebpf_common::literal::compile);
         if !self.literal_active && masks.is_none() {
             return Ok(());
         }
@@ -505,7 +507,7 @@ impl KernelBackend for AyaKernel {
             .map_err(|e| KernelError::new("kernel_map_type", e.to_string()))?;
         let active = masks.is_some();
         match masks {
-            Some(value) => table.insert(&key, &value, 0),
+            Some(value) => table.insert(&key, value, 0),
             None => table.remove(&key),
         }
         .map_err(|e| KernelError::new("literal_apply", e.to_string()))?;

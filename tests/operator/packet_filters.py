@@ -170,6 +170,13 @@ def check():
     mutate("PATCH", "/" + fid, rule)
     exchange(marker, "pass")
     exchange(b"replacement", "kernel")
+    rule["expression"] = dict(field="stream.text", op="regex",
+                              value=dict(type="string", value="deny[0-9]{3}"))
+    mutate("PATCH", "/" + fid, rule)
+    exchange(b"replacement", "pass")
+    exchange(b"deny12x", "pass")
+    exchange(b"x" * 249 + b"deny123", "kernel")
+    exchange(b"x" * 250 + b"deny123", "inline")
     rule["expression"] = dict(field="stream.text", op="regex", value=dict(type="string", value="deny[0-9]+"))
     mutate("PATCH", "/" + fid, rule)
     exchange(b"replacement", "pass")

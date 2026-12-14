@@ -82,13 +82,13 @@ fn drop_rule(on_incomplete: InspectionFallback) -> Rule {
 }
 
 #[test]
-fn only_unconditional_leading_ingress_literal_can_be_accelerated() {
+fn only_unconditional_leading_ingress_pattern_can_be_accelerated() {
     let rule = drop_rule(InspectionFallback::Allow);
-    let eligible = |rules| compile_rules(rules).ingress_drop_literal("svc").is_some();
+    let eligible = |rules| compile_rules(rules).ingress_drop_pattern("svc").is_some();
     assert!(eligible(vec![rule.clone()]));
     assert!(
         compile_rules(vec![rule.clone()])
-            .ingress_drop_literal("other")
+            .ingress_drop_pattern("other")
             .is_none()
     );
     let mut allow = rule.clone();
@@ -105,6 +105,27 @@ fn only_unconditional_leading_ingress_literal_can_be_accelerated() {
     let mut outgoing = rule;
     outgoing.inspection.as_mut().unwrap().direction = InspectionDirection::ServerToClient;
     assert!(!eligible(vec![outgoing]));
+}
+
+#[test]
+fn ingress_regex_table_requires_a_complete_match_within_the_scan_budget() {
+    use hydra_ebpf_common::literal::{compile_sets, matches};
+    let mut rule = drop_rule(InspectionFallback::Allow);
+    rule.expression = Expression::Predicate {
+        field: "stream.text".into(),
+        op: Comparison::Regex,
+        value: FieldValue::String("deny[0-9]{3}".into()),
+    };
+    let pattern = compile_rules(vec![rule])
+        .ingress_drop_pattern("svc")
+        .unwrap();
+    let table = compile_sets(&pattern).unwrap();
+    assert!(!matches(&table, b"deny12x"));
+    let mut bytes = vec![b'x'; 249];
+    bytes.extend_from_slice(b"deny123");
+    assert!(matches(&table, &bytes));
+    bytes.insert(0, b'x');
+    assert!(!matches(&table, &bytes));
 }
 
 fn compile_rules(rules: Vec<Rule>) -> Arc<hydra_filter_engine::CompiledSnapshot> {

@@ -205,18 +205,21 @@ impl CaptureSupervisor {
         let _transition = self.inner.lock().await;
         let plan = self.current_plan();
         rules.apply_with_kernel(request, &plan, |compiled| {
-            let literal = match plan.services.as_slice() {
+            let masks = match plan.services.as_slice() {
                 [service]
                     if service.inspection_mode == hydra_domain::InspectionMode::Inline
                         && !service.is_relay()
                         && service.local_address.is_ipv4() =>
                 {
-                    compiled.ingress_drop_literal(&service.service_id)
+                    compiled
+                        .ingress_drop_pattern(&service.service_id)
+                        .as_deref()
+                        .and_then(hydra_ebpf_common::literal::compile_sets)
                 }
                 _ => None,
             };
             self.state
-                .with_kernel_mut(|kernel| kernel.set_literal(literal))
+                .with_kernel_mut(|kernel| kernel.set_packet_masks(masks.as_ref()))
                 .map_err(|e| Rejection::new(e.code, e.message))
         })
     }

@@ -8,6 +8,7 @@ rust-version.workspace = true
 hydra-domain.workspace = true
 serde.workspace = true
 regex = "1"
+regex-syntax = "0.8"
 
 [lints]
 workspace = true
