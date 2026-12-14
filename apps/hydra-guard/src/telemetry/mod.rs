@@ -170,6 +170,10 @@ impl CapturePipeline {
         let Some(coordinator) = inspector else {
             return Vec::new();
         };
+        let window = message.reason == "stream_window";
+        if window && !coordinator.compiled().is_some_and(|s| s.has_window_rules()) {
+            return Vec::new();
+        }
         let mut fields = std::collections::BTreeMap::new();
         fields.insert(
             "raw.bytes".to_owned(),
@@ -193,7 +197,7 @@ impl CapturePipeline {
             now_ms,
             safe_http: false,
         };
-        coordinator.evaluate_message(&context)
+        coordinator.evaluate_capture(&context, window)
     }
 
     pub fn spool(&self) -> &Arc<CaptureSpool> {
@@ -232,17 +236,43 @@ impl CapturePipeline {
         let mut message_hits: HashMap<String, Vec<crate::inspection::rules::HitRecord>> =
             HashMap::new();
         let mut message_decoded: HashMap<String, Decoded> = HashMap::new();
-        for event in events {
+        // A rolling TCP window is an inspection view of the immediately
+        // preceding segment, not a second packet. Associate its diagnostics
+        // with that segment; never feed the same bytes to the decoder,
+        // history, or mirror twice.
+        let originals = || {
+            events.iter().filter(
+                |event| !matches!(event, FlowEvent::Message(m) if m.reason == "stream_window"),
+            )
+        };
+        for (index, event) in events.iter().enumerate() {
             let records = self.inspect(event, now_ms);
             if let FlowEvent::Message(message) = event
                 && !records.is_empty()
             {
-                message_hits.insert(message.message_id.clone(), records);
+                let source = if message.reason == "stream_window" {
+                    let Some(FlowEvent::Message(segment)) =
+                        index.checked_sub(1).and_then(|i| events.get(i))
+                    else {
+                        continue;
+                    };
+                    if segment.flow_id != message.flow_id || segment.direction != message.direction
+                    {
+                        continue;
+                    }
+                    segment
+                } else {
+                    message
+                };
+                message_hits
+                    .entry(source.message_id.clone())
+                    .or_default()
+                    .extend(records);
             }
         }
         {
             let mut decoders = self.decoders.lock().unwrap_or_else(|e| e.into_inner());
-            for event in events {
+            for event in originals() {
                 match event {
                     FlowEvent::Message(message) => {
                         if let Some(decoded) = decoders.feed(message) {
@@ -258,7 +288,7 @@ impl CapturePipeline {
                 }
             }
         }
-        for event in events {
+        for event in originals() {
             let ordinal = self.producer_ordinal.fetch_add(1, Ordering::Relaxed);
             let event_id = self.identity.source().event_id("flow", ordinal);
             let sequence = 0;

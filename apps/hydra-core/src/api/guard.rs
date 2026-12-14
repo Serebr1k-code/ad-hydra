@@ -259,6 +259,8 @@ pub struct GuardCaptureStatusView {
     /// Capture length the Guard published to the kernel `CONFIG` map (bytes,
     /// clamped); 0 means nothing was published.
     pub kernel_capture_bytes: u32,
+    /// TCX ingress drops, separate from NFQUEUE verdicts.
+    pub kernel_literal_drops: u64,
     /// Re-apply windows that replaced the TCX links while capture was
     /// configured: reconfiguration, never kernel loss.
     pub apply_gaps: u64,
@@ -304,6 +306,7 @@ impl GuardCaptureStatusView {
             counters_unavailable_reason: status.counters_unavailable_reason,
             kernel_scope_published: status.kernel_scope_published,
             kernel_capture_bytes: status.kernel_capture_bytes,
+            kernel_literal_drops: status.kernel_literal_drops,
             apply_gaps: status.apply_gaps,
         }
     }

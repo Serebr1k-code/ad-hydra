@@ -129,6 +129,26 @@ async fn wait_durable(spool: &CaptureSpool, at_least: u64) -> Vec<v1::EventBatch
 }
 
 #[tokio::test]
+async fn rolling_window_is_not_a_second_packet_in_history_or_mirrors() {
+    let (directory, spool) = temp_spool("rolling");
+    let mirror = Recorder::new(MirrorEnqueue::Queued);
+    let pipeline = pipeline("rolling", mirror.clone(), spool.clone());
+    let mut events = flow_events();
+    let FlowEvent::Message(mut window) = events.last().unwrap().clone() else {
+        panic!()
+    };
+    window.reason = "stream_window";
+    window.message_id.push_str("-window");
+    events.push(FlowEvent::Message(window));
+    let report = pipeline.publish(&events, 1_765_000_000_000);
+    assert_eq!(report.admitted, events.len() - 1);
+    assert_eq!(mirror.count(), 1);
+    assert_eq!(pipeline.stats().dropped_flow_events, 0);
+    wait_durable(&spool, report.admitted as u64).await;
+    std::fs::remove_dir_all(directory).ok();
+}
+
+#[tokio::test]
 async fn publish_admits_every_ordered_event_to_the_durable_spool() {
     let (directory, spool) = temp_spool("admit");
     let mirror = Recorder::new(MirrorEnqueue::Queued);

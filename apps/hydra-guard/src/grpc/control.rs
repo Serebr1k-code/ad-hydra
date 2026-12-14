@@ -139,6 +139,10 @@ impl GuardControl for Rpc {
             counters_unavailable_reason,
             kernel_scope_published: kernel.scope_published,
             kernel_capture_bytes: kernel.capture_bytes.unwrap_or(0),
+            kernel_literal_drops: counters_reading
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map_or(0, |c| c.literal_drops),
             apply_gaps: self.supervisor.as_ref().map_or(0, |s| s.apply_gaps()),
         };
         let checker = self.rules.as_ref().and_then(|r| r.python_checker());
@@ -469,8 +473,7 @@ impl GuardControl for Rpc {
                 applied_at: Some(super::now()),
             }));
         };
-        let plan = supervisor.current_plan();
-        match rules.apply(&snapshot, &plan) {
+        match supervisor.apply_rules(rules, &snapshot).await {
             Ok(revision) => Ok(Response::new(ApplyResult {
                 applied_revision: revision,
                 applied: true,

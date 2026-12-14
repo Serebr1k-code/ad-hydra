@@ -25,6 +25,27 @@ enum Truth {
     Unknown,
 }
 impl CompiledExpression {
+    /// Guard supplies the selected view (packet, datagram or rolling window)
+    /// as raw bytes. Apply its truncation checks to simple UI regexes too.
+    pub fn bind_inspection_regex(&mut self) {
+        match self {
+            Self::Scoped { child, .. } | Self::Not(child) => child.bind_inspection_regex(),
+            Self::All(children) | Self::Any(children) => {
+                for child in children {
+                    child.bind_inspection_regex();
+                }
+            }
+            Self::Predicate {
+                field,
+                op: Comparison::Regex,
+                ..
+            } if field == "stream.text" => {
+                *field = "raw.bytes".into();
+            }
+            _ => {}
+        }
+    }
+
     pub fn compile(
         expr: &Expression,
         depth: usize,

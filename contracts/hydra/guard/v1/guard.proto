@@ -152,6 +152,8 @@ message GuardCaptureStatus {
   // configured. Each is a window in which no observation was possible; it is
   // reconfiguration, never kernel loss, and never folded into `loss`.
   uint64 apply_gaps = 20;
+  // Intentional TCX ingress drops. Separate from loss and NFQUEUE verdicts.
+  uint64 kernel_literal_drops = 21;
 }
 
 message GuardStatus {

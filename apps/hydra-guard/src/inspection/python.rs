@@ -161,6 +161,35 @@ impl PythonPool {
             })
     }
 
+    /// Pay sandbox/interpreter startup on the control path, never by
+    /// extending a packet's execution deadline. No candidate code runs here.
+    pub(crate) async fn prepare_workers(&self) -> Result<(), &'static str> {
+        let options = SpawnOptions {
+            program_root: self.config.program_root.clone(),
+            runtime: Runtime::Python,
+        };
+        let request = CheckRequest {
+            metadata: Metadata {
+                kind: "ready".into(),
+                ..Default::default()
+            },
+            payload: Vec::new(),
+        };
+        let mut ready = false;
+        let mut reason = "busy";
+        for worker in &self.workers {
+            match worker
+                .decide(&options, &request, Duration::from_secs(1))
+                .await
+            {
+                Ok(Decision::NoMatch) => ready = true,
+                Ok(_) => reason = "worker_error",
+                Err(e) => reason = e.as_str(),
+            }
+        }
+        if ready { Ok(()) } else { Err(reason) }
+    }
+
     /// Check one rule's payload. `payload` is the captured bytes of the
     /// message/packet the rule governs.
     pub async fn check(&self, request: &CheckRequest) -> PythonOutcome {

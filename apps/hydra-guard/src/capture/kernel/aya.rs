@@ -64,6 +64,8 @@ pub struct AyaKernel {
     probe_attempted: bool,
     /// Whether the scope maps are currently published (activation fact).
     published: bool,
+    literal_scope: Option<[u64; 4]>,
+    literal_active: bool,
     /// The configured capture length, clamped to the ABI window, published to
     /// the kernel `CONFIG` map at every apply so the kernel's `capture_len()`
     /// agrees with the operator's preview setting instead of the ABI default.
@@ -99,6 +101,8 @@ impl AyaKernel {
                 probe: false,
                 probe_attempted: false,
                 published: false,
+                literal_scope: None,
+                literal_active: false,
                 capture_bytes,
             };
         }
@@ -109,6 +113,8 @@ impl AyaKernel {
                 probe: false,
                 probe_attempted: false,
                 published: false,
+                literal_scope: None,
+                literal_active: false,
                 capture_bytes,
             },
             Err(error) => Self {
@@ -117,6 +123,8 @@ impl AyaKernel {
                 probe: false,
                 probe_attempted: false,
                 published: false,
+                literal_scope: None,
+                literal_active: false,
                 capture_bytes,
             },
         }
@@ -193,6 +201,9 @@ impl AyaKernel {
     /// Publish the kernel scope table. Encodes with the shared ABI encoder, so
     /// the kernel's matcher and this writer cannot drift.
     fn publish(&mut self, plan: &AttachPlan) -> Result<(), KernelError> {
+        // Never carry an old rule across a service, endpoint or mode change.
+        self.set_literal(None)?;
+        self.literal_scope = None;
         let object = self
             .object
             .as_mut()
@@ -216,6 +227,9 @@ impl AyaKernel {
         Self::write_scope_count(object, 0)?;
         Self::write_scope_table(object, &table)?;
         Self::write_scope_count(object, count)?;
+        if plan.mode == crate::enforcement::Mode::Inline && plan.local_address.is_ipv4() {
+            self.literal_scope = scopes.first().map(hydra_ebpf_common::scope_words);
+        }
         self.published = true;
         Ok(())
     }
@@ -470,6 +484,35 @@ impl AyaKernel {
 }
 
 impl KernelBackend for AyaKernel {
+    fn set_literal(&mut self, literal: Option<&[u8]>) -> Result<(), KernelError> {
+        let Some(key) = self.literal_scope else {
+            return Ok(());
+        };
+        let masks = literal.and_then(hydra_ebpf_common::literal::compile);
+        if !self.literal_active && masks.is_none() {
+            return Ok(());
+        }
+        let map = self
+            .object
+            .as_mut()
+            .and_then(|obj| obj.map_mut("LITERAL"))
+            .ok_or_else(|| KernelError::new("kernel_map_missing", "LITERAL"))?;
+        let mut table: aya::maps::HashMap<
+            &mut MapData,
+            [u64; 4],
+            hydra_ebpf_common::literal::Masks,
+        > = aya::maps::HashMap::try_from(map)
+            .map_err(|e| KernelError::new("kernel_map_type", e.to_string()))?;
+        let active = masks.is_some();
+        match masks {
+            Some(value) => table.insert(&key, &value, 0),
+            None => table.remove(&key),
+        }
+        .map_err(|e| KernelError::new("literal_apply", e.to_string()))?;
+        self.literal_active = active;
+        Ok(())
+    }
+
     fn status(&self) -> KernelStatus {
         KernelStatus {
             available: self.object.is_some(),

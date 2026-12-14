@@ -194,6 +194,11 @@ pub struct KernelStatus {
 /// backend. Tests use a scripted backend; no mock is compiled into production.
 pub trait KernelBackend: Send {
     fn status(&self) -> KernelStatus;
+    /// Optional acceleration only. Backends without TCX always use the
+    /// complete INLINE userspace rules.
+    fn set_literal(&mut self, _literal: Option<&[u8]>) -> Result<(), KernelError> {
+        Ok(())
+    }
     /// Publish the scope maps. This must not attach or modify qdiscs.
     fn apply_scope(&mut self, plan: &AttachPlan) -> Result<(), KernelError>;
     /// Attach exactly the configured ingress and egress TCX links.

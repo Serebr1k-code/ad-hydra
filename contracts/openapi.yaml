@@ -3128,6 +3128,7 @@ components:
       - counters_unavailable_reason
       - kernel_scope_published
       - kernel_capture_bytes
+      - kernel_literal_drops
       - apply_gaps
       properties:
         abi_version:
@@ -3181,6 +3182,11 @@ components:
           description: |-
             Capture length the Guard published to the kernel `CONFIG` map (bytes,
             clamped); 0 means nothing was published.
+          minimum: 0
+        kernel_literal_drops:
+          type: integer
+          format: int64
+          description: TCX ingress drops, separate from NFQUEUE verdicts.
           minimum: 0
         kernel_object_sha256:
           type: string

@@ -242,7 +242,7 @@ impl Default for InlineConfig {
             queue_start: 100,
             queue_len_default: 128,
             queue_len_max: 256,
-            copy_range_bytes: 4096,
+            copy_range_bytes: u16::MAX.into(),
             payload_budget_bytes: 4 * 1024 * 1024,
         }
     }

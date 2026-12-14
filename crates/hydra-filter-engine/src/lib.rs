@@ -45,9 +45,54 @@ struct CompiledRule {
 pub struct CompiledSnapshot {
     pub revision: u64,
     rules: Vec<CompiledRule>,
+    inline_services: HashSet<String>,
     windows: std::sync::Mutex<rate::Windows>,
 }
 impl CompiledSnapshot {
+    /// Only a leading, unconditional packet drop can bypass userspace.
+    /// Keep the compiler's order (including the ID tiebreaker); never walk
+    /// past an allow, a rate counter, or an earlier diagnostic rule.
+    pub fn ingress_drop_literal(&self, service_id: &str) -> Option<&[u8]> {
+        let rule = &self
+            .rules
+            .iter()
+            .find(|c| {
+                c.rule.enabled
+                    && c.services.contains_key(service_id)
+                    && c.rule.filter_type == FilterType::Regex
+            })?
+            .rule;
+        let spec = rule.inspection.as_ref()?;
+        if rule.mode != Mode::Enforce
+            || rule.action != Action::DropPacket
+            || rule.expires_at_ms.is_some()
+            || spec.scope != InspectionScope::PacketPayload
+            || spec.direction == InspectionDirection::ServerToClient
+        {
+            return None;
+        }
+        let mut expr = &rule.expression;
+        loop {
+            match expr {
+                Expression::Scoped {
+                    direction: hydra_domain::RuleDirection::ClientToServer,
+                    scoped,
+                } => expr = scoped,
+                Expression::All { all: children } | Expression::Any { any: children }
+                    if children.len() == 1 =>
+                {
+                    expr = &children[0]
+                }
+                Expression::Predicate {
+                    field,
+                    op: Comparison::Contains,
+                    value: FieldValue::Bytes(bytes),
+                } if field == "raw.bytes" => return Some(bytes),
+                _ => return None,
+            }
+        }
+    }
+
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().map(|r| r.rule.id.as_str())
     }
@@ -91,6 +136,27 @@ impl CompiledSnapshot {
                     && c.rule.filter_type == FilterType::Python
                     && c.services.contains_key(service_id)
                     && c.services.get(service_id).is_some_and(|t| *t == *transport)
+            })
+            .map(|c| c.rule.id.as_str())
+            .collect()
+    }
+
+    /// The capture path must not execute an Inline checker a second time,
+    /// competing with the queued packet for a bounded worker slot.
+    pub fn diagnostic_python_ids(&self, context: &EvaluationContext<'_>) -> Vec<&str> {
+        let inline = self.inline_services.contains(context.service_id);
+        self.rules
+            .iter()
+            .filter(|c| {
+                let r = &c.rule;
+                r.enabled
+                    && r.filter_type == FilterType::Python
+                    && (!inline || r.mode != Mode::Enforce)
+                    && c.services.get(context.service_id) == Some(&context.transport)
+                    && r.expires_at_ms.is_none_or(|t| context.now_ms < t)
+                    && r.inspection
+                        .as_ref()
+                        .is_none_or(|spec| inspection_spec_applies_to_packet(spec, context))
             })
             .map(|c| c.rule.id.as_str())
             .collect()
@@ -213,7 +279,10 @@ impl CompiledSnapshot {
                     _ => {}
                 }
             }
-            let expression = CompiledExpression::compile(&rule.expression, 1, &mut 0)?;
+            let mut expression = CompiledExpression::compile(&rule.expression, 1, &mut 0)?;
+            if rule.inspection.is_some() {
+                expression.bind_inspection_regex();
+            }
             let streaming_size = references_size(&rule.expression);
             rules.push(CompiledRule {
                 rule,
@@ -231,15 +300,20 @@ impl CompiledSnapshot {
         Ok(Self {
             revision: snapshot.revision,
             rules,
+            inline_services: services
+                .iter()
+                .filter(|s| s.inspection_mode() == Some(InspectionMode::Inline))
+                .map(|s| s.id.clone())
+                .collect(),
             windows: std::sync::Mutex::new(Default::default()),
         })
     }
     pub fn evaluate(&self, context: &EvaluationContext<'_>) -> Evaluation {
-        self.evaluate_inner(context, false, false)
+        self.evaluate_inner(context, false, false, None)
     }
     /// Rehearse only byte-limit rules before forwarding a transport read.
     pub fn evaluate_stream_sizes(&self, context: &EvaluationContext<'_>) -> Evaluation {
-        self.evaluate_inner(context, true, false)
+        self.evaluate_inner(context, true, false, None)
     }
     /// Evaluate the rules a *single queued packet* can honestly decide:
     /// inspection scopes `PacketPayload`, `Datagram` and legacy field
@@ -248,7 +322,23 @@ impl CompiledSnapshot {
     /// packet — and a matching enforce rule with
     /// [`Action::DropPacket`] contributes both the hit and the packet action.
     pub fn evaluate_packet(&self, context: &EvaluationContext<'_>) -> Evaluation {
-        self.evaluate_inner(context, false, true)
+        self.evaluate_inner(context, false, true, None)
+    }
+
+    /// Evaluate only diagnostics belonging to this captured view. A derived
+    /// rolling window must never produce a second packet-rule decision.
+    pub fn evaluate_capture(&self, context: &EvaluationContext<'_>, window: bool) -> Evaluation {
+        self.evaluate_inner(context, false, false, Some(window))
+    }
+
+    pub fn has_window_rules(&self) -> bool {
+        self.rules.iter().any(|c| {
+            c.rule.enabled
+                && c.rule
+                    .inspection
+                    .as_ref()
+                    .is_some_and(|s| s.scope == InspectionScope::StreamWindow)
+        })
     }
     fn packet_applicable(&self, compiled: &CompiledRule, context: &EvaluationContext<'_>) -> bool {
         // A Python rule's content predicate is decided by an external checker
@@ -300,6 +390,7 @@ impl CompiledSnapshot {
         context: &EvaluationContext<'_>,
         size_only: bool,
         packet: bool,
+        capture_window: Option<bool>,
     ) -> Evaluation {
         let mut result = Evaluation::default();
         for compiled in &self.rules {
@@ -313,6 +404,17 @@ impl CompiledSnapshot {
             // Python rules are evaluated by an external checker worker; the
             // pure engine never regex-evaluates their content predicate.
             if r.filter_type == FilterType::Python {
+                continue;
+            }
+            if let Some(window) = capture_window
+                && let Some(spec) = r.inspection.as_ref()
+            {
+                if window != (spec.scope == InspectionScope::StreamWindow)
+                    || !direction_applies(spec, context)
+                {
+                    continue;
+                }
+            } else if capture_window == Some(true) {
                 continue;
             }
             if packet && !self.packet_applicable(compiled, context) {
@@ -420,6 +522,10 @@ fn inspection_spec_applies_to_packet(
     if matches!(spec.scope, InspectionScope::StreamWindow) {
         return false;
     }
+    direction_applies(spec, context)
+}
+
+fn direction_applies(spec: &hydra_domain::InspectionSpec, context: &EvaluationContext<'_>) -> bool {
     if matches!(spec.direction, InspectionDirection::Both) {
         return true;
     }

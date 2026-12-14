@@ -209,7 +209,9 @@ mod real {
             queue.set_fail_open(queue_num, false).map_err(|error| {
                 InlineError::new("queue_config_failed", format!("fail open: {error}"))
             })?;
-            queue.set_recv_gso(queue_num, true).map_err(|error| {
+            // Ask netfilter to segment offloaded traffic before queueing.
+            // Any residual aggregate still follows the incomplete policy.
+            queue.set_recv_gso(queue_num, false).map_err(|error| {
                 InlineError::new("queue_config_failed", format!("gso: {error}"))
             })?;
             queue.set_nonblocking(true);

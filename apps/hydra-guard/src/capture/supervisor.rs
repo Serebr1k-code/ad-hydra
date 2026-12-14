@@ -178,6 +178,49 @@ impl CaptureSupervisor {
         self.state.plan().unwrap_or_default()
     }
 
+    /// Rule publication and attachment replacement must not race. The
+    /// userspace engine retains every rule, including the accelerated one.
+    pub(crate) async fn apply_rules(
+        &self,
+        rules: &crate::inspection::rules::RuleCoordinator,
+        request: &hydra_wire::v1::ApplyRuleSnapshotRequest,
+    ) -> Result<u64, Rejection> {
+        // Worker startup needs no attachment state. Do not hold up unrelated
+        // service changes while waiting for the sandbox handshake.
+        if request.revision > rules.applied_revision()
+            && request.rules.iter().any(|r| {
+                r.enabled && r.filter_type == Some(hydra_wire::v1::FilterType::Python as i32)
+            })
+            && let Some(checker) = rules.python_checker()
+        {
+            checker.pool.prepare_workers().await.map_err(|reason| {
+                Rejection::new(
+                    "checker_start",
+                    format!(
+                        "Python checker not ready ({reason}). Check Guard's Python setup and retry."
+                    ),
+                )
+            })?;
+        }
+        let _transition = self.inner.lock().await;
+        let plan = self.current_plan();
+        rules.apply_with_kernel(request, &plan, |compiled| {
+            let literal = match plan.services.as_slice() {
+                [service]
+                    if service.inspection_mode == hydra_domain::InspectionMode::Inline
+                        && !service.is_relay()
+                        && service.local_address.is_ipv4() =>
+                {
+                    compiled.ingress_drop_literal(&service.service_id)
+                }
+                _ => None,
+            };
+            self.state
+                .with_kernel_mut(|kernel| kernel.set_literal(literal))
+                .map_err(|e| Rejection::new(e.code, e.message))
+        })
+    }
+
     pub fn live(&self) -> Arc<LiveStats> {
         self.live.clone()
     }

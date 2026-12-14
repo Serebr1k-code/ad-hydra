@@ -253,6 +253,8 @@ pub struct KernelCounters {
     /// ambient traffic: it is not in-scope loss and must not force `degraded`.
     /// Zero when the loaded object predates the appended counter slot.
     pub ambient_non_ip: u64,
+    /// Intentional TCX decisions, distinct from loss and NFQUEUE verdicts.
+    pub literal_drops: u64,
 }
 
 impl KernelCounters {
@@ -311,6 +313,7 @@ impl KernelCounters {
             truncations: totals[COUNTER_PREVIEW_TRUNCATED as usize],
             payload_read_failures: totals[COUNTER_PAYLOAD_READ_FAILED as usize],
             ambient_non_ip: totals[COUNTER_AMBIENT_NON_IP as usize],
+            literal_drops: totals[hydra_ebpf_common::COUNTER_LITERAL_DROPS as usize],
         })
     }
 }

@@ -370,7 +370,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         <section v-else-if="tab === 'regex'" class="space-y-2" :aria-disabled="!expressionEditable">
           <div><h3 class="font-medium">Match conditions</h3><p class="text-sm text-muted-foreground">Groups add parentheses. Choose whether all or any conditions inside a group must match. Each condition has its own direction.</p></div>
           <RuleGroupEditor :group="form.rules" :fields="availableFields" />
-          <p v-if="allGuardInline" class="text-sm text-muted-foreground">To block a byte pattern, choose Raw bytes (hex) → contains bytes → Drop packet. Guard can check the first 256 incoming bytes in eBPF for a leading 1–32 byte pattern. Inline checks the rest of the packet.</p>
+          <p v-if="allGuardInline" class="text-sm text-muted-foreground">Choose Raw bytes (hex) → contains bytes → Drop packet. For one IPv4 service, eBPF can check a top-priority 1–32 byte pattern in the first 256 incoming payload bytes. Inline checks the full packet on a miss.</p>
           <Button type="button" variant="outline" size="sm" @click="patternMode = true">Simple pattern</Button>
         </section>
 

@@ -81,6 +81,32 @@ fn drop_rule(on_incomplete: InspectionFallback) -> Rule {
     }
 }
 
+#[test]
+fn only_unconditional_leading_ingress_literal_can_be_accelerated() {
+    let rule = drop_rule(InspectionFallback::Allow);
+    let eligible = |rules| compile_rules(rules).ingress_drop_literal("svc").is_some();
+    assert!(eligible(vec![rule.clone()]));
+    assert!(
+        compile_rules(vec![rule.clone()])
+            .ingress_drop_literal("other")
+            .is_none()
+    );
+    let mut allow = rule.clone();
+    allow.id = "permit".into();
+    allow.action = hydra_domain::Action::Allow;
+    allow.priority += 1;
+    assert!(!eligible(vec![rule.clone(), allow]));
+    let mut shadow = rule.clone();
+    shadow.mode = Mode::Shadow;
+    assert!(!eligible(vec![shadow]));
+    let mut expiring = rule.clone();
+    expiring.expires_at_ms = Some(9999999999999);
+    assert!(!eligible(vec![expiring]));
+    let mut outgoing = rule;
+    outgoing.inspection.as_mut().unwrap().direction = InspectionDirection::ServerToClient;
+    assert!(!eligible(vec![outgoing]));
+}
+
 fn compile_rules(rules: Vec<Rule>) -> Arc<hydra_filter_engine::CompiledSnapshot> {
     let snapshot = RuleSnapshot { revision: 1, rules };
     let service = hydra_domain::Service {
@@ -305,6 +331,74 @@ fn b_matching_payload_drops_with_one_verdict_per_ticket() {
 }
 
 // --- (c) non-matching payload -> accept ---
+
+#[test]
+fn default_queue_preserves_late_match_in_large_packet() {
+    let mut payload = vec![b'x'; 59989];
+    payload.extend_from_slice(b"EVILPATTERN");
+    let mut packet = tcp_packet(&payload, false, true);
+    packet
+        .skb
+        .truncate(crate::config::InlineConfig::default().copy_range_bytes as usize);
+    let mut engine = engine_with(
+        FakeBackend::new(),
+        Some(compile_rules(vec![drop_rule(InspectionFallback::Allow)])),
+    );
+    assert_eq!(engine.process_packet(packet), InlineVerdict::Drop);
+}
+
+#[test]
+fn simple_window_regex_reports_only_on_the_rolling_view() {
+    let mut rule = drop_rule(InspectionFallback::Allow);
+    rule.mode = Mode::Shadow;
+    rule.action = hydra_domain::Action::Alert;
+    rule.inspection.as_mut().unwrap().scope = InspectionScope::StreamWindow;
+    rule.expression = Expression::Predicate {
+        field: "stream.text".into(),
+        op: Comparison::Regex,
+        value: FieldValue::String("first-second".into()),
+    };
+    let snapshot = compile_rules(vec![rule]);
+    let fields = std::collections::BTreeMap::from([
+        (
+            "direction".into(),
+            FieldValue::String("client_to_server".into()),
+        ),
+        (
+            "raw.bytes".into(),
+            FieldValue::Bytes(b"first-second".to_vec()),
+        ),
+    ]);
+    let context = hydra_domain::EvaluationContext {
+        service_id: "svc",
+        transport: hydra_domain::Transport::Tcp,
+        fields: &fields,
+        now_ms: 100,
+        safe_http: false,
+    };
+    assert!(snapshot.evaluate_packet(&context).hits.is_empty());
+    assert!(snapshot.evaluate_capture(&context, false).hits.is_empty());
+    assert_eq!(snapshot.evaluate_capture(&context, true).hits.len(), 1);
+}
+
+#[test]
+fn simple_ui_regex_matches_packet_bytes_even_with_binary_neighbors() {
+    let mut rule = drop_rule(InspectionFallback::Allow);
+    rule.expression = Expression::Predicate {
+        field: "stream.text".into(),
+        op: Comparison::Regex,
+        value: FieldValue::String("deny[0-9]+".into()),
+    };
+    let mut engine = engine_with(FakeBackend::new(), Some(compile_rules(vec![rule])));
+    assert_eq!(
+        engine.process_packet(tcp_packet(b"\xffdeny7\0", false, true)),
+        InlineVerdict::Drop
+    );
+    assert_eq!(
+        engine.process_packet(tcp_packet(b"denied", false, true)),
+        InlineVerdict::Accept
+    );
+}
 
 #[test]
 fn c_non_matching_payload_accepts() {

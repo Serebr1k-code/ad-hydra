@@ -28,7 +28,7 @@ pub struct Metadata {
     /// The rule (filter) id this check serves; the worker loads
     /// `/programs/<rule_id>.py`.
     pub rule_id: String,
-    /// Handler kind: `"raw"`, `"validate"`. `"http"`/`"history"` are reserved.
+    /// Handler kind: `"raw"`, `"validate"` or `"ready"` (no program loaded).
     pub kind: String,
     /// `"client_to_server"` or `"server_to_client"`; absent when unobserved.
     pub direction: Option<String>,

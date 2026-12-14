@@ -113,8 +113,11 @@ def decide(frame):
     if not sep or len(envelope) > 4096 or len(payload) > 1024 * 1024:
         raise ValueError("invalid envelope")
     meta = json.loads(envelope)
-    if meta["v"] != 1 or meta["kind"] not in ("raw", "validate"):
+    if meta["v"] != 1 or meta["kind"] not in ("raw", "validate", "ready"):
         raise ValueError("invalid protocol")
+    if meta["kind"] == "ready":
+        # A startup handshake must not load or execute a user program.
+        return b"\x00"
     try:
         handler = load(meta["rule_id"])
     except Invalid as error:

@@ -137,7 +137,11 @@ pub fn single_attach(
         local_address: service.local_address,
         ports: service.ports.clone(),
         transport: service.transport,
-        mode: Mode::Observe,
+        mode: if service.inspection_mode == hydra_domain::InspectionMode::Inline {
+            Mode::Inline
+        } else {
+            Mode::Observe
+        },
     })
 }
 

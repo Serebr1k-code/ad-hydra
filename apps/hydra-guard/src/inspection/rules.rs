@@ -102,6 +102,15 @@ impl RuleCoordinator {
         request: &v1::ApplyRuleSnapshotRequest,
         plan: &ScopePlan,
     ) -> Result<u64, Rejection> {
+        self.apply_with_kernel(request, plan, |_| Ok(()))
+    }
+
+    pub(crate) fn apply_with_kernel(
+        &self,
+        request: &v1::ApplyRuleSnapshotRequest,
+        plan: &ScopePlan,
+        publish: impl FnOnce(&CompiledSnapshot) -> Result<(), Rejection>,
+    ) -> Result<u64, Rejection> {
         if request.revision == 0 {
             return Err(Rejection::new(
                 "invalid_revision",
@@ -120,7 +129,7 @@ impl RuleCoordinator {
             .map_err(|e| Rejection::new("invalid_rule", e.to_string()))?;
         {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((applied, _)) = current.as_ref() {
+            if let Some((applied, compiled)) = current.as_ref() {
                 match request.revision.cmp(applied) {
                     // Same revision: an identical-rules retry is idempotent
                     // (no recompile, no state change); different rules under
@@ -128,6 +137,7 @@ impl RuleCoordinator {
                     // silent apply.
                     std::cmp::Ordering::Equal => {
                         if self.applied_fingerprint().as_deref() == Some(fingerprint.as_slice()) {
+                            publish(compiled)?;
                             return Ok(request.revision);
                         }
                         return Err(Rejection::new(
@@ -156,6 +166,9 @@ impl RuleCoordinator {
         let services = services_for(plan);
         let compiled = CompiledSnapshot::compile(snapshot, &services)
             .map_err(|error| Rejection::new("rule_compile", error.0))?;
+        // The supervisor serializes service/rule updates. A failed atomic
+        // map replacement leaves both previous snapshots in force.
+        publish(&compiled)?;
         self.stats.reset_to(&compiled);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -207,6 +220,14 @@ impl RuleCoordinator {
         &self,
         context: &hydra_domain::EvaluationContext<'_>,
     ) -> Vec<HitRecord> {
+        self.evaluate_capture(context, false)
+    }
+
+    pub(crate) fn evaluate_capture(
+        &self,
+        context: &hydra_domain::EvaluationContext<'_>,
+        window: bool,
+    ) -> Vec<HitRecord> {
         let snapshot = {
             let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
             match current.as_ref() {
@@ -214,7 +235,7 @@ impl RuleCoordinator {
                 None => return Vec::new(),
             }
         };
-        let evaluation = snapshot.evaluate(context);
+        let evaluation = snapshot.evaluate_capture(context, window);
         if evaluation.hits.is_empty()
             && matches!(
                 context.fields.get("raw.truncated"),
@@ -233,7 +254,9 @@ impl RuleCoordinator {
                 reason: String::new(),
             });
         }
-        self.dispatch_python(&snapshot, context);
+        if !window {
+            self.dispatch_python(&snapshot, context);
+        }
         records
     }
 
@@ -246,7 +269,7 @@ impl RuleCoordinator {
         context: &hydra_domain::EvaluationContext<'_>,
     ) {
         let rule_ids = snapshot
-            .python_rule_ids_for(context.service_id, &context.transport)
+            .diagnostic_python_ids(context)
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
@@ -637,6 +660,27 @@ mod tests {
         );
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_kernel_publication_keeps_previous_revision_and_counters() {
+        let coordinator = RuleCoordinator::new();
+        let plan = scope_plan();
+        coordinator
+            .apply(&rule_request(7, "svc", 2), &plan)
+            .unwrap();
+        evaluate(&coordinator, b"FLAGAB12CD99", false);
+        let rejected = coordinator.apply_with_kernel(&rule_request(8, "svc", 2), &plan, |_| {
+            Err(Rejection::new("literal_apply", "map update failed"))
+        });
+        assert_eq!(rejected.unwrap_err().code, "literal_apply");
+        assert_eq!(coordinator.applied_revision(), 7);
+        assert_eq!(coordinator.stats().to_maps().0.get("flag-rule"), Some(&1));
+        coordinator
+            .apply_with_kernel(&rule_request(6, "svc", 2), &plan, |_| {
+                panic!("stale rules reached the kernel")
+            })
+            .unwrap_err();
     }
 
     #[test]
