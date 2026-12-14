@@ -33,8 +33,13 @@ const guardStatusText=computed(()=>guardStatus.value?guardStatusLabel(guardStatu
 // when Guard has not reported, never fabricated zeros.
 const guardCountersLine=computed(()=>{
   const counters=guardStatus.value?.inline_counters
-  if (!counters) return ''
-  return `Guard packet decisions: ${counters.dropped} dropped · ${counters.accepts} allowed · checker failures allowed through: ${counters.checker_fail_allow} · checker failures dropped: ${counters.checker_fail_deny} · kernel queue overflows: ${counters.queue_overflow}`
+  const kernel=guardStatus.value?.kernel_literal_drops
+  if (!counters && !kernel) return ''
+  const summary=[`eBPF drops: ${kernel ?? 'unavailable'}`]
+  if (counters) summary.push(`Queue drops: ${counters.dropped}`, `Allowed: ${counters.accepts}`,
+    `Checker failures: ${counters.checker_fail_allow} allowed, ${counters.checker_fail_deny} dropped`,
+    `Queue overflows: ${counters.queue_overflow}`)
+  return summary.join(' · ')
 })
 // Relay listener state as reported by Guard; names come from the loaded services.
 const relayLines=computed(()=>relayListenerLines(guardStatus.value?.relay,id=>data.value?.items.find(item=>item.id===id)?.name||undefined))

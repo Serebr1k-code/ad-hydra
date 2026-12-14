@@ -31,6 +31,7 @@ export interface GuardCapability {
   reason?: string
   /** Cumulative INLINE packet-decision counters, when Guard reported them. */
   inline_counters?: InlineGuardCounters
+  kernel_literal_drops?: number
   /** Measured relay listener state per service, when Guard reported it. */
   relay?: RelayListener[]
 }
@@ -187,6 +188,7 @@ function inlineCounters(value: unknown): InlineGuardCounters | undefined {
  */
 export function parseGuardCapability(value: unknown): GuardCapability | undefined {
   const source = record(value)
+  const capture = record(source.capture)
   const installed = typeof source.installed === 'boolean' ? source.installed : undefined
   if (installed === undefined) return undefined
   const rawModes = Array.isArray(source.supported_inspection_modes)
@@ -210,6 +212,7 @@ export function parseGuardCapability(value: unknown): GuardCapability | undefine
         ? source.reason
         : undefined,
     inline_counters: inlineCounters(source.inline_counters),
+    kernel_literal_drops: capture.counters_available === true ? optionalCount(capture.kernel_literal_drops) : undefined,
     relay: relayListeners(source.relay),
   }
 }

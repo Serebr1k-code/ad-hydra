@@ -108,6 +108,15 @@ describe('relayListenerLines', () => {
 })
 
 describe('parseGuardCapability inline counters', () => {
+  it('distinguishes measured eBPF drops from unavailable or missing counters', () => {
+    const drops = (capture: unknown) =>
+      parseGuardCapability({ installed: true, connected: true, capture })?.kernel_literal_drops
+    expect(drops({ counters_available: true, kernel_literal_drops: 7 })).toBe(7)
+    expect(drops({ counters_available: true, kernel_literal_drops: 0 })).toBe(0)
+    expect(drops({ counters_available: false, kernel_literal_drops: 0 })).toBeUndefined()
+    expect(drops({ counters_available: true })).toBeUndefined()
+  })
+
   it('narrows the inline counter message when present', () => {
     const status = parseGuardCapability({
       installed: true,
