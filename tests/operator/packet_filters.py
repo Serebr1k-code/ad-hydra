@@ -177,6 +177,15 @@ def check():
     exchange(b"deny12x", "pass")
     exchange(b"x" * 249 + b"deny123", "kernel")
     exchange(b"x" * 250 + b"deny123", "inline")
+    # A Unicode dot consumes one scalar, not an arbitrary (possibly invalid)
+    # byte. Only explicit byte mode can put this dot into a byte mask.
+    rule["expression"]["value"]["value"] = "deny."
+    mutate("PATCH", "/" + fid, rule)
+    exchange(b"deny\xff", "pass")
+    exchange(b"denyA", "inline")
+    rule["expression"]["value"]["value"] = "deny(?-u:.)"
+    mutate("PATCH", "/" + fid, rule)
+    exchange(b"deny\xff", "kernel")
     rule["expression"] = dict(field="stream.text", op="regex", value=dict(type="string", value="deny[0-9]+"))
     mutate("PATCH", "/" + fid, rule)
     exchange(b"replacement", "pass")
