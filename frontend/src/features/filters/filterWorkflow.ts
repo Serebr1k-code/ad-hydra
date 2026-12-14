@@ -21,8 +21,15 @@ export async function enforceSavedFilter(call: Call, id: string) {
 
 async function writeEnforce(call: Call, path: string, saved: SavedFilter) {
   const { service_id, additional_service_ids, name, description, enabled, priority, expression, action, backend, expires_at_ms } = saved
+  // An evaluator switch is never part of "enforce": omitting filter_type/inspection
+  // would let Core decode the rule as a legacy Regex rule (deciding packets on the
+  // python rule's inert gating expression) and clear its stored program.
+  const evaluator = saved.filter_type === 'python'
+    ? { filter_type: saved.filter_type, inspection: saved.inspection }
+    : {}
   await call(path, 'PATCH', {
     service_id, additional_service_ids, name, description, enabled, priority, expression, action, backend, expires_at_ms,
+    ...evaluator,
     mode: 'enforce', expected_revision: saved.desired_revision,
   })
 }

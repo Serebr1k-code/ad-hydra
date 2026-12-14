@@ -47,3 +47,19 @@ test('direct enforcement needs no saved message or rehearsal', async () => {
   expect(calls[1]![2]).toMatchObject({ expected_revision: 8, mode: 'enforce', enabled: true })
   expect(calls[1]![2]).not.toHaveProperty('created_by')
 })
+
+test('enforcing a python filter preserves its evaluator kind and inspection spec', async () => {
+  const { enforceSavedFilter } = await import('./filterWorkflow')
+  const inspection = { version: 1, scope: 'packet_payload', direction: 'both', on_incomplete: 'allow', on_error: 'deny' }
+  let sent: unknown
+  await enforceSavedFilter(async (path, method, value) => {
+    if (method === 'PATCH') sent = value
+    return {
+      desired_revision: 4, service_id: 'docs', name: 'flag', description: '', enabled: true,
+      mode: 'shadow', priority: 10, expression: { field: 'direction', op: 'eq', value: { type: 'string', value: 'client_to_server' } },
+      action: { type: 'drop_packet' }, backend: 'userspace', expires_at_ms: null,
+      filter_type: 'python', inspection,
+    }
+  }, 'r')
+  expect(sent).toMatchObject({ mode: 'enforce', expected_revision: 4, filter_type: 'python', inspection })
+})

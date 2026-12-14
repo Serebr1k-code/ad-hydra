@@ -462,6 +462,17 @@ impl Control {
             move |d| {
                 if let Some(old) = d.rules.rules.iter_mut().find(|r| r.id == rule.id) {
                     anyhow::ensure!(!create, "filter already exists");
+                    // The evaluator kind is decided when the filter is created
+                    // (and a Python program is provisioned for it). Silently
+                    // switching a Python rule to Regex would decide packets on
+                    // its inert gating expression instead of its checker, and
+                    // switching Regex to Python would enforce without a
+                    // provisioned program. Refuse instead of reordering or
+                    // weakening (capability-completeness norm).
+                    anyhow::ensure!(
+                        old.filter_type == rule.filter_type,
+                        "filter_type cannot change on an existing filter"
+                    );
                     *old = rule;
                 } else {
                     anyhow::ensure!(create, "filter not found");
@@ -558,7 +569,10 @@ impl Control {
         F: FnOnce(&mut Desired) -> anyhow::Result<()> + Send + 'static,
     {
         let result=self.db.run(move|db|{let tx=db.transaction()?;let mut desired=load(&tx)?;if desired.services.revision!=expected{return Err(Conflict.into())}let before=serde_json::to_value(&desired)?;change(&mut desired)?;desired.services.revision=desired.services.revision.checked_add(1).filter(|v|*v<=i64::MAX as u64).ok_or_else(||anyhow::anyhow!("revision exhausted"))?;desired.rules.revision=desired.services.revision;desired.apply_error=None;desired.services.validate().map_err(anyhow::Error::msg)?;hydra_filter_engine::CompiledSnapshot::compile(desired.rules.clone(),&desired.services.services)?;
- if kind=="filter" && !delete && desired.rules.rules.iter().any(|r|r.id==id && r.filter_type!=hydra_domain::FilterType::Python){
+ if kind=="filter" && (delete || desired.rules.rules.iter().any(|r|r.id==id && r.filter_type!=hydra_domain::FilterType::Python)){
+     // A deleted filter must not leave a python program behind: the row would
+     // count against the 16-program limit and keep being shipped to Guard by
+     // the reconcile inventory diff for a rule that no longer exists.
      crate::modules::filters::program::clear(&tx,&id,&actor,&request)?;
  }
  let services=serde_json::to_string(&desired.services.services)?;let rules=serde_json::to_string(&desired.rules.rules)?;anyhow::ensure!(services.len()+rules.len()<=1024*1024,"snapshot quota exceeded");tx.execute("UPDATE control_state SET revision=?1,services=?2,rules=?3,apply_error=NULL WHERE id=1",params![desired.services.revision as i64,services,rules])?;let now=crate::modules::auth::now();if create{tx.execute("INSERT INTO control_attribution(kind,id,created_by,updated_by,created_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4)",params![kind,id,actor.id,now])?;}else if delete{tx.execute("DELETE FROM rule_tests WHERE id=?1",[&id])?;tx.execute("DELETE FROM control_attribution WHERE kind=?1 AND id=?2",params![kind,id])?;}else{tx.execute("UPDATE control_attribution SET updated_by=?3,updated_at=?4 WHERE kind=?1 AND id=?2",params![kind,id,actor.id,now])?;}

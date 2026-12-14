@@ -383,6 +383,42 @@ async fn filters_program_storage_audit_conflicts_and_cascade() {
     assert!(program::inventory(&c).await.unwrap().is_empty());
     std::fs::remove_dir_all(path).unwrap();
 }
+/// The evaluator kind is fixed at creation: a PATCH may never retarget a
+/// Python rule as Regex (or the reverse). Silent conversion would decide
+/// packets on the python rule's inert gating expression and clear its
+/// provisioned program.
+#[tokio::test]
+async fn rule_patch_cannot_change_the_evaluator_kind() {
+    let (c, path) = setup().await;
+    c.put_service(actor("alice"), 0, service(), true, "create".into())
+        .await
+        .unwrap();
+    let mut python = rule();
+    python.filter_type = FilterType::Python;
+    python.enabled = false;
+    c.put_rule(actor("alice"), 1, python.clone(), true, "create".into())
+        .await
+        .unwrap();
+    let mut as_regex = python.clone();
+    as_regex.filter_type = FilterType::Regex;
+    let error = c
+        .put_rule(actor("bob"), 2, as_regex, false, "patch".into())
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("filter_type cannot change"));
+    // A same-kind edit still succeeds and keeps the python type.
+    python.priority = 20;
+    c.put_rule(actor("bob"), 2, python, false, "patch".into())
+        .await
+        .unwrap();
+    let desired = c.desired().await.unwrap();
+    let stored = desired.rules.rules.iter().find(|r| r.id == "rule").unwrap();
+    assert_eq!(stored.filter_type, FilterType::Python);
+    assert_eq!(stored.priority, 20);
+    drop(c);
+    std::fs::remove_dir_all(path).unwrap();
+}
 #[tokio::test]
 async fn colors_are_persistent_audited_and_independent_of_proxy_revisions() {
     let (c, path) = setup().await;
