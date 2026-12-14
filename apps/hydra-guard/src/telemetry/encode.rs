@@ -304,15 +304,22 @@ fn coverage_state(coverage: Coverage) -> CaptureCoverageState {
 }
 
 fn coverage(message: &MessageEvent) -> CaptureCoverage {
+    // A row that reports truncated bytes must always name why. A derived view
+    // (e.g. the bounded `stream_window` snapshot) inherits the segment's
+    // definitive coverage but still reports the bytes it evicted, so an empty
+    // reason next to `truncated_bytes > 0` would read as unexplained capture
+    // loss (observed in team1 as a "4096 truncation despite the 65 536
+    // default"). The message reason is the honest source.
+    let reason = if message.coverage.is_definitive() && message.truncated_bytes == 0 {
+        String::new()
+    } else {
+        message.reason.to_owned()
+    };
     CaptureCoverage {
         state: Some(coverage_state(message.coverage)),
         truncated_bytes: u64::from(message.truncated_bytes),
         records_truncated: u64::from(message.truncated_bytes > 0),
-        reason: if message.coverage.is_definitive() {
-            String::new()
-        } else {
-            message.reason.to_owned()
-        },
+        reason,
     }
 }
 
@@ -618,6 +625,72 @@ mod tests {
         assert_eq!(proto.preview_mode, v1::PreviewMode::Snapshot as i32);
         assert!(proto.body_ref.is_some());
         assert_eq!(proto.generation, proto.prefix_len);
+    }
+
+    /// Regression (team1, 2026-12-14): a whole TCP segment larger than 4096
+    /// bytes — both directions — encodes with the full retained prefix and no
+    /// truncation flags, even though the derived stream window (default
+    /// 4096) also emits a bounded snapshot row for the same bytes.
+    #[test]
+    fn a_segment_larger_than_4096_encodes_whole_in_both_directions() {
+        let payload: Vec<u8> = (0..4167).map(|i| (i % 251) as u8).collect();
+        let mut table = crate::flows::FlowTable::new(
+            Arc::new(crate::flows::key::CountingIdentity::new()),
+            crate::flows::Limits {
+                stream_window_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (direction, seq) in [
+            (Direction::ClientToServer, 1001u32),
+            (Direction::ServerToClient, 5001u32),
+        ] {
+            table.observe(observation(
+                Transport::Tcp,
+                direction,
+                crate::flows::TCP_FLAG_SYN,
+                seq - 1,
+                &[],
+                0,
+                1_000_000_000,
+            ));
+            let events = table.observe(observation(
+                Transport::Tcp,
+                direction,
+                crate::flows::TCP_FLAG_ACK,
+                seq,
+                &payload,
+                4167,
+                1_001_000_000,
+            ));
+            let m = messages(events);
+            assert_eq!(m.len(), 2, "segment message + window snapshot");
+            // The real capture message is the whole packet, end to end.
+            let proto = message_to_proto(&m[0], &anchor(), crate::capture::MAX_PREVIEW_BYTES);
+            assert_eq!(proto.prefix_len, 4167, "whole packet, no 4096 cut");
+            assert_eq!(proto.preview.len(), 4167);
+            assert!(!proto.preview_truncated);
+            assert_eq!(proto.body_length, 4167);
+            let coverage = proto.coverage.expect("coverage present");
+            assert_eq!(coverage.truncated_bytes, 0);
+            assert_eq!(
+                coverage.state,
+                v1::CaptureCoverageState::CompleteForScope as i32
+            );
+            // The derived window snapshot stays honest about its own bound:
+            // 4096 retained bytes, 71 evicted, and the reason names the view.
+            let window = message_to_proto(&m[1], &anchor(), crate::capture::MAX_PREVIEW_BYTES);
+            assert_eq!(window.prefix_len, 4096);
+            assert!(window.preview_truncated);
+            assert_eq!(window.body_length, 4167);
+            let coverage = window.coverage.expect("coverage present");
+            assert_eq!(coverage.truncated_bytes, 71);
+            assert_eq!(
+                coverage.reason, "stream_window",
+                "a row reporting truncated bytes names why"
+            );
+        }
     }
 
     #[test]

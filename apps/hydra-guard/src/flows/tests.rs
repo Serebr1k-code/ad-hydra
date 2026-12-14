@@ -1184,6 +1184,70 @@ fn stream_window_evicts_oldest_bytes_and_counts_them() {
     assert_eq!(m[1].state, MessageState::Partial);
 }
 
+/// (e) Regression (team1, 2026-12-14): a 4167-byte TCP segment produced a row
+/// with `prefix_len = 4096`, `coverage_truncated_bytes = 71`,
+/// `preview_truncated = true`, which read as a 4096-byte capture truncation
+/// "despite the ABI/config default 65 536". That row is the derived
+/// `stream_window` snapshot (default window 4096, 71 bytes evicted from the
+/// front), not a truncated capture: the segment message itself is retained
+/// whole in **both** directions, and the kernel capture length is untouched.
+#[test]
+fn segments_larger_than_the_window_are_retained_whole_and_window_rows_stay_honest() {
+    let mut table = windowed_table(4096);
+    let key = key(Transport::Tcp);
+    let payload: Vec<u8> = (0..4167).map(|i| (i % 251) as u8).collect();
+
+    table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_SYN,
+        1000,
+        &[],
+        0,
+        10,
+    ));
+    let client = table.observe(observation(
+        key.clone(),
+        Direction::ClientToServer,
+        TCP_FLAG_ACK,
+        1001,
+        &payload,
+        4167,
+        20,
+    ));
+    let m = messages(&client);
+    assert_eq!(m.len(), 2, "segment message + window snapshot");
+    // The real capture message: the whole packet, no truncation, no 4096 cut.
+    assert_eq!(m[0].reason, "tcp_stream_prefix");
+    assert_eq!(&*m[0].payload, &payload[..], "whole segment retained");
+    assert_eq!(m[0].payload_len, 4167);
+    assert_eq!(m[0].truncated_bytes, 0);
+    // The derived window view: bounded by the window, evicted bytes counted.
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(m[1].payload.len(), 4096);
+    assert_eq!(m[1].payload_len, 4167);
+    assert_eq!(m[1].truncated_bytes, 71, "evicted from the window front");
+
+    // Same for the server-to-client direction.
+    let server = table.observe(observation(
+        key,
+        Direction::ServerToClient,
+        TCP_FLAG_ACK,
+        5000,
+        &payload,
+        4167,
+        30,
+    ));
+    let m = messages(&server);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[0].reason, "tcp_stream_prefix");
+    assert_eq!(&*m[0].payload, &payload[..], "whole response retained");
+    assert_eq!(m[0].payload_len, 4167);
+    assert_eq!(m[0].truncated_bytes, 0);
+    assert_eq!(m[1].reason, "stream_window");
+    assert_eq!(m[1].truncated_bytes, 71);
+}
+
 /// (d) A sequence gap clears the window, reports the loss, and the post-gap
 /// segment re-seeds a fresh window epoch.
 #[test]
