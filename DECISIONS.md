@@ -1932,3 +1932,19 @@ commits and live-verified.
   bounded readiness exchange during rule application, before the first
   packet's deadline. It loads no user code. The capture path does not
   repeat Inline Enforce Python checks.
+
+## 070 — Fixed-position packet regexes and baseline KVM builds (2026-12-14)
+
+- Guard can publish a packet regex only when the entire normalized expression
+  reduces to 1–32 independent byte sets. The same Shift-And table represents
+  a literal (one choice at each position) or a class (multiple choices).
+  There is no kernel regex parser, prefix-only drop or extra packet loop.
+  Keep the eligibility and scan bounds of 069. If a replacement cannot be
+  represented exactly, remove the old table and use the full queue evaluator.
+  `kernel_literal_drops` retains its wire name and counts both kinds of
+  positive table matches. The map layout and wire schema stay compatible.
+- Ship baseline x86-64 Rust and native C code. The optional Vectorscan
+  experiment's SSE4.2 requirement is not a Hydra requirement. Test release
+  commands, the installer preview, filter evaluation, mask matching and
+  compression under QEMU `kvm64`. CPU emulation does not prove a guest can
+  attach TCX or activate NFQUEUE; verify those on the isolated team1 network.

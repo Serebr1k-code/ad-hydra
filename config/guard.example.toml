@@ -34,7 +34,7 @@ spool_path = "/var/lib/hydra/guard/spool"
 spool_quota_bytes = 67108864          # 64 MiB bounded durable spool
 history_bytes = 33554432              # 32 MiB bounded in-memory raw-preview history
 history_ttl_ms = 3600000              # 1 h
-preview_bytes = 128                   # eBPF ABI preview bound (64..=128)
+preview_bytes = 65536                 # whole packet, matching the installer default
 max_flows = 256
 tcp_idle_ms = 300000
 udp_idle_ms = 30000
@@ -45,15 +45,11 @@ sample_max_bytes = 4096               # bounded on-demand sample read for Stream
 
 [kernel]
 # Optional exact artifact identity. When set, a binary embedding a different
-# kernel object sha256 is refused instead of loaded. Empty = accept the object
+# kernel object sha256 is refused instead of loaded. Omit to use the object
 # already embedded by the reviewed `--features kernel` build.
 #
-# This example names the object embedded by the reviewed capture-fixes
-# `hydra-guard` load-test build (see `docs/guard-release-artifacts.md`). Set
-# `expected_object_sha256` only to the sha256 recorded for the exact
-# `hydra-guard` binary you deploy; re-pin it whenever that binary changes. A
-# stale or copied hash makes Guard refuse to load its own embedded object.
-expected_object_sha256 = "013e95e4b61d0f7d8c5cdee698c56b7b9c28767a08e0d8fac2af096b36dab410"
+# Set expected_object_sha256 only to the object digest verified for the
+# specific Guard binary you deploy. Re-pin it whenever the object changes.
 
 [mirror]
 # Diagnostic mirroring is a separate, independently enabled resource. It is NOT

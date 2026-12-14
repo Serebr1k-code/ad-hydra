@@ -5,7 +5,9 @@ on:
     paths: &inputs
       - 'apps/**'
       - 'crates/**'
+      - 'ebpf/**'
       - 'contracts/**'
+      - 'config/**'
       - 'frontend/**'
       - 'migrations/**'
       - 'tests/**'
@@ -70,7 +72,7 @@ jobs:
             --component rustfmt --component clippy \
             --target x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler musl-tools zstd bubblewrap libseccomp2 apparmor apparmor-profiles
+          sudo apt-get install -y protobuf-compiler musl-tools zstd bubblewrap libseccomp2 apparmor apparmor-profiles qemu-user
           # The kernel object's static checks read disassembly; they are written
           # against LLVM 23 (same major as the pinned bpf-linker), not the
           # distribution default.
@@ -136,13 +138,27 @@ jobs:
           chmod +x "$HOME/.guard-tools/bin/bpf-linker"
           scripts/build-ebpf.sh
       - run: cargo test --locked -p hydra-guard --all-targets --features inline,kernel
-      - name: Build static Linux binaries
+      - name: Build static Linux binaries and check Common KVM compatibility
+        env:
+          # Keep Rust and bundled C libraries portable across guest CPUs.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-cpu=x86-64"
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER: "qemu-x86_64 -cpu kvm64"
         run: |
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
-          CC_x86_64_unknown_linux_musl=musl-gcc \
-            cargo build --locked --release --target x86_64-unknown-linux-musl \
-              --features hydra-guard/kernel,hydra-guard/inline \
-              --manifest-path Cargo.toml -p hydra-core -p hydra-guard
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-unknown-linux-musl \
+            --features hydra-guard/kernel,hydra-guard/inline \
+            --manifest-path Cargo.toml -p hydra-core -p hydra-guard
+          cargo test --locked --release --target x86_64-unknown-linux-musl --lib \
+            -p hydra-filter-engine -p hydra-ebpf-common -p hydra-compression -- --test-threads=1
+          preview=$(mktemp -d)
+          HYDRA_CONFIG_CORE_UID=1234 bash scripts/install-hydra.sh --config-only "$preview"
+          release=target/x86_64-unknown-linux-musl/release
+          qemu-x86_64 -cpu kvm64 "$release/hydra-core" openapi > "$preview/openapi.yaml"
+          diff -u contracts/openapi.yaml "$preview/openapi.yaml"
+          qemu-x86_64 -cpu kvm64 "$release/hydra-guard" --check --config "$preview/guard.toml" \
+            | grep -Fx 'kernel_capture=true inline_enforcement=true'
           mkdir -p dist/linux-x86_64-musl
           install -m 0755 target/x86_64-unknown-linux-musl/release/hydra-core \
             dist/linux-x86_64-musl/hydra-core-linux-x86_64-musl

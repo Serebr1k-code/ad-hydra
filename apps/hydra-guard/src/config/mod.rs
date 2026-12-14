@@ -623,6 +623,11 @@ mod tests {
             .expect("example config is a valid, supported Guard shape");
         assert!(matches!(config.socket_mode, 0o600 | 0o660));
         assert!(config.capture.enabled);
+        assert_eq!(
+            config.capture.preview_bytes,
+            hydra_ebpf_common::MAX_CAPTURE_BYTES as u32
+        );
+        assert!(config.kernel.expected_object_sha256.is_none());
         assert!(config.snapshot.services.is_empty());
     }
 
