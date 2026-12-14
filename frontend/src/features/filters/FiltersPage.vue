@@ -229,11 +229,11 @@ onMounted(async () => {
     <div class="flex items-start gap-3">
       <aside v-if="services.length" aria-label="Services" class="w-56 shrink-0 overflow-hidden rounded-md border">
         <button type="button" class="flex w-full items-center gap-2 border-b px-2 py-2 text-left text-sm" :class="serviceFilter === '' ? 'bg-secondary' : ''" @click="serviceFilter = ''">
-          <span class="flex-1 truncate">All services</span><span class="text-xs tabular-nums text-muted-foreground">{{ (data?.items ?? []).length }}</span>
+          <span class="flex-1 truncate">All services</span><span class="text-xs tabular-nums text-muted-foreground">Filters: {{ (data?.items ?? []).length }}</span>
         </button>
         <button v-for="service in serviceRows" :key="service.id" type="button" class="flex w-full items-center gap-2 border-b px-2 py-2 text-left text-sm last:border-b-0" :class="serviceFilter === service.id ? 'bg-secondary' : ''" @click="serviceFilter = service.id">
           <span class="size-2 shrink-0 rounded-full" :style="{ background: service.color }" aria-hidden="true" />
-          <span class="flex-1 truncate">{{ service.name }}</span><span class="text-xs tabular-nums text-muted-foreground">{{ service.hits }}</span>
+          <span class="flex-1 truncate">{{ service.name }}</span><span class="text-xs tabular-nums text-muted-foreground">Hits: {{ service.hits }}</span>
         </button>
       </aside>
       <div class="min-w-0 flex-1 space-y-3">
