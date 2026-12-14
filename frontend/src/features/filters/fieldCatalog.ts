@@ -5,7 +5,6 @@ export interface FieldService { id: string; protocol_id: string }
 
 /** Built-in schemas only: the WASM decoder activation surface is gone. */
 const NATIVE_SCHEMAS: Record<string, DecoderFieldSchema[]> = {
-  raw: [{ path: 'raw.bytes', field_type: 'bytes' }],
   utf8: [{ path: 'utf8.text', field_type: 'string' }],
   http: [
     { path: 'http.method', field_type: 'string' },
@@ -24,6 +23,7 @@ const NATIVE_SCHEMAS: Record<string, DecoderFieldSchema[]> = {
 
 const universal: RuleField[] = [
   { value: 'stream.text', label: 'Raw stream window (text)', kind: 'string' },
+  { value: 'raw.bytes', label: 'Raw bytes (hex)', kind: 'bytes', schemaType: 'bytes' },
   { value: 'body.size', label: 'Body/transfer size (live bytes)', kind: 'number' },
   { value: 'transfer.bytes', label: 'Total transferred (this direction)', kind: 'number' },
   { value: 'packet.size', label: 'Read/datagram size (bytes)', kind: 'number' },

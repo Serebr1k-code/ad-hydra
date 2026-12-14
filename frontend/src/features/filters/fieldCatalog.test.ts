@@ -1,5 +1,15 @@
 import { expect, test } from 'bun:test'
 import { fieldsForService } from './fieldCatalog'
+import { toExpression } from './ruleBuilder'
+
+test('packet byte filters remain binary on decoded services', () => {
+  for (const protocol_id of ['http', 'utf8', 'raw']) {
+    const fields = fieldsForService({ id: 'svc', protocol_id })
+    expect(fields.filter(field => field.value === 'raw.bytes').map(field => field.kind)).toEqual(['bytes'])
+    expect(toExpression({ id: 'p', kind: 'condition', field: 'raw.bytes', op: 'contains', value: '00 FF' }, fields))
+      .toEqual({ field: 'raw.bytes', op: 'contains', value: { type: 'bytes', value: [0, 255] } })
+  }
+})
 
 test('lists universal and built-in decoder scalar fields with native types', () => {
   const fields = fieldsForService({ id: 'svc', protocol_id: 'http' })

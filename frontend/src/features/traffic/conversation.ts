@@ -6,6 +6,12 @@ import type { SearchItem } from './liveSocket'
 
 export type StreamMode = 'decoded' | 'terminal'
 
+/** Older Guard versions published rolling inspection copies as messages.
+ * Preserve a selected legacy search result without repeating every window. */
+export function conversationRows(rows: Message[], focusedId?: string): Message[] {
+  return rows.filter(row => row.reason !== 'stream_window' || row.message_id === focusedId)
+}
+
 /** Raw services render the decoded/raw conversation; the old 'bytes' mode drew nothing. */
 export function streamMode(protocolId: string): StreamMode {
   return initialStreamMode(protocolId) === 'terminal' ? 'terminal' : 'decoded'

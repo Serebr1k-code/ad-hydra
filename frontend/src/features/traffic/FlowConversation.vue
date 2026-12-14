@@ -18,7 +18,7 @@ const TerminalStream=defineAsyncComponent(()=>import('./TerminalStream.vue'))
 import { eventMessage,mergeMessages,type TrafficEvent } from './live'
 import { closureReasonText,decoderWarningText,differences,direction,fields,flowByteTotals,flowRows,messageRows,onlyRawSummaryMessages,record,timestamp,type Flow,type Message } from './traffic'
 import { messageKindLabel } from '@/shared/labels'
-import { bodySegments,bodyText,hitSegments,messageMeta,pageAnchor,streamMode,nearBottom,type HistoryMoveDirection } from './conversation'
+import { bodySegments,bodyText,conversationRows,hitSegments,messageMeta,pageAnchor,streamMode,nearBottom,type HistoryMoveDirection } from './conversation'
 import { provenanceBadges } from './provenance'
 import { hasInspectionHit, inspectionBadge, messageInspection } from './inspection'
 import { PACKET_ENFORCEMENT_BANNER } from '@/features/filters/inspection'
@@ -47,7 +47,7 @@ const focusedId=computed(()=>focusHit.value?.message_id)
 const mode=ref(streamMode(props.protocolId??'raw')),side=ref<'both'|'1'|'2'>('both'),loading=ref(false),error=ref(''),notice=ref('')
 const decoderWarning=computed(()=>decoderWarningText(record(detail.value).decoder_warnings))
 const forwardedTotals=computed(()=>flowByteTotals(detail.value))
-const visible=computed(()=>messages.value.filter(m=>(props.showBlocked||m.blocked!==true)&&(side.value==='both'||String(m.direction)===side.value)))
+const visible=computed(()=>conversationRows(messages.value,focusedId.value).filter(m=>(props.showBlocked||m.blocked!==true)&&(side.value==='both'||String(m.direction)===side.value)))
 const streamCountLabel=computed(()=>rawSummariesOnly.value?`${messages.value.length} raw metadata records`:captureCounters(visible.value).label)
 const openCapture=ref<Record<string,boolean>>({})
 function capture(message:Message){return captureView(message)}

@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import {
   bodySegments,
   bodyText,
+  conversationRows,
   deltaLabel,
   flagPreviewSegments,
   hitSegments,
@@ -16,6 +17,16 @@ import {
 } from './conversation'
 import { messageRows } from './traffic'
 import type { Message } from './traffic'
+
+test('historical inspection windows never repeat bytes in the conversation, but direct links still work', () => {
+  const rows = messageRows({ items: [
+    { message_id: 'p', reason: 'tcp_stream_prefix' },
+    { message_id: 'w', reason: 'stream_window' },
+    { message_id: 'u', reason: 'complete_datagram' },
+  ], next_cursor: null })
+  expect(conversationRows(rows).map(row => row.message_id)).toEqual(['p', 'u'])
+  expect(conversationRows(rows, 'w')).toEqual(rows)
+})
 import type { FlagSpan } from './highlight'
 import type { SearchItem } from './liveSocket'
 

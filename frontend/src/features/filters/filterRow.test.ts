@@ -43,6 +43,7 @@ describe('flat filter rows', () => {
     expect(defaultActionType('http', 'tcp')).toBe('block')
     expect(defaultActionType('raw', 'tcp')).toBe('drop_connection')
     expect(defaultActionType('raw', 'udp')).toBe('drop_datagram')
+    expect(defaultActionType('http', 'tcp', true)).toBe('drop_packet')
   })
 
   test('an empty pattern is still a row so the editor can open it', () => {

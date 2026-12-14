@@ -212,7 +212,7 @@ watch(() => [props.open, props.filter, props.services] as const, ([open]) => {
   form.mode = filter?.mode ?? 'enforce'
   form.priority = filter?.priority ?? 10
   const chosen = props.services.find(service => service.id === form.service_id)
-  form.actionType = filter ? actionType : defaultActionType(chosen?.protocol_id ?? 'raw', chosen?.transport ?? 'tcp')
+  form.actionType = filter ? actionType : defaultActionType(chosen?.protocol_id ?? 'raw', chosen?.transport ?? 'tcp', allGuardInline.value)
   form.httpStatus = typeof action.http_status === 'number' ? action.http_status : 403
   form.tag = typeof action.tag === 'string' ? action.tag : ''
   const localExpiration = filter?.expires_at_ms ? new Date(filter.expires_at_ms - new Date().getTimezoneOffset() * 60_000) : null
@@ -299,10 +299,9 @@ watch(() => form.service_id, id => {
   if (form.additional_service_ids.includes(id)) changeService(id, false)
   if (isPythonRule.value) return
   if (!props.filter && availableFields.value.length) form.rules = createGroup('all', defaultField.value, availableFields.value)
-  if (!props.filter && ['drop_connection', 'drop_datagram', 'drop_packet'].includes(form.actionType)) {
+  if (!props.filter && ['drop_connection', 'drop_datagram', 'drop_packet', 'block'].includes(form.actionType)) {
     const chosen = props.services.find(service => service.id === id)
-    if (chosen && isGuardInline(chosen.backend)) { form.actionType = 'drop_packet' }
-    else { form.actionType = chosen?.transport === 'udp' ? 'drop_datagram' : 'drop_connection' }
+    form.actionType = defaultActionType(chosen?.protocol_id ?? 'raw', chosen?.transport ?? 'tcp', isGuardInline(chosen?.backend))
   }
 })
 function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'expected_revision'> {
@@ -371,6 +370,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         <section v-else-if="tab === 'regex'" class="space-y-2" :aria-disabled="!expressionEditable">
           <div><h3 class="font-medium">Match conditions</h3><p class="text-sm text-muted-foreground">Groups add parentheses. Choose whether all or any conditions inside a group must match. Each condition has its own direction.</p></div>
           <RuleGroupEditor :group="form.rules" :fields="availableFields" />
+          <p v-if="allGuardInline" class="text-sm text-muted-foreground">To block a byte pattern, choose Raw bytes (hex) → contains bytes → Drop packet. Guard can check the first 256 incoming bytes in eBPF for a leading 1–32 byte pattern. Inline checks the rest of the packet.</p>
           <Button type="button" variant="outline" size="sm" @click="patternMode = true">Simple pattern</Button>
         </section>
 

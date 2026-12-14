@@ -37,7 +37,8 @@ export function expressionFromRow(row: FilterRow): Expression {
 }
 
 /** HTTP services answer a block with a status; other transports drop. */
-export function defaultActionType(protocolId: string, transport: string): string {
+export function defaultActionType(protocolId: string, transport: string, inline = false): string {
+  if (inline) return 'drop_packet'
   if (protocolId === 'http') return 'block'
   return transport === 'udp' ? 'drop_datagram' : 'drop_connection'
 }
