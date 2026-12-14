@@ -572,6 +572,26 @@ fn counter_slots_are_append_only_and_keep_abi_v1_stable() {
 }
 
 #[test]
+fn fixed_byte_sets_match_each_position_independently() {
+    use crate::literal::{compile_sets, matches};
+    let mut positions = [[0u64; 4]; 2];
+    for b in 0..256 {
+        positions[b % 2][b / 64] |= 1 << (b % 64);
+    }
+    let table = compile_sets(&positions).unwrap();
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            assert_eq!(matches(&table, &[a, b]), a % 2 == 0 && b % 2 == 1);
+        }
+    }
+    assert!(compile_sets(&[]).is_none());
+    assert!(compile_sets(&[[!0; 4]; 33]).is_none());
+    let widest = compile_sets(&[[!0; 4]; 32]).unwrap();
+    assert!(!matches(&widest, &[255; 31]));
+    assert!(matches(&widest, &[255; 32]));
+}
+
+#[test]
 fn byte_match_is_exact_bounded_and_handles_repeated_prefixes() {
     use crate::literal::{compile, matches};
     assert!(compile(b"").is_none());

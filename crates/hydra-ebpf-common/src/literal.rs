@@ -1,7 +1,26 @@
 //! One immutable Shift-And table. Mask `b` has bit `i` set iff byte `b`
-//! occurs at position `i`; the final word selects the accepting bit.
+//! is accepted at position `i`; the final word selects the accepting bit.
 /// Value of the kernel LITERAL map, keyed by scope words.
 pub type Masks = [u32; 257];
+
+/// Transpose fixed-width byte sets into the same table as exact literals.
+/// Only userspace builds tables. The packet loop never parses expressions.
+#[must_use]
+pub fn compile_sets(positions: &[[u64; 4]]) -> Option<Masks> {
+    if !(1..=32).contains(&positions.len()) {
+        return None;
+    }
+    let mut masks = [0; 257];
+    for (i, set) in positions.iter().enumerate() {
+        for (byte, mask) in masks[..256].iter_mut().enumerate() {
+            if set[byte / 64] & (1 << (byte % 64)) != 0 {
+                *mask |= 1 << i;
+            }
+        }
+    }
+    masks[256] = 1 << (positions.len() - 1);
+    Some(masks)
+}
 
 /// Compile an exact nonempty byte pattern in userspace.
 #[must_use]

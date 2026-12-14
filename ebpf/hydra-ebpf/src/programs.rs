@@ -1,6 +1,6 @@
 //! TCX classifier entry points.
 //!
-//! Only a positive ingress INLINE literal returns TC_ACT_SHOT. All other
+//! Only a positive ingress INLINE mask match returns TC_ACT_SHOT. All other
 //! paths return non-terminating TCX_NEXT. Returning `TC_ACT_OK` (0) here would
 //! be `TCX_PASS`, which terminates the TCX chain and skips later TCX programs and
 //! the classic tc filter/action path; OBSERVE must not do that. Aya's
@@ -18,7 +18,7 @@ use crate::{action, capture};
 // wrong value cannot silently ship.
 const _: () = assert!(action::OBSERVER_ACTION == aya_ebpf::bindings::TC_ACT_UNSPEC);
 
-/// Ingress: capture before returning a decision for an applied literal.
+/// Ingress: capture before returning a decision for an applied byte pattern.
 #[classifier]
 pub fn guard_ingress(ctx: TcContext) -> i32 {
     if capture::capture_and_drop(&ctx, DIRECTION_INGRESS) {
