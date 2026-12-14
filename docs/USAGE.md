@@ -148,6 +148,9 @@ server, and **amber** marks flags. Use the direction selector to isolate
 one side. Switch between decoded messages, the terminal transcript and
 the retained bytes (hex, UTF-8 or ASCII). A preview can be shorter than
 the saved bytes; check the capture status if part of the exchange is missing.
+If Guard no longer has the body, **Show bytes** can use the original bytes
+saved with the message. **From retained history** means the saved bytes
+cover the entire recorded prefix. It does not mean the capture was complete.
 
 - **Pause live** freezes the display while capture continues. You can still
   page through older streams and messages or run a search. **Resume live**
@@ -157,7 +160,8 @@ the saved bytes; check the capture status if part of the exchange is missing.
   jumps to the first/last visible card, and Enter opens it.
 - **Search all traffic** searches retained records, including streams outside
   the current list. Choose case-insensitive text, a case-sensitive regex or
-  hex byte pairs such as `48 54 54 50`. **Find in stream** limits the search
+  hex byte pairs such as `48 54 54 50`. Choose a service to narrow the
+  results to its traffic. **Find in stream** limits the search
   to the open conversation. Each record is searched separately.
 - Select a message result to see it with surrounding exchanges. The results
   stay beside the conversation. **Continue search** or **More results**

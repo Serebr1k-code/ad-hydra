@@ -221,6 +221,12 @@ impl Traffic {
                 include_str!("../../../../../migrations/0038_traffic_full_packets.sql"),
             )
             .await?;
+        auth.db
+            .migrate(
+                40,
+                include_str!("../../../../../migrations/0040_traffic_service_history.sql"),
+            )
+            .await?;
         // Tombstones carry the epoch/sequence proof that replay is checked against.
         auth.db
             .migrate(

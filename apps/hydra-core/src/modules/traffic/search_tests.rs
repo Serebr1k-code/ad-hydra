@@ -282,9 +282,14 @@ async fn history_chunks_do_not_walk_the_archive_to_return_one_page() {
                 occurred_ms: 500,
             };
             for scope in [SearchScope::Messages, SearchScope::Flows, SearchScope::Both] {
-                for cursor in [None, Some(after)] {
+                for (cursor, service) in [
+                    (None, None),
+                    (Some(after), None),
+                    (None, Some("svc".into())),
+                    (Some(after), Some("svc".into())),
+                ] {
                     let (sql, args) =
-                        search::chunk_sql(scope, cursor, None, None, None, None, None);
+                        search::chunk_sql(scope, cursor, service, None, None, None, None);
                     let mut stmt = db.prepare(&sql)?;
                     let rows = stmt
                         .query_map(rusqlite::params_from_iter(args), |r| {
@@ -303,6 +308,13 @@ async fn history_chunks_do_not_walk_the_archive_to_return_one_page() {
                     assert!(
                         steps <= 2 * rows.len() as i32,
                         "{scope:?} {cursor:?}: {steps} steps"
+                    );
+                    // A scan of an entire service index is not counted as a
+                    // full table scan. Bound the total VM work for a chunk too.
+                    let work = stmt.get_status(rusqlite::StatementStatus::VmStep);
+                    assert!(
+                        work < 200 * rows.len() as i32,
+                        "{scope:?} {cursor:?}: {work} VM steps"
                     );
                 }
             }
