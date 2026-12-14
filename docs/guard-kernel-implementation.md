@@ -1,4 +1,27 @@
-# Guard kernel capture — ABI v1 and TCX observation object
+# Guard kernel capture and Inline filtering
+
+## Current object (2026-12-14)
+
+The ABI v3 record is an 80-byte header and a 65,536-byte payload area.
+`CONFIG` controls the capture length; the default is the full area. `EVENTS`
+is a 16 MiB ring. `COUNTERS` adds slots 8 (`ambient_non_ip`) and 9
+(`literal_drops`) to the historical table. Slot 9 is a verdict, not a loss.
+
+For one Inline IPv4 service, Guard can publish a leading packet drop rule
+to `LITERAL`, a one-entry, non-preallocated hash keyed by the four scope
+words. The value holds 256 Shift-And masks and one accepting bit. Updating
+the whole entry avoids torn patterns. Service publication clears it first.
+The rule must be enabled, non-expiring, Enforce, and match incoming packet
+payload by a single `raw.bytes contains` literal of 1–32 bytes.
+
+Ingress checks at most 256 payload bytes on a complete, non-GSO capture.
+Only a hit submits the record **and** returns `TC_ACT_SHOT` (2). All other
+paths, including ring pressure and egress, return `TCX_NEXT` (-1). Guard
+still applies the complete ruleset to queued packets. The build checks both
+classifier return paths and distinguishes relative BPF calls from helpers.
+See `tests/operator/packet_filters.py` for the isolated verdict checks.
+
+## Historical ABI v1 observation object (superseded)
 
 **Status:** implemented and statically verified locally on 2026-12-04. The first
 object (`673fcf7b…`) was **BLOCKED** by independent review (B1/B2); the second

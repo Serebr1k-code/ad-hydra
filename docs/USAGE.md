@@ -245,7 +245,21 @@ others with **Also apply to**), has a **Mode** — **Shadow (observe only)** or
 - **Python** — a program (up to 64 KiB) that receives one packet of bytes and
   returns `DROP` (matches the rule) or `ACCEPT` (continue). On match:
   **Drop packet (INLINE)** or **Alert**. Python requires an Inline service
-  for Enforce mode; otherwise use Shadow.
+  for Enforce mode; otherwise use Shadow. Choose **Add filter → Python**,
+  select the service and edit the starter program. For example:
+
+  ```python
+  from hydra_filters import ACCEPT, DROP, RawPacket
+
+  def raw_filter(packet: RawPacket):
+      return DROP if packet.is_input and b"test-marker" in packet.data else ACCEPT
+  ```
+
+  Save, then check that the revision is applied. Promoting a saved filter
+  to Enforce keeps its Python program, direction and error policy. Guard
+  starts isolated Python workers before applying the first enabled rule.
+  `checker_start` means the worker could not get ready; check the configured
+  program directory, Python and bubblewrap on the Guard host.
 
 When you create a filter from selected Traffic streams, the editor shows those
 streams side by side with live match previews before you save. Saving enforces
@@ -348,7 +362,7 @@ the service can keep listening on its port as it is."
   blocked.
 - **Shadow (hypothetical verdicts, no blocking)** — filters run and matches
   are recorded, so you can test a rule before it can drop anything.
-- **Inline (NFQUEUE packet enforcement)** — matching packets are dropped
+- **Inline (packet enforcement)** — matching packets are dropped
   before they are delivered. This is the only mode in which **Enforce**
   filters and **Drop packet** actions really block.
 - **Fast (supported packet/network enforcement)** — packet-level enforcement
@@ -365,6 +379,22 @@ message is assembled cannot stop the first packet of that message. Choose the
 reconstructed stream window), the **Inspection direction**, and what happens
 **On incomplete capture** and **On inspection error** — **Allow (fail open)**
 keeps traffic flowing, **Deny (fail closed)** drops it.
+
+For an exact byte match, use **Regex → Advanced expression → Raw bytes
+(hex) → contains bytes**. For example, `41 00 ff` matches those three
+bytes anywhere in one packet. Select **Drop packet**, **Enforce** and a
+packet payload scope. With one IPv4 Inline service, Guard can check a
+leading, non-expiring 1–32 byte pattern in the first 256 incoming payload
+bytes using eBPF. **Services** shows **eBPF drops** (`kernel_literal_drops`)
+separately from **Queue drops**.
+Packets that continue to Inline are checked against the full rules in
+userspace, including later bytes, regexes and Python. The queue now
+requests up to 65,535 bytes by default. An explicit smaller copy range
+still applies the configured incomplete-capture policy.
+
+The rolling TCP inspection window (4,096 bytes by default) is for analysis.
+Traffic shows original bytes once, even when a window spans several
+packets. A window match can be reported on the packet that completes it.
 
 ---
 
