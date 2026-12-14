@@ -2,13 +2,19 @@
 
 Use an x86_64 Linux machine running systemd (Debian/Ubuntu or a dnf-based distribution). Hydra runs as two services; Rust, Node and Docker are not needed on the machine.
 
+The static Core and Guard builds target baseline x86-64, including **Common KVM
+processor** (`kvm64`). They do not require SSSE3, SSE4.2, POPCNT or AVX.
+The guest kernel still needs eBPF and TCX for capture (Linux 6.8 is a tested
+example), plus nftables and NFQUEUE for Inline blocking. Changing the virtual
+CPU model does not add missing kernel features.
+
 Copy the single [install-hydra.sh](../scripts/install-hydra.sh) file onto the VM, then run:
 
 ```bash
 sudo bash install-hydra.sh
 ```
 
-No Git checkout, AWS CLI, Rust or Node is required. On supported apt/dnf systems, the script installs missing curl, Python 3, OpenSSL, CA certificates and service-account tools automatically. curl 7.75 or newer is required for built-in AWS Signature V4.
+No Git checkout, AWS CLI, Rust or Node is required. On supported apt/dnf systems, the script installs missing curl, Python 3, OpenSSL, CA certificates, nftables, bubblewrap, libseccomp and service-account tools automatically. curl 7.75 or newer is required for built-in AWS Signature V4.
 
 Enter these values when prompted, one line at a time:
 
@@ -42,6 +48,17 @@ bash install-hydra.sh --download-only /tmp/hydra-verified
 ```
 
 The output directory must not exist. It contains the two verified binaries plus locally generated `SHA256SUMS` and `BUILD.txt`; no S3 credentials are saved.
+
+To review fresh defaults before installing, render both service units,
+`operations.json` and `guard.toml` in a new directory without root or network:
+
+```bash
+HYDRA_CONFIG_CORE_UID=1234 bash install-hydra.sh --config-only ./hydra-preview
+```
+
+`1234` is an example for review. The installer uses the actual `hydra-core`
+account ID. Existing files are preserved, so use a new directory to compare
+defaults when upgrading.
 
 For offline installation, download the `hydra-linux-x86_64-musl-<commit SHA>` artifact from a successful `Rust verification` run in the repository's Actions tab. Pass its ZIP directly, or extract the contained `hydra-linux-x86_64-musl.tar.gz` and pass that:
 
@@ -82,6 +99,11 @@ Python execution uses pinned `uv` (installed if absent). Exploits run as host ch
 ## Upgrade and recovery
 
 Running the same command again upgrades binaries while preserving existing users, database, certificates, settings, service units and their drop-ins, and removes a leftover proxy unit/binary/state from pre-removal installations. Existing accounts are never reset; the initial credential file is only created when the database has no users. Use your existing credentials after an upgrade.
+
+Compare older `/etc/hydra/guard.toml` files with a fresh preview. Check for
+an old `preview_bytes` override, an object digest pinned to another release,
+and missing `[capture.python]` or `[inline]` settings. See
+[Python filter setup](CONFIGURATION.md) before enabling Python rules.
 
 The installer stops Core before taking a consistent SQLite backup, then verifies both services and the HTTPS console. Failed installation restores the prior binaries, configuration and database and restarts services that were previously running. Backups are root-private under `/var/backups/hydra/`; retain or remove old backups according to your recovery needs. Newly installed OS packages, service users and directories remain after rollback.
 

@@ -33,7 +33,8 @@ flowchart LR
 
 ## Install and open the console
 
-On an **x86_64 Linux VM running systemd**, download the installer from GitHub:
+On an **x86_64 Linux VM running systemd**, including guests that report
+**Common KVM processor**, download the installer from GitHub:
 
 ```bash
 wget -O install-hydra.sh https://raw.githubusercontent.com/nrf24l01/ad-hydra/main/scripts/install-hydra.sh
@@ -66,7 +67,7 @@ Open **https://localhost:8080** and log in. A fresh install uses a self-signed l
 | Installed item | Purpose or location |
 | --- | --- |
 | `hydra-core.service` | Runs the HTTPS console and API on `127.0.0.1:8080` under the `hydra-core` account. |
-| `hydra-guard.service` | Runs the Guard data plane (kernel capture + inline) with only `CAP_BPF`/`CAP_NET_ADMIN`. |
+| `hydra-guard.service` | Runs Guard as root for kernel capture and Inline enforcement. |
 | Binaries and unit files | `/usr/local/bin/hydra-{core,guard}` and `/etc/systemd/system/hydra-{core,guard}.service`. |
 | Core state | SQLite, the signing key, and other private files under `/var/lib/hydra-core/`. |
 | Guard state | Bounded spool and the last applied configuration under `/var/lib/hydra-guard/`. |

@@ -43,7 +43,7 @@ source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
 --core-port PORT serves the Core HTTPS console on 127.0.0.1:PORT (default 8080).
 Use it when that port is taken, for example by Docker: --core-port 18080.
 The address stays loopback; only the port changes. Ports below 1024 need root.
---config-only renders operations.json and the systemd units into
+--config-only renders operations.json, guard.toml and the systemd units into
 DIRECTORY for review; it needs no root, no network and changes nothing on the
 host. Existing files in DIRECTORY are preserved unchanged. Set
 HYDRA_CONFIG_CORE_UID to render allowed_core_uid without a hydra-core account.
@@ -76,60 +76,32 @@ core_port=$((10#$core_port))
 if (( core_port < 1024 )) && [[ $EUID != 0 ]]; then
   echo "--core-port $core_port is privileged (<1024); run as root or choose a port >=1024" >&2; exit 2
 fi
-command -v python3 >/dev/null || { echo 'python3 is required.' >&2; exit 1; }
-# Fail before downloading anything if the console port is taken by another
-# process. A running hydra-core is fine: the install stops and restarts it.
-if [[ "$mode" == install ]]; then
-  if ! python3 - "$core_port" <<'PORTCHECK'
-import socket, sys
-probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-try:
-    probe.bind(('127.0.0.1', int(sys.argv[1])))
-except OSError:
-    sys.exit(1)
-finally:
-    probe.close()
-PORTCHECK
-  then
-    holder=""
-    if command -v ss >/dev/null 2>&1; then
-      holder=$(ss -ltnp "sport = :$core_port" 2>/dev/null | tail -n +2 | head -n1 || true)
-    fi
-    if [[ "$holder" == *hydra-core* ]]; then
-      echo "Port $core_port is held by the running hydra-core; it will be stopped and restarted." >&2
-    else
-      echo "Port $core_port is already in use${holder:+: $holder}" >&2
-      echo "Choose another port, for example: sudo bash install-hydra.sh --source github --core-port 18080" >&2
-      exit 1
-    fi
-  fi
-fi
 if [[ "$mode" == install ]]; then
   [[ $EUID == 0 ]] || { echo 'Run installation as root (sudo bash install-hydra.sh).' >&2; exit 1; }
   [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo 'This build supports x86_64 Linux.' >&2; exit 1; }
   [[ -d /run/systemd/system ]] || { echo 'A running systemd installation is required.' >&2; exit 1; }
   missing=false
-  for command in python3 curl openssl getent groupadd useradd runuser systemctl bwrap; do
+  for command in python3 curl openssl getent groupadd useradd runuser systemctl bwrap nft ss; do
     command -v "$command" >/dev/null || missing=true
   done
   if command -v python3 >/dev/null && ! python3 -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")' >/dev/null 2>&1; then missing=true; fi
-  if command -v nft >/dev/null; then :; else missing=true; fi
   if [[ "$missing" == true ]]; then
     if command -v apt-get >/dev/null; then
       apt-get update
       # nft is required by the Guard INLINE enforcement path: without it the
       # NFQUEUE selectors cannot be installed and enforced services fail.
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 bubblewrap libseccomp2 curl openssl ca-certificates passwd util-linux nftables
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 bubblewrap libseccomp2 curl openssl ca-certificates passwd util-linux nftables iproute2
     elif command -v dnf >/dev/null; then
-      dnf install -y python3 bubblewrap libseccomp curl openssl ca-certificates shadow-utils util-linux nftables
+      dnf install -y python3 bubblewrap libseccomp curl openssl ca-certificates shadow-utils util-linux nftables iproute
     else
-      echo 'Install python3, bubblewrap, libseccomp, curl, openssl, ca-certificates, nftables and shadow/util-linux tools first.' >&2; exit 1
+      echo 'Install python3, bubblewrap, libseccomp, curl, openssl, ca-certificates, nftables, ss and shadow/util-linux tools first.' >&2; exit 1
     fi
   fi
 fi
 command -v python3 >/dev/null || { echo 'python3 is required.' >&2; exit 1; }
 if [[ "$mode" == install ]]; then
+  command -v nft >/dev/null || { echo 'setup_nft: Install nftables for Inline blocking.' >&2; exit 1; }
+  command -v ss >/dev/null || { echo 'setup_ss: Install iproute2 (iproute on Fedora) to check the console port.' >&2; exit 1; }
   command -v bwrap >/dev/null || { echo 'bubblewrap (bwrap) is required for checker sandboxes.' >&2; exit 1; }
   python3 -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")' || { echo 'libseccomp.so.2 is required for checker sandboxes.' >&2; exit 1; }
 fi
@@ -427,7 +399,10 @@ def write_plain(path,content,mode=0o600):
     return True
 
 def operations_config(uv_path):
-    return json.dumps({'traffic_history_per_service_mib':128,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'host_runtime':{'uv':uv_path,'python_runtime':'uv','system_python':'/usr/bin/python3','work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
+    # 2026-12-13 amendment: the only limit on stored traffic is its total
+    # stored size (default 1 GiB); the retired per-service key must not be
+    # written into fresh operations files.
+    return json.dumps({'traffic_storage_mib':1024,'flag_pattern':'[A-Z0-9]{31}=','auto_submit_captured':False,'checker':None,'host_runtime':{'uv':uv_path,'python_runtime':'uv','system_python':'/usr/bin/python3','work_dir':str(DATA/'farm-host')}},indent=2)+'\n'
 
 def render_config(directory):
     """Render the generated files for review; never mutate host state."""
@@ -450,6 +425,7 @@ def render_config(directory):
     directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     if not existed: os.chmod(directory,0o700)
     files=[('operations.json',operations_config('/usr/local/bin/uv'),0o600),
+           ('guard.toml',guard_config(core_uid),0o600),
            ('hydra-core.service',core_unit(core_port),0o644),
            ('hydra-guard.service',GUARD_UNIT,0o644)]
     created=[];preserved=[]
@@ -463,7 +439,9 @@ def render_config(directory):
 def prepare_uv(directory):
     for path in ['/usr/local/bin/uv','/usr/bin/uv']:
         if os.path.isfile(path): return path,None
-    if install_uv!='true': return '/usr/local/bin/uv',None
+    if install_uv!='true':
+        report('setup_uv: uv is absent. Install it or select system Python in Settings before running Python jobs.', '31', sys.stderr)
+        return '/usr/local/bin/uv',None
     package=directory/'uv.tar.gz';download(uv_url,package)
     require(digest(package)==uv_sha,'uv archive checksum mismatch')
     target=directory/'uv';found=False
@@ -524,7 +502,6 @@ ExecStart=/usr/local/bin/hydra-guard --config /etc/hydra/guard.toml
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
-UMask=077
 RuntimeDirectory=hydra-guard
 RuntimeDirectoryMode=0750
 StateDirectory=hydra-guard
@@ -557,6 +534,23 @@ def guard_config(core_uid):
         "[inline]\n"
         "enabled=true\n"
     )
+def parse_guard_check(output):
+    """Parse `hydra-guard --check`'s machine-readable capability line.
+
+    main.rs prints exactly `kernel_capture=<bool> inline_enforcement=<bool>`
+    (lowercase) before any config validation. Returns (capture, inline).
+    Missing or mangled features are a hard error, so a binary that was built
+    without a feature can never be mistaken for one that has it.
+    """
+    require(isinstance(output, str), 'hydra-guard --check produced no parsable output')
+    match = re.search(
+        r'(?m)^\s*kernel_capture\s*=\s*(true|false)\s+inline_enforcement\s*=\s*(true|false)\s*$',
+        output)
+    require(match is not None,
+            'hydra-guard --check did not report kernel_capture/inline_enforcement '
+            '(unexpected binary or output format)')
+    return match.group(1) == 'true', match.group(2) == 'true'
+
 def create_initial_user():
     # Feed the existing hidden CLI prompt via a PTY. Passwords never enter argv.
     if CREDENTIALS.exists():
@@ -588,6 +582,33 @@ def create_initial_user():
     finally: os.close(terminal)
 
 
+def console_port(requested, existing):
+    # Units are create-only: the preflight, health check and console link
+    # must all use the listener that will actually be restarted.
+    match=re.search(r'(?:^|\s)--listen[ =]+127\.0\.0\.1:(\d+)(?=[\s;]|$)',existing)
+    return int(match[1]) if match else requested
+
+
+def check_console_port(requested):
+    import socket
+    unit=pathlib.Path('/etc/systemd/system/hydra-core.service')
+    existing=run('systemctl','show','hydra-core','-p','ExecStart','--value',check=False).stdout
+    if not existing.strip() and unit.is_file():
+        existing=unit.read_text(encoding='utf-8',errors='replace')
+    port=console_port(requested,existing)
+    if port!=requested:
+        report('Keeping the existing Core console port %d. To change it, update --listen and --origin in the Core unit.'%port)
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        try:
+            probe.bind(('127.0.0.1',port))
+        except OSError:
+            holder=run('ss','-ltnp','sport = :%d'%port).stdout
+            require('"hydra-core"' in holder,
+                    'setup_port: Port %d is already in use. Choose another console port, for example --core-port 18080.'%port)
+    return port
+
+
 def install(bundle,directory):
     require(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',initial_user),'Invalid initial username')
     require(install_uv in {'true','false'},'HYDRA_INSTALL_UV must be true or false')
@@ -596,14 +617,6 @@ def install(bundle,directory):
     for flag,expected in [('database',str(DATA/'hydra.sqlite3')),('key',str(DATA/'jwt.pem')),('operations',str(ROOT/'core-settings/operations.json'))]:
         match=re.search(r'--'+flag+r'[ =]+([^\s;]+)',existing)
         require(not existing.strip() or (match and match[1]==expected),'Existing custom Core paths require the normal redeploy procedure')
-    # Units are create-only, so a re-run cannot move an existing unit to a new
-    # port. Say so loudly instead of silently ignoring --core-port.
-    unit_path=pathlib.Path('/etc/systemd/system/hydra-core.service')
-    if unit_path.is_file():
-        current=re.search(r'--listen\s+\S*?:([0-9]+)',unit_path.read_text(encoding='utf-8',errors='replace'))
-        if current and int(current.group(1))!=core_port:
-            report('Warning: the existing %s still uses port %s; this run will not overwrite it.'%(unit_path,current.group(1)),'31',sys.stderr)
-            report('To switch it to %d, set --listen 127.0.0.1:%d --origin https://localhost:%d in that file, then run: sudo systemctl daemon-reload && sudo systemctl restart hydra-core'%(core_port,core_port,core_port),'31',sys.stderr)
     # Upgrade cleanup: the proxy data plane was removed product-wide. A previous
     # installation must not keep its unit, binary or state; stop, disable and
     # remove them before installing the Core+Guard pair (Review-Focus-3).
@@ -677,11 +690,15 @@ def install(bundle,directory):
         # A guard bundle that cannot capture is an install that finishes
         # without a working data plane. Verify the shipped binary before
         # enabling it: --check prints its build capabilities first, then
-        # validates the config (which enables inline enforcement).
+        # validates the config (which enables inline enforcement). A nonzero
+        # exit means the config is invalid or the binary cannot run at all;
+        # a parsed `false` feature means the binary was built without it.
         check=run('/usr/local/bin/hydra-guard','--check','--config',str(ROOT/'guard.toml'),check=False)
-        report('guard capabilities: '+(check.stdout.strip() or 'unreported'))
-        require('kernel_capture=True' in check.stdout,'Guard bundle lacks kernel capture support (rebuild with the kernel feature)')
-        require('inline_enforcement=True' in check.stdout and check.returncode==0,'Guard bundle/config cannot enforce INLINE (rebuild with the inline feature)')
+        require(check.returncode!=-signal.SIGILL, 'setup_cpu: Guard cannot run on this CPU. Use the baseline x86-64 build.')
+        capture_ok, inline_ok = parse_guard_check(check.stdout)
+        require(capture_ok,'setup_capture: Guard was built without kernel capture support.')
+        require(inline_ok,'setup_inline: Guard was built without Inline support.')
+        require(check.returncode==0, 'setup_config: Guard rejected /etc/hydra/guard.toml. Check the file with hydra-guard --check.')
         users=0
         if database.exists():
             with sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True) as connection:
@@ -705,7 +722,7 @@ def install(bundle,directory):
         report('Hydra installed. Console: https://localhost:%d (SSH tunnel).'%core_port, '32')
         report('Rollback backup: '+str(backup))
         report('Initial credentials: '+str(CREDENTIALS) if not users else 'Existing users and credentials preserved.')
-        report('Add your service listeners and authorized Farm teams in the console. Python host execution can be enabled in Settings.')
+        report('After adding a service, check Services for capture and Inline status. Setup checked the binaries and configuration only.')
     except Exception:
         if not changed:
             if was_active['hydra-core']: run('systemctl','start','hydra-core',check=False)
@@ -744,6 +761,8 @@ if mode=='config':
     sys.exit(0)
 
 try:
+    if mode=='install':
+        core_port=check_console_port(core_port)
     with tempfile.TemporaryDirectory(prefix='hydra-install-') as temporary:
         directory=pathlib.Path(temporary)
         if source_kind=='s3': bundle=fetch_s3(directory)
