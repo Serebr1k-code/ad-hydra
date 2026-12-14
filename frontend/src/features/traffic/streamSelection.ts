@@ -1,5 +1,5 @@
 export interface StreamChoice { flow_id: string; service_id: string }
-export interface StreamSelection { service_id: string; flow_ids: string[] }
+export interface StreamSelection { service_id: string; flow_ids: string[]; pattern?: string }
 export const MAX_SELECTED_STREAMS = 50
 
 export function toggleStream(current: StreamSelection | null, flow: StreamChoice, checked: boolean): StreamSelection | null {
@@ -19,5 +19,6 @@ export function parseStreamSelection(value: unknown): StreamSelection | null {
   const input = value as Record<string, unknown>
   if (typeof input.service_id !== 'string' || !input.service_id || input.service_id.length > 128 || !Array.isArray(input.flow_ids)) return null
   const flow_ids = [...new Set(input.flow_ids.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128))].slice(0, MAX_SELECTED_STREAMS)
-  return flow_ids.length ? { service_id: input.service_id, flow_ids } : null
+  const pattern = typeof input.pattern === 'string' && input.pattern.length <= 256 ? input.pattern : ''
+  return flow_ids.length ? { service_id: input.service_id, flow_ids, ...(pattern ? { pattern } : {}) } : null
 }

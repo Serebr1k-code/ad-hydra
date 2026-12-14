@@ -13,6 +13,7 @@ const props = defineProps<{
   loading: boolean
   error?: string
   flowId?: string
+  serviceId?: string
   selected?: SearchItem
   canBack: boolean
   services: { id: string; name: string }[]
@@ -31,7 +32,8 @@ const emit = defineEmits<{
 const q = ref('')
 const scope = ref<SearchScope>('both')
 const mode = ref<'text' | 'regex' | 'hex'>('text')
-const service = ref('all')
+const service = ref(props.serviceId ?? 'all')
+watch(() => props.serviceId, id => { service.value = id ?? 'all' })
 let timer: ReturnType<typeof setTimeout> | undefined
 
 const results = ref<HTMLElement>()

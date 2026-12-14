@@ -113,7 +113,7 @@ watch(focusHit,hit=>{
 watch([messages,wsLoading],([next,busy],[previous])=>{
  if(!usingWs.value||busy||!next.length)return
  const target=focusedId.value
- const anchor=pageAnchor(lastMove,Boolean(target))
+ const anchor=pageAnchor(lastMove ?? (!following.value && detail.value?.closed ? 'first' : undefined),Boolean(target))
  if(following.value&&lastMove!=='latest'&&previous?.length&&!nearBottom(streamBody.value))return
  lastMove=undefined
  void nextTick(()=>{
@@ -142,11 +142,11 @@ async function load(more=false) {
   if(disposed)return
   const received=flowRows({items:[flow],next_cursor:null})[0]
   if(!detail.value?.closed||received?.closed)detail.value=received
-  const page=await api<Page>(`${path}/messages?limit=100&include_blocked=${props.showBlocked===true}&newest_first=true${more&&cursor.value?'&after='+cursor.value:''}`)
+  const page=await api<Page>(`${path}/messages?limit=100&include_blocked=${props.showBlocked===true}&newest_first=${!detail.value?.closed}${more&&cursor.value?'&after='+cursor.value:''}`)
   if(disposed||current!==request)return
   const initial=!messages.value.length
   messages.value=mergeMessages(messages.value,messageRows(page));cursor.value=page.next_cursor
-  if(initial)void nextTick(()=>{if(streamBody.value)streamBody.value.scrollTop=streamBody.value.scrollHeight})
+  if(initial)void nextTick(()=>{if(streamBody.value)streamBody.value.scrollTop=detail.value?.closed?0:streamBody.value.scrollHeight})
  }catch(e){if(!disposed&&current===request)error.value=errorMessage(e)}
  finally{if(current===request){loading.value=false;if(dirty&&!disposed){dirty=false;void load()}}}
 }

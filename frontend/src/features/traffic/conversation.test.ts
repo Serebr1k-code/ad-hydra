@@ -1,4 +1,19 @@
 import { expect, test } from 'bun:test'
+import { useConversationHistory } from './history'
+import { parseStreamSelection } from './streamSelection'
+
+test('opening a closed stream reads the first retained page without following the tail', () => {
+  const history = useConversationHistory()
+  expect(history.open(undefined, true)).toEqual({ newest_first: false, limit: 100 })
+  expect(history.following.value).toBe(false)
+  expect(history.open().newest_first).toBe(true)
+  expect(history.following.value).toBe(true)
+})
+
+test('filter from a text search carries the literal query with the selected service', () => {
+  const input = { service_id: 'shop', flow_ids: ['one'], pattern: '/cart?count=2' }
+  expect(parseStreamSelection(input)).toEqual(input)
+})
 import {
   bodySegments,
   bodyText,

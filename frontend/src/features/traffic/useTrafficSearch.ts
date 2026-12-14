@@ -63,5 +63,6 @@ export function useTrafficSearch() {
     }
     loading.value = false
   }
-  return { result, loading, error, canBack, clear, start, next, back, receive, fail, retry: () => read(current) }
+  const literal = () => query?.mode === 'text' ? query.q : undefined
+  return { result, loading, error, canBack, clear, start, next, back, receive, fail, literal, retry: () => read(current) }
 }

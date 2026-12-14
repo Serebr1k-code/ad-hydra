@@ -60,13 +60,18 @@ export function useConversationHistory() {
     following.value = true
     request = 'latest'
   }
-  function open(hit?: SearchItem): HistoryRead {
+  function open(hit?: SearchItem, closed = false): HistoryRead {
     reset()
     if (hit?.message_id && hit.stream_sequence && Number.isSafeInteger(hit.stream_sequence)) {
       request = 'hit'
       focusHit.value = hit
       following.value = false
       return { after: hit.stream_sequence - 1, newest_first: false, limit: 25 }
+    }
+    if (closed && !hit?.message_id) {
+      request = 'first'
+      following.value = false
+      return { newest_first: false, limit: 100 }
     }
     if (hit?.message_id) notice.value = 'This result has no history position. Showing the latest messages.'
     return { newest_first: true, limit: 100 }

@@ -35,6 +35,8 @@ const lookup=useTrafficSearch()
 const {result:searchResult,loading:searchLoading,error:searchError,canBack}=lookup
 const searchOpen=ref(false),searchFlowId=ref<string>()
 const selectedResult=ref<SearchItem>()
+const selectedLiteral=ref<string>()
+const servicesLoaded=ref(false)
 const pendingSelect=ref<{flow_id:string}>(),selectionError=ref('')
 const selectedProtocol=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.protocol_id??'raw')
 const selectedServiceName=computed(()=>services.value.find(s=>s.id===selected.value?.service_id)?.name??selected.value?.service_id??'')
@@ -149,7 +151,7 @@ function moveHistory(direction: HistoryMove){
 function selectFlow(flow:Flow, hit?:SearchItem){
  clearSelectionTimer();pendingSelect.value=undefined;selectionError.value='';
  selected.value=flow;selectedResult.value=hit
- live?.select(flow.flow_id);readHistory(flow.flow_id,history.open(hit))
+ live?.select(flow.flow_id);readHistory(flow.flow_id,history.open(hit,Boolean(flow.closed)))
 }
 function reopenSelected(){if(selected.value)selectFlow(selected.value,selectedResult.value)}
 function selectVisible() {
@@ -282,6 +284,7 @@ function startPendingSelection(flowId:string){
  startSelectionTimer(flowId)
 }
 function openSearchResult(item:SearchItem){
+ selectedLiteral.value=lookup.literal()
  const existing=rows.value.find(flow=>flow.flow_id===item.flow_id)
  if(existing){selectFlow(existing,item);return}
  selectedResult.value=item
@@ -326,10 +329,19 @@ function search(value:string){
  query.value=value;selected.value=undefined;subscribe()
 }
 function toggleFilter(flow:Flow,checked:boolean){filterSelection.value=toggleStream(filterSelection.value,flow,checked)}
-function createFilterFromStreams(){if(!filterSelection.value)return;sessionStorage.setItem('hydra.filter.stream-selection',JSON.stringify(filterSelection.value));void router.push('/filters?createFromTraffic=1')}
+function createFilterFromStreams(){
+ const flow=selected.value
+ const selection=filterSelection.value ?? (flow && {
+  service_id:flow.service_id, flow_ids:[flow.flow_id],
+  pattern:selectedResult.value?.flow_id===flow.flow_id?selectedLiteral.value:undefined,
+ })
+ if(!selection)return
+ sessionStorage.setItem('hydra.filter.stream-selection',JSON.stringify(selection))
+ void router.push('/filters?createFromTraffic=1')
+}
 watch(showBlocked,()=>{subscribe()})
 watch(favoritesOnly,()=>{subscribe()})
-watch(service,()=>{subscribe()})
+watch(service,()=>{filterSelection.value=null;subscribe()})
 function visibility(){if(document.hidden)live?.pause();else live?.resume()}
 onMounted(async()=>{
  document.addEventListener('keydown',escapeExpanded);document.addEventListener('visibilitychange',visibility)
@@ -341,6 +353,12 @@ onMounted(async()=>{
    services.value.push(...page.items.map(s=>({id:text(s.id),name:text(s.name)||text(s.id),protocol_id:text(s.protocol_id)||'raw',color:typeof s.color==='string'?s.color:null,tls:Boolean(s.tls)})))
    after=page.next_cursor??''
   }while(after&&services.value.length<128)
+  servicesLoaded.value=true
+  const id=route.query.service
+  if(typeof id==='string' && id){
+   if(services.value.some(item=>item.id===id))service.value=id
+   else serviceError.value='The linked service is unavailable. Showing all services. (S01)'
+  }
  }catch(e){serviceError.value=errorMessage(e)}
  if(disposed)return
  try {
@@ -374,7 +392,7 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
     <Button v-if="selected" variant="outline" size="sm" @click="copySelectedLink">Copy link</Button>
     <Button id="traffic-expand" variant="outline" size="sm" :aria-pressed="expanded" @click="expanded=!expanded">{{expanded?'Exit expanded view':'Expand traffic'}}</Button>
     <Button v-if="filterSelection" variant="outline" size="sm" @click="filterSelection=null">Clear {{filterSelection.flow_ids.length }} selected</Button>
-    <Button v-if="filterSelection" size="sm" @click="createFilterFromStreams">Create filter from {{filterSelection.flow_ids.length }} streams</Button>
+    <Button v-if="filterSelection || selected" size="sm" @click="createFilterFromStreams">{{filterSelection && filterSelection.flow_ids.length>1 ? `Create filter from ${filterSelection.flow_ids.length} streams` : 'Create filter from stream'}}</Button>
    </div>
   </div>
   <CaptureStatusBanner />
@@ -384,14 +402,18 @@ onUnmounted(()=>{scrollLocked.value=false;clearSelectionTimer();document.removeE
   <Alert v-if="error||serviceError" variant="destructive"><AlertDescription>{{error||serviceError}}</AlertDescription></Alert>
   <div class="overflow-hidden rounded-md border bg-card" :class="expanded?'min-h-0 flex-1':'h-[calc(100dvh-230px)] min-h-[640px] md:min-h-[480px]'"><TrafficWorkspace><template #sessions>
    <GlobalSearch v-show="searchOpen" :result="searchResult" :loading="searchLoading" :error="searchError" :services="services"
-    :can-back="canBack" :flow-id="searchFlowId" :selected="selectedResult"
+    :can-back="canBack" :flow-id="searchFlowId" :selected="selectedResult" :service-id="service"
     @search="sendSearch(lookup.start($event))" @more="sendSearch(lookup.next())" @back="sendSearch(lookup.back())"
     @retry="sendSearch(lookup.retry())" @select="openSearchResult" @clear="lookup.clear" @close="searchOpen=false" @all="openSearch()" />
    <SessionList v-show="!searchOpen" :rows="cards" :show-blocked="showBlocked" :favorites-only="favoritesOnly" @favorites-only="favoritesOnly=$event" @error="error=$event" @show-blocked="showBlocked=$event" :services="services" :service="service" :selected="selected?.flow_id??''" :loading="loading" :more="cursor!==null" :filter-selection="filterSelection?.flow_ids??[]" :filter-selection-service="filterSelection?.service_id??''" @service="service=$event" @select="selectFlow" @toggle-filter="toggleFilter" @refresh="refresh" @more="loadMore"
     :historical="listAfter!==undefined" @newer="newerStreams" @newest="newestStreams" />
    </template><FlowConversation class="flex-1" v-if="selected" :key="selected.flow_id+':'+selectedProtocol" :flow-id="selected.flow_id" :flow="selected" :protocol-id="selectedProtocol" :service-name="selectedServiceName" :show-blocked="showBlocked||Boolean(selectedResult)" :flag-pattern="flagPattern" :service-tls="selectedServiceTls" :ws-source="wsSource" @configure-tls="configureTls" />
    <section v-else-if="pendingSelect" id="traffic-stream" role="status" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">{{selectionError?'Selected stream unavailable':'Loading selected stream…'}}</h2><p class="text-sm text-muted-foreground">{{selectionError||'Resolving this search result over the live connection.'}}</p><Button v-if="selectionError" class="mt-2" size="sm" variant="outline" @click="retryPending">Retry</Button></div></section>
-   <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Follow a stream</h2><p class="text-sm text-muted-foreground">Pick a service, then select a stream on the left to read the conversation. Streams containing a flag are highlighted.</p></div></section>
+   <section v-else-if="servicesLoaded && !services.length" id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center">
+    <div><h2 class="!mt-0">Add your first service</h2><p class="mb-4 text-sm text-muted-foreground">Choose where to watch traffic. New requests will appear here.</p>
+    <Button @click="router.push('/services?create=1')">Add service</Button></div>
+   </section>
+   <section v-else id="traffic-stream" class="flex min-h-80 items-center justify-center p-8 text-center"><div><h2 class="!mt-0">Read a conversation</h2><p class="text-sm text-muted-foreground">Select a stream on the left to see requests and responses.</p></div></section>
   </TrafficWorkspace></div>
  </section>
 </template>
