@@ -663,7 +663,7 @@ fn hex_snippet(bytes: &[u8], needle: &[u8]) -> Option<super::text::Snippet> {
     })
 }
 
-fn chunk_sql(
+pub(super) fn chunk_sql(
     scope: SearchScope,
     cursor: Option<SearchCursor>,
     service: Option<String>,
@@ -706,14 +706,20 @@ fn chunk_sql(
         parts.push(sql);
         values.append(&mut branch_values);
     }
-    values.push(rusqlite::types::Value::Integer(CHUNK_ROWS as i64));
-    (
+    // Ordering by the constant `kind` inside a branch stops SQLite using
+    // (occurred_ms, seq) and sorts the entire archive, including payloads.
+    // No row outside a branch's first chunk can enter the merged first chunk.
+    let order = format!("ORDER BY t.occurred_ms DESC,t.seq DESC LIMIT {CHUNK_ROWS}");
+    let sql = if scope == SearchScope::Both {
         format!(
-            "{} ORDER BY occurred_ms DESC,kind ASC,seq DESC LIMIT ?",
-            parts.join(" UNION ALL ")
-        ),
-        values,
-    )
+            "SELECT * FROM ({} {order}) UNION ALL SELECT * FROM ({} {order})
+             ORDER BY occurred_ms DESC,kind ASC,seq DESC LIMIT {CHUNK_ROWS}",
+            parts[0], parts[1]
+        )
+    } else {
+        format!("{} {order}", parts[0])
+    };
+    (sql, values)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,8 +753,7 @@ fn branch(
         match kind {
             // Same kind: resume strictly after the scanned row.
             _ if cursor.kind == kind => {
-                sql.push_str(" AND (t.occurred_ms<? OR (t.occurred_ms=? AND t.seq<?))");
-                values.push(Sql::Integer(cursor.occurred_ms));
+                sql.push_str(" AND (t.occurred_ms,t.seq)<(?,?)");
                 values.push(Sql::Integer(cursor.occurred_ms));
                 values.push(Sql::Integer(cursor.seq));
             }

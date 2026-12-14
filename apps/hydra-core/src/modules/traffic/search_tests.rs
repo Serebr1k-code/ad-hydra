@@ -259,6 +259,62 @@ async fn control_bytes_and_out_of_range_queries_are_rejected() {
 }
 
 #[tokio::test]
+async fn history_chunks_do_not_walk_the_archive_to_return_one_page() {
+    let (t, path) = setup().await;
+    t.auth
+        .db
+        .run(|db| {
+            for table in ["traffic_messages_zstd", "traffic_flows_zstd"] {
+                let extra = if table == "traffic_messages_zstd" {
+                    "flow_id"
+                } else {
+                    "client_ip"
+                };
+                db.execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+                 INSERT INTO {table}(id,service_id,occurred_ms,data,{extra})
+                 SELECT i,'svc',i,hydra_zstd('{{}}'),'test' FROM n"
+                ))?;
+            }
+            let after = SearchCursor {
+                kind: SearchKind::Message,
+                seq: 500,
+                occurred_ms: 500,
+            };
+            for scope in [SearchScope::Messages, SearchScope::Flows, SearchScope::Both] {
+                for cursor in [None, Some(after)] {
+                    let (sql, args) =
+                        search::chunk_sql(scope, cursor, None, None, None, None, None);
+                    let mut stmt = db.prepare(&sql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(args), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(2)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let first = if cursor.is_some() { 499 } else { 3000 };
+                    assert_eq!(rows[0].1, first);
+                    if scope == SearchScope::Both {
+                        assert_eq!(
+                            &rows[..2],
+                            &[("flow".into(), first), ("message".into(), first)]
+                        );
+                    }
+                    let steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+                    assert!(
+                        steps <= 2 * rows.len() as i32,
+                        "{scope:?} {cursor:?}: {steps} steps"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(t);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn cap_returns_zero_hit_page_with_cursor_at_last_scanned_row() {
     let (t, path) = setup().await;
     // 5100 rows exceed the 5000-row per-request cap. The only match is the oldest
