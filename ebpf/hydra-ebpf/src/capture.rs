@@ -1,8 +1,6 @@
 //! Per-packet capture pipeline shared by the ingress and egress programs.
 //!
-//! Observation only: the entry points return the non-terminating `TCX_NEXT`
-//! action unconditionally, no map is written except the bounded counters and the
-//! ring, and no verdict exists in this object.
+//! Complete ingress packets may match a prepublished INLINE literal.
 
 use aya_ebpf::programs::TcContext;
 use hydra_ebpf_common::{
@@ -73,23 +71,23 @@ fn scope_count() -> Option<u32> {
 /// Every failure increments a specific counter and returns without emitting a
 /// record; the caller still returns the non-terminating `TCX_NEXT` action, so
 /// the original packet is untouched.
-pub fn observe(ctx: &TcContext, direction: u8) {
+pub fn capture_and_drop(ctx: &TcContext, direction: u8) -> bool {
     bump(COUNTER_PACKETS_SEEN);
 
     let count = match scope_count() {
         Some(count) => count,
         None => {
             bump(COUNTER_CONFIG_INVALID);
-            return;
+            return false;
         }
     };
     if count == 0 {
         bump(COUNTER_SCOPE_MISS);
-        return;
+        return false;
     }
     let Some(table) = SCOPES.get(0) else {
         bump(COUNTER_CONFIG_INVALID);
-        return;
+        return false;
     };
 
     let reader = TcReader::new(ctx, direction != DIRECTION_INGRESS);
@@ -102,7 +100,7 @@ pub fn observe(ctx: &TcContext, direction: u8) {
             // loss. Every other failure stays `unsupported_shape` and is
             // severity-driving userspace-side (fail closed).
             bump(error.failure_counter());
-            return;
+            return false;
         }
     };
     let ifindex = kernel::ifindex(ctx);
@@ -111,13 +109,13 @@ pub fn observe(ctx: &TcContext, direction: u8) {
         // the scope cannot be decided: in-scope loss (fail closed), never
         // ambient.
         bump(COUNTER_UNSUPPORTED_SHAPE);
-        return;
+        return false;
     }
 
     let key = classify::scope_key(&packet, direction, ifindex);
     if !classify::scope_table_contains(table, count, &key) {
         bump(COUNTER_SCOPE_MISS);
-        return;
+        return false;
     }
     bump(COUNTER_SCOPE_MATCHED);
 
@@ -127,7 +125,7 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     // needed. A failed reserve is explicit capture loss.
     let Some(mut entry) = EVENTS.reserve_bytes(hydra_ebpf_common::EVENT_SIZE, 0) else {
         bump(COUNTER_RESERVE_FAILED);
-        return;
+        return false;
     };
     let slot: &mut [u8] = &mut *entry;
     // Reserved ring memory may hold stale bytes from a previous record. Clear
@@ -164,10 +162,12 @@ pub fn observe(ctx: &TcContext, direction: u8) {
         Err(_) => {
             entry.discard(0);
             bump(COUNTER_PAYLOAD_READ_FAILED);
-            return;
+            return false;
         }
     };
     let truncated = captured < usize::from(packet.payload_len);
+    let drop_packet = direction == DIRECTION_INGRESS && !truncated && captured != 0
+        && kernel::literal_hit(ctx, &key, &slot[HEADER_SIZE..HEADER_SIZE + captured]);
 
     // Stamp the 80-byte header in front of the already-placed payload.
     classify::write_event(
@@ -187,4 +187,8 @@ pub fn observe(ctx: &TcContext, direction: u8) {
     if truncated {
         bump(COUNTER_PREVIEW_TRUNCATED);
     }
+    if drop_packet {
+        bump(hydra_ebpf_common::COUNTER_LITERAL_DROPS);
+    }
+    drop_packet
 }

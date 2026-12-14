@@ -120,15 +120,13 @@ for section in classifier maps .BTF; do
 done
 
 symbols="$(llvm-readelf -s "$out_obj")"
-for symbol in guard_ingress guard_egress SCOPES SCOPE_COUNT EVENTS COUNTERS; do
+for symbol in guard_ingress guard_egress SCOPES SCOPE_COUNT EVENTS COUNTERS LITERAL; do
     grep -qE "[[:space:]]${symbol}\$" <<<"$symbols" || fail "missing ELF symbol $symbol"
 done
 
-# Verify, per program function, that the value moved into r0 immediately before
-# the terminating `exit` is -1 (TCX_NEXT / TC_ACT_UNSPEC). This parses the
-# disassembly by function so a `0xffffffff` anywhere else cannot satisfy it.
+# Check the complete, pinned-toolchain action epilogue for both hooks.
 llvm-objdump -d --no-show-raw-insn -j classifier "$out_obj" >"$out_dir/.classifier.disasm"
-python3 - "$out_dir/.classifier.disasm" <<'PY' || fail "classifier return action is not TCX_NEXT (-1)"
+python3 - "$out_dir/.classifier.disasm" <<'PY' || fail "unexpected TCX action"
 import re
 import sys
 
@@ -139,29 +137,15 @@ funcs = {}
 for i in range(1, len(blocks), 2):
     funcs[blocks[i]] = blocks[i + 1]
 
-def last_r0_before_exit(body):
-    value = None
-    for line in body.splitlines():
-        m = re.search(r"\br0 = (0x[0-9a-f]+|-?\d+)", line)
-        if m:
-            value = m.group(1)
-        if re.search(r"\bexit\b", line):
-            return value
-    return None
-
-ok = True
 for name in ("guard_ingress", "guard_egress"):
-    body = funcs.get(name)
-    if body is None:
-        print(f"missing classifier function {name}")
-        ok = False
-        continue
-    value = last_r0_before_exit(body)
-    # 0xffffffff is -1 as a 32-bit action; accept the signed spelling too.
-    if value not in ("0xffffffff", "-1"):
-        print(f"{name}: r0 before exit is {value!r}, expected 0xffffffff (-1 TCX_NEXT)")
-        ok = False
-sys.exit(0 if ok else 1)
+    body = funcs[name]
+    lines = re.findall(r"^\s*\d+:\s*(.+)$", body, re.M)
+    tail = ["r0 = 0xffffffff ll", "exit"]
+    if name == "guard_ingress":
+        tail = ["r1 = r0", "r0 = 0x2", "if r1 != 0x0 goto +0x1", "r0 = -0x1", "exit"]
+    ops = [line.split(" <")[0] for line in lines]
+    if ops.count("exit") != 1 or ops[-len(tail):] != tail or not ops[-len(tail)-1].startswith("call "):
+        sys.exit(f"{name}: unrecognized action selection: {ops}")
 PY
 
 # Verify the object only calls approved helpers: map lookup/update (1/2), ktime
@@ -172,7 +156,9 @@ PY
 # kernel verifier checks against its iteration argument; it is not a packet,
 # socket or map mutation helper). No store, adjust, redirect, clone or inject
 # helper.
-helper_ids="$(llvm-objdump -d --no-show-raw-insn "$out_obj" \
+# BPF_CALL with src_reg=1 (85 10) is a relative subprogram offset,
+# not a helper ID. Inspect only helper instructions (85 00).
+helper_ids="$(llvm-objdump -d "$out_obj" | grep -E ':[[:space:]]+85 00 ' \
     | grep -oE 'call 0x[0-9a-f]+' | awk '{print $2}' | sort -u)"
 for id in $helper_ids; do
     case "$id" in
@@ -203,6 +189,6 @@ rm -f "$out_dir/.classifier.disasm" "$out_dir/.full.disasm"
 size="$(stat -c %s "$out_obj")"
 sha="$(cut -d' ' -f1 "$out_sha")"
 printf 'build-ebpf: object=%s size=%s sha256=%s\n' "$out_obj" "$size" "$sha"
-printf 'build-ebpf: programs=guard_ingress,guard_egress maps=SCOPES,SCOPE_COUNT,EVENTS,COUNTERS\n'
-printf 'build-ebpf: action=TCX_NEXT(-1) both programs verified from disassembly\n'
+printf 'build-ebpf: programs=guard_ingress,guard_egress maps=SCOPES,SCOPE_COUNT,EVENTS,COUNTERS,CONFIG,LITERAL\n'
+printf 'build-ebpf: verified TCX_NEXT(-1), ingress may select TC_ACT_SHOT(2)\n'
 printf 'build-ebpf: verifier/attach/packet/SIGKILL checks are NOT RUN (authorized team1 only)\n'

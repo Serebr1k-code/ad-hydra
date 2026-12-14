@@ -1,12 +1,8 @@
 //! Hydra Guard TCX observation programs.
 //!
 //! Two `SchedClassifier` programs are exported (`guard_ingress` and
-//! `guard_egress`). Both always return the non-terminating `TCX_NEXT`
-//! (`TC_ACT_UNSPEC`, -1) action: this object observes service-scoped traffic and
-//! never changes packet bytes, ports, routing, the TCX chain or the classic tc
-//! filter/action path, and carries no verdict. `TC_ACT_OK` (0) would be
-//! `TCX_PASS`, a terminating action, so it is not used. Kernel decisions are
-//! deferred to a later, separately reviewed mode.
+//! `guard_egress`). Both default to non-terminating `TCX_NEXT`. A scoped
+//! ingress INLINE byte match can return `TC_ACT_SHOT` after capture.
 //!
 //! The crate is standalone (own workspace, own lockfile) and is built for
 //! `bpfel-unknown-none` with an isolated nightly. It is not a member of the

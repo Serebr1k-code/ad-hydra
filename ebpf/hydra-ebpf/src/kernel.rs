@@ -32,6 +32,22 @@ pub fn now_ns() -> u64 {
 }
 
 
+/// A GSO aggregate is not an individual packet: let INLINE's incomplete
+/// policy handle it. Do not retain a table reference beyond this invocation.
+#[inline(always)]
+pub fn literal_hit(ctx: &TcContext, key: &hydra_ebpf_common::ScopeKey, bytes: &[u8]) -> bool {
+    // SAFETY: gso_size is a read-only TC context field. LITERAL uses
+    // BPF_F_NO_PREALLOC; Guard replaces whole hash entries, never mutating
+    // an entry in place. RCU keeps the lookup alive for this program.
+    unsafe {
+        if (*ctx.as_ptr().cast::<__sk_buff>()).gso_size != 0 {
+            return false;
+        }
+        crate::maps::LITERAL.get(&hydra_ebpf_common::scope_words(key))
+            .is_some_and(|table| hydra_ebpf_common::literal::matches(table, bytes))
+    }
+}
+
 /// CPU that is executing the program.
 pub fn cpu_id() -> u32 {
     // SAFETY: `bpf_get_smp_processor_id` is a read-only helper available to TC

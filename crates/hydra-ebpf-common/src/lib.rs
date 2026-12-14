@@ -193,7 +193,9 @@ pub const FAMILY_IPV6: u8 = 6;
 /// the trailing slots). Adding a slot is therefore not an `ABI_VERSION` change:
 /// the record wire format is unchanged. [`COUNTER_SLOTS_V1`] is the number of
 /// slots every ABI v1 object is guaranteed to expose.
-pub const COUNTER_SLOTS: usize = 9;
+pub const COUNTER_SLOTS: usize = 10;
+
+pub mod literal;
 
 /// Counter slots guaranteed by ABI v1. A loaded object that exposes fewer
 /// slots than this is not an object this build can read.
@@ -229,6 +231,8 @@ pub const COUNTER_PAYLOAD_READ_FAILED: u32 = 7;
 ///
 /// Appended after the ABI v1 slots (see [`COUNTER_SLOTS`]).
 pub const COUNTER_AMBIENT_NON_IP: u32 = 8;
+/// Synchronous ingress verdicts. These are not capture losses.
+pub const COUNTER_LITERAL_DROPS: u32 = 9;
 
 /// Stable diagnostic names for the per-CPU counter slots.
 pub const COUNTER_NAMES: [&str; COUNTER_SLOTS] = [
@@ -241,6 +245,7 @@ pub const COUNTER_NAMES: [&str; COUNTER_SLOTS] = [
     "preview_truncated",
     "payload_read_failed",
     "ambient_non_ip",
+    "literal_drops",
 ];
 
 /// Fixed wire header of one capture record.

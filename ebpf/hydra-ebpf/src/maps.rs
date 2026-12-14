@@ -6,7 +6,8 @@
 //! | `SCOPES` | `Array<[u64; 128]>` | 1 | flat scope table, 32 scopes x 4 words |
 //! | `SCOPE_COUNT` | `Array<u32>` | 1 | number of valid scopes, 0..=32 |
 //! | `EVENTS` | `RingBuf` | 16 MiB | capture records, 65 616 bytes each |
-//! | `COUNTERS` | `PerCpuArray<u64>` | 9 | per-CPU counters, names in the ABI crate |
+//! | `COUNTERS` | `PerCpuArray<u64>` | 10 | per-CPU counters, names in the ABI crate |
+//! | `LITERAL` | `HashMap` | 1 | optional INLINE ingress mask table |
 //! | `CONFIG` | `Array<u64>` | 1 | runtime capture configuration, slot 0 = capture length bytes |
 //!
 //! `SCOPES` is one map value rather than 32 entries so a packet performs one
@@ -21,7 +22,12 @@ use aya_ebpf::{
     macros::map,
     maps::{Array, PerCpuArray, RingBuf},
 };
-use hydra_ebpf_common::{COUNTER_SLOTS, DEFAULT_CAPTURE_BYTES, SCOPE_TABLE_WORDS};
+use hydra_ebpf_common::{COUNTER_SLOTS, SCOPE_TABLE_WORDS};
+
+/// Non-preallocated: old values remain valid for in-flight RCU readers.
+#[map]
+pub static LITERAL: aya_ebpf::maps::HashMap<[u64; 4], hydra_ebpf_common::literal::Masks> =
+    aya_ebpf::maps::HashMap::with_max_entries(1, aya_ebpf::bindings::BPF_F_NO_PREALLOC);
 
 /// Flat table of up to 32 service scopes, four `u64` words each.
 #[map]

@@ -543,7 +543,8 @@ fn counter_names_cover_every_slot() {
 #[test]
 fn counter_slots_are_append_only_and_keep_abi_v1_stable() {
     assert_eq!(COUNTER_SLOTS_V1, 8);
-    assert_eq!(COUNTER_SLOTS, COUNTER_SLOTS_V1 + 1);
+    assert_eq!(COUNTER_SLOTS, COUNTER_SLOTS_V1 + 2);
+    assert_eq!(COUNTER_NAMES[9], "literal_drops");
     assert_eq!(COUNTER_AMBIENT_NON_IP as usize, COUNTER_SLOTS_V1);
     assert_eq!(
         COUNTER_NAMES[COUNTER_AMBIENT_NON_IP as usize],
@@ -568,6 +569,25 @@ fn counter_slots_are_append_only_and_keep_abi_v1_stable() {
     const { assert!(ABI_VERSION >= 1) };
     assert_eq!(HEADER_SIZE, 80);
     assert_eq!(EVENT_SIZE, HEADER_SIZE + MAX_CAPTURE_BYTES);
+}
+
+#[test]
+fn byte_match_is_exact_bounded_and_handles_repeated_prefixes() {
+    use crate::literal::{compile, matches};
+    assert!(compile(b"").is_none());
+    assert!(compile(&[1; 33]).is_none());
+    let rule = compile(b"aaab\0\xff").unwrap();
+    assert!(matches(&rule, b"aaaaab\0\xff!!"));
+    assert!(!matches(&rule, b"aaaB\0\xff"));
+    assert!(!matches(&rule, b"aaab\0"));
+    let longest = compile(&[42; 32]).unwrap();
+    assert!(matches(&longest, &[42; 32]));
+    assert!(!matches(&longest, &[42; 31]));
+    let mut packet = [0; 257];
+    packet[251..].copy_from_slice(b"aaab\0\xff");
+    assert!(!matches(&rule, &packet));
+    packet[250..256].copy_from_slice(b"aaab\0\xff");
+    assert!(matches(&rule, &packet));
 }
 
 // --- ABI v3: whole-packet capture (65 536-byte payload window) ---
