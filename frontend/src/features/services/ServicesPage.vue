@@ -209,7 +209,7 @@ const statusToneClass: Record<string, string> = {
   off: 'text-muted-foreground',
   error: 'text-destructive',
 }
-async function quickSubmit(input: Omit<ServiceInput, 'expected_revision'> & { name: string }) {
+async function quickSubmit(input: Omit<ServiceInput, 'expected_revision'> & { name: string }, color?: string) {
   if (!data.value || quickBusy.value) return
   quickBusy.value = true
   quickError.value = ''
@@ -218,6 +218,12 @@ async function quickSubmit(input: Omit<ServiceInput, 'expected_revision'> & { na
     quickCreated.value = {
       id: typeof created.id === 'string' ? created.id : '',
       summary: input.name,
+    }
+    // A chosen colour is a separate, cosmetic save. If it fails, the service
+    // still exists; the operator sees the error and can set the colour later.
+    if (color && quickCreated.value.id) {
+      try { await api(`/services/${encodeURIComponent(quickCreated.value.id)}/color`, 'PUT', { color } satisfies import('@/generated/contracts').ServiceColorInput) }
+      catch (cause) { quickError.value = `The service was added, but its colour was not saved: ${errorMessage(cause)}` }
     }
     await load()
   } catch (cause) {
@@ -338,7 +344,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <DialogHeader>
             <DialogTitle>Add service</DialogTitle>
-            <DialogDescription>Watch incoming traffic and keep a history. Nothing will be blocked.</DialogDescription>
+            <DialogDescription>Watch traffic, keep a history and allow blocking rules. Nothing is blocked until you add a rule.</DialogDescription>
           </DialogHeader>
           <QuickAddForm :networks="guardStatus?.connected ? guardStatus.capture_networks : undefined" :busy="quickBusy" :error="quickError" @submit="quickSubmit" @cancel="formOpen = false" />
         </template>
