@@ -139,6 +139,16 @@ describe('colour payload', () => {
 })
 
 describe('pauseResumePayload', () => {
+  test('runtime list fields are never sent to Core, which rejects unknown fields', () => {
+    // What GET /services actually returns for a row: the service plus runtime metadata.
+    const row = stored({ color: '#ff0000', backend_kind: 'guard', desired_revision: 4, applied_revision: 4,
+      desired_enabled: true, applied_enabled: true, created_by: 'u', updated_by: 'u', hit_count: 3 } as never)
+    const allowed = ['name', 'transport', 'protocol_id', 'enabled', 'retain_history', 'backend', 'framing', 'relay']
+    const pausedKeys = Object.keys(pauseResumePayload(row, false))
+    expect(pausedKeys.filter(k => !allowed.includes(k))).toEqual([])
+    const editedKeys = Object.keys(editServicePayload({ ...base, name: 'Shop' }, row, {}))
+    expect(editedKeys.filter(k => !allowed.includes(k))).toEqual([])
+  })
   test('pauseResumePayloadOnlyTogglesEnabled', () => {
     const source = stored({ retain_history: false, relay: relaySample as never })
     const paused = pauseResumePayload(source, false)

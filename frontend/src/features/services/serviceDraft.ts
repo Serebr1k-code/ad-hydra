@@ -144,6 +144,18 @@ export function newServicePayload(
  * the stored scope is wider and the operator did not change those fields, the
  * whole stored scope is kept. Only a changed field replaces the list.
  */
+/** The fields Core's `ServiceInput` accepts. It has `deny_unknown_fields`, and a list row carries runtime metadata (colour, revisions, authors, hit counts) that must never be sent back. */
+const SERVICE_FIELDS = ['name', 'transport', 'protocol_id', 'enabled', 'retain_history', 'backend', 'framing', 'relay'] as const
+
+/** Only the service's own fields, copied from a stored row. */
+function serviceFields(stored: StoredService): StoredService {
+  const picked: Record<string, unknown> = {}
+  for (const key of SERVICE_FIELDS) {
+    if (stored[key] !== undefined) picked[key] = stored[key]
+  }
+  return picked as StoredService
+}
+
 export function editServicePayload(
   draft: ServiceDraft,
   stored: StoredService,
@@ -161,10 +173,8 @@ export function editServicePayload(
   if (!wider || draft.port !== shown.port) backend.service_ports = [draft.port]
   if (advanced.inspection_mode) backend.inspection_mode = advanced.inspection_mode
   if (advanced.on_unavailable) backend.on_unavailable = advanced.on_unavailable
-  const { id: _id, ...rest } = stored as StoredService & { id?: string }
-  void _id
   const payload: ServicePayload = {
-    ...rest,
+    ...serviceFields(stored),
     name: draftName(draft),
     transport: draft.transport,
     protocol_id: draft.decoder,
@@ -179,10 +189,9 @@ export function editServicePayload(
 
 /** The stored service with `enabled` toggled and nothing else changed. */
 export function pauseResumePayload(stored: StoredService, enabled: boolean): ServicePayload {
-  const { id: _id, ...rest } = stored as StoredService & { id?: string }
-  void _id
+  const rest = serviceFields(stored)
   // The request requires a name; an unnamed legacy service is sent under its id.
-  return { ...rest, name: rest.name ?? _id ?? '', enabled }
+  return { ...rest, name: rest.name ?? stored.id ?? '', enabled }
 }
 
 function isFraming(id: string): boolean {
