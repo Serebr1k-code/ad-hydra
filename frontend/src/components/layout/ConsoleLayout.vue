@@ -4,6 +4,7 @@ import { useRoute,useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import {loadUserDirectory,clearUserDirectory} from '@/shared/users/directory'
 import { api,events,errorMessage } from '@/shared/api/client'
+import { isTransientGuardTimeout } from '@/shared/api/errors'
 const emit = defineEmits<{status:[value:string,connected:boolean]}>()
 const route = useRoute(), router = useRouter(), notice = ref('')
 const sections = [{name:'Services',path:'/services'},{name:'Filters',path:'/filters'},{name:'Traffic',path:'/traffic'},{name:'Mirroring',path:'/mirroring'},{name:'Farm',path:'/farm'},{name:'Flags',path:'/flags'},{name:'Users / audit',path:'/users'},{name:'Settings',path:'/settings'}]
@@ -17,6 +18,10 @@ async function status() {
   const installed = s.installed && s.connected
   const dropped = Number(s.dropped_telemetry_events) || 0
   const lost = dropped > 0 ? ` · ${dropped} diagnostic events lost` : ''
+  if (isTransientGuardTimeout(s.last_error)) {
+   emit('status',`Guard status delayed · checking again automatically (S04)${lost}`,installed)
+   return
+  }
   const degraded = s.last_error ? ` · last error: ${s.last_error}` : ''
   emit('status',`Guard ${installed?'connected':'not connected'} · watching ${s.active_flows} live streams · changes applied ${s.applied_revision}/${s.applied_rules_revision}${lost}${degraded}`,installed)
  } catch (e) { if(mounted){notice.value = errorMessage(e);emit('status','Guard connection unavailable',false)} }
