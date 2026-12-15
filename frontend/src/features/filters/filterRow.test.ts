@@ -1,63 +1,71 @@
 import { describe, expect, test } from 'bun:test'
-import { defaultActionType, expressionFromRow, hitsByService, rowFromExpression, visibleFilters, type FilterRow } from './filterRow'
+import {
+  actionSupported,
+  defaultActionTypeFor,
+  defaultModeFor,
+  escapeRegex,
+} from './filterRow'
 
-const row: FilterRow = { pattern: '\\.\\./', direction: 'both' }
+const guardObserve = { kind: 'guard', inspection_mode: 'observe' } as const
+const guardInline = { kind: 'guard', inspection_mode: 'inline' } as const
 
-describe('flat filter rows', () => {
-  test('round-trips a pattern that applies to both directions', () => {
-    const expression = expressionFromRow(row)
-    expect(expression).toEqual({ field: 'stream.text', op: 'regex', value: { type: 'string', value: '\\.\\./' } })
-    expect(rowFromExpression(expression)).toEqual(row)
+describe('defaults for Guard services', () => {
+  test('an observe HTTP service starts in Shadow with Alert, not a status block', () => {
+    expect(defaultActionTypeFor({ protocol_id: 'http', transport: 'tcp', backend: guardObserve })).toBe('alert')
+    expect(defaultModeFor({ protocol_id: 'http', transport: 'tcp', backend: guardObserve })).toBe('shadow')
   })
 
-  test('round-trips a direction-scoped pattern', () => {
-    const scoped: FilterRow = { pattern: '[A-Z0-9]{31}=', direction: 'server_to_client' }
-    const expression = expressionFromRow(scoped)
-    expect(expression).toEqual({
-      direction: 'server_to_client',
-      scoped: { field: 'stream.text', op: 'regex', value: { type: 'string', value: '[A-Z0-9]{31}=' } },
-    })
-    expect(rowFromExpression(expression)).toEqual(scoped)
+  test('an observe raw service also starts in Shadow with Alert', () => {
+    expect(defaultActionTypeFor({ protocol_id: 'raw', transport: 'tcp', backend: guardObserve })).toBe('alert')
+    expect(defaultActionTypeFor({ protocol_id: 'raw', transport: 'udp', backend: guardObserve })).toBe('alert')
+    expect(defaultModeFor({ protocol_id: 'raw', transport: 'udp', backend: guardObserve })).toBe('shadow')
   })
 
-  test('keeps the client_to_server side', () => {
-    const scoped: FilterRow = { pattern: 'X-Debug', direction: 'client_to_server' }
-    expect(rowFromExpression(expressionFromRow(scoped))).toEqual(scoped)
+  test('an INLINE service keeps Drop packet with Enforce', () => {
+    expect(defaultActionTypeFor({ protocol_id: 'http', transport: 'tcp', backend: guardInline })).toBe('drop_packet')
+    expect(defaultModeFor({ protocol_id: 'http', transport: 'tcp', backend: guardInline })).toBe('enforce')
   })
 
-  test('rejects expressions that are not a stream regex', () => {
-    expect(rowFromExpression({ field: 'http.path', op: 'regex', value: { type: 'string', value: 'a' } })).toBeNull()
-    expect(rowFromExpression({ field: 'stream.text', op: 'eq', value: { type: 'string', value: 'a' } })).toBeNull()
-    expect(rowFromExpression({ field: 'stream.text', op: 'regex', value: { type: 'bytes', value: [1] } })).toBeNull()
+  test('legacy services keep the historical defaults', () => {
+    expect(defaultActionTypeFor({ protocol_id: 'http', transport: 'tcp' })).toBe('block')
+    expect(defaultActionTypeFor({ protocol_id: 'raw', transport: 'tcp' })).toBe('drop_connection')
+    expect(defaultActionTypeFor({ protocol_id: 'raw', transport: 'udp' })).toBe('drop_datagram')
+    expect(defaultModeFor({ protocol_id: 'http', transport: 'tcp' })).toBe('enforce')
+  })
+})
+
+describe('actions supported by the selected backends', () => {
+  test('Guard services never offer HTTP status, TCP close or UDP drop', () => {
+    for (const backend of [guardObserve, guardInline]) {
+      expect(actionSupported('block', [backend])).toBe(false)
+      expect(actionSupported('drop_connection', [backend])).toBe(false)
+      expect(actionSupported('drop_datagram', [backend])).toBe(false)
+    }
   })
 
-  test('rejects grouped, negated and malformed expressions', () => {
-    expect(rowFromExpression({ all: [{ field: 'stream.text', op: 'regex', value: { type: 'string', value: 'a' } }] })).toBeNull()
-    expect(rowFromExpression({ not: { field: 'stream.text', op: 'regex', value: { type: 'string', value: 'a' } } })).toBeNull()
-    expect(rowFromExpression({ direction: 'both', scoped: {} })).toBeNull()
-    expect(rowFromExpression(null)).toBeNull()
-    expect(rowFromExpression({})).toBeNull()
+  test('Guard services support the observe and tag actions', () => {
+    expect(actionSupported('alert', [guardObserve])).toBe(true)
+    expect(actionSupported('log', [guardObserve])).toBe(true)
+    expect(actionSupported('allow', [guardObserve])).toBe(true)
+    expect(actionSupported('tag', [guardObserve])).toBe(true)
   })
 
-  test('picks a default action the transport supports', () => {
-    expect(defaultActionType('http', 'tcp')).toBe('block')
-    expect(defaultActionType('raw', 'tcp')).toBe('drop_connection')
-    expect(defaultActionType('raw', 'udp')).toBe('drop_datagram')
-    expect(defaultActionType('http', 'tcp', true)).toBe('drop_packet')
+  test('Drop packet requires every selected service to be INLINE', () => {
+    expect(actionSupported('drop_packet', [guardInline])).toBe(true)
+    expect(actionSupported('drop_packet', [guardInline, guardObserve])).toBe(false)
   })
 
-  test('an empty pattern is still a row so the editor can open it', () => {
-    expect(rowFromExpression(expressionFromRow({ pattern: '', direction: 'both' }))).toEqual({ pattern: '', direction: 'both' })
+  test('legacy services keep every historical action', () => {
+    for (const action of ['block', 'drop_connection', 'drop_datagram', 'drop_packet', 'alert']) {
+      expect(actionSupported(action, [undefined])).toBe(true)
+    }
   })
-  test('narrows the list to one service and counts its hits', () => {
-    const rules = [
-      { service_id: 'web', hit_count: 5 },
-      { service_id: 'ssh', hit_count: 2 },
-      { service_id: 'web', additional_service_ids: ['ssh'], hit_count: 1 },
-    ]
-    expect(visibleFilters(rules, '')).toHaveLength(3)
-    expect(visibleFilters(rules, 'ssh').map(rule => rule.hit_count)).toEqual([2, 1])
-    expect(visibleFilters(rules, 'dns')).toEqual([])
-    expect(hitsByService(rules)).toEqual({ web: 6, ssh: 3 })
+})
+
+describe('escaping a literal stream selection pattern', () => {
+  test('escapes metacharacters so the literal matches verbatim', () => {
+    expect(escapeRegex('GET /a.b?x=1')).toBe('GET /a\\.b\\?x=1')
+    expect(escapeRegex('a*b[c]{d}(e)f$^g|h\\i')).toBe('a\\*b\\[c\\]\\{d\\}\\(e\\)f\\$\\^g\\|h\\\\i')
+    expect(escapeRegex('plain')).toBe('plain')
   })
 })

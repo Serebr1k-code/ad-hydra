@@ -70,23 +70,18 @@ The top of every page shows a status line such as
 The navigation bar has eight pages: **Services · Filters · Traffic · Mirroring ·
 Farm · Flags · Users / audit · Settings**. A typical first round looks like this:
 
-1. **Add a service (Services).** Click **Add service**, give it a **Name**,
-   pick the **Transport** (TCP or UDP), fill **Observation interfaces**,
-   **Local service addresses** and **Service ports**, leave **Blocking
-   strictness** on **Observe (report only)** for now, and pick a **Decoder**
-   from the dropdown (see §7). Leave **Traffic handling** on
-   **Capture in place**. Tick **Enable Guard observation** and click
-   **Save service**. Starting the watcher takes about 15 seconds on a typical
-   server before traffic appears.
+1. **Add a service (Services).** Choose the interface and local IPv4 address,
+   enter the port and select the traffic type. Click **Add service** and
+   wait for **Ready**. Hydra generates a name and starts observing traffic
+   with history enabled. Use **Edit** for advanced settings.
 2. **Watch traffic (Traffic).** Streams appear on the **Traffic** page as soon
    as traffic flows. Select a stream on the left to read the conversation.
    Streams whose text matches the flag regex are marked **Contains flag** and
    the matching text is highlighted inside.
-3. **Block something (Filters).** On the **Filters** page click the button to
-   create a new filter, pick the service, and either enter a simple **Pattern**
-   (regex) or switch to a **Python** program. Choose an action such as
-   **Block HTTP request** and **Save filter**. See §6 for what Observe vs
-   Inline really blocks.
+3. **Test a filter.** Open a closed conversation and click **Create filter
+   from stream**. Enter a **Pattern** and check the preview. On a new service,
+   **Save filter** records matches without blocking traffic. Use **Test** on
+   the saved filter to check another stream.
 4. **Set the flag regex (Settings).** On the **Settings** page set the
    **Flag regex** (default `[A-Z0-9]{31}=`). This one regex is used
    everywhere: highlights in Traffic, flag extraction from Farm output and
@@ -113,11 +108,11 @@ Farm · Flags · Users / audit · Settings**. A typical first round looks like t
 
 Where you tell Hydra which traffic to watch. The table shows each service with
 its **Name**, **Color**, **Transport**, **Guard scope** and **Decoder**, and a
-status line under the name: **Enabled**, **Disabled** or **Pending application**.
+status line under the name: **Ready**, **Off**, **Starting…** or an error.
 Above the table you see the configuration revision and whether it is
 **Applied to Guard**, **Waiting for Guard** or **Apply failed**.
 
-The **Add service / Edit service** form fields:
+The **Edit service** form fields:
 
 | Field | Meaning |
 | --- | --- |
@@ -142,7 +137,9 @@ enabled service shows a **Retry snapshot** button to try again.
 
 ### Traffic
 
-Select a TCP stream or UDP conversation on the left. Read the exchange on
+Select a TCP stream or UDP conversation on the left. Closed streams open at
+the first retained message; live streams follow new messages. HTTP cards can
+show the method and path, without the query string. Read the exchange on
 the right: **red** is sent by the client, **blue** is received from the
 server, and **amber** marks flags. Use the direction selector to isolate
 one side. Switch between decoded messages, the terminal transcript and
@@ -237,10 +234,8 @@ others with **Also apply to**), has a **Mode** — **Shadow (observe only)** or
 
 - **Regex** — the simple form is one **Pattern** plus a **Direction**; the
   **Advanced expression** editor builds AND/OR groups of conditions with per-
-  condition directions. Actions: **Block HTTP request** (with an HTTP block
-  status 400–599), **Alert**, **Log**, **Allow**, **Block transfer (close TCP
-  connection)**, **Block transfer (drop UDP datagram)**, **Drop packet
-  (NFQUEUE, before delivery)** (only on Inline services) and **Tag**.
+  condition directions. Actions include **Alert**, **Log**, **Allow**,
+  **Tag**, and **Drop packet** when all selected services are Inline.
   Rules can **Expire** (optional date/time).
 - **Python** — a program (up to 64 KiB) that receives one packet of bytes and
   returns `DROP` (matches the rule) or `ACCEPT` (continue). On match:
@@ -261,10 +256,13 @@ others with **Also apply to**), has a **Mode** — **Shadow (observe only)** or
   `checker_start` means the worker could not get ready; check the configured
   program directory, Python and bubblewrap on the Guard host.
 
-When you create a filter from selected Traffic streams, the editor shows those
-streams side by side with live match previews before you save. Saving enforces
-as soon as the watcher applies the revision; the page shows match counts and
-the change status exactly like Services.
+When you create a filter from Traffic, the editor previews the draft beside
+the selected streams. A text search is copied as a literal pattern. For a
+saved filter, choose **Test**, select a recent stream and click **Run test**.
+Both checks read stored messages without replaying requests, changing rules
+or incrementing hit counts. Wait for open streams to close. A partial result
+only covers the inspected bytes; missing history cannot prove a non-match.
+Python, rate counters and rolling windows require live data.
 
 ### Traffic handling details
 

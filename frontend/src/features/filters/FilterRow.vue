@@ -9,7 +9,7 @@ import { filterApplication, type FilterRule } from './filterState'
 import { rowFromExpression } from './filterRow'
 import { directionLabel } from './filterDirection'
 
-const props = defineProps<{ filter: FilterRule; serviceName: string; serviceColor: string; selected: boolean; disabled: boolean; saving: boolean; applyStatus: string }>()
+const props = defineProps<{ filter: FilterRule; serviceName: string; serviceColor: string; selected: boolean; disabled: boolean; saving: boolean; applyStatus: string; enforceable: boolean }>()
 const emit = defineEmits<{ select: [checked: boolean]; state: [enabled: boolean]; edit: []; test: []; enforce: []; remove: [] }>()
 const row = computed(() => rowFromExpression(props.filter.expression))
 const pattern = computed(() => row.value?.pattern ?? '')
@@ -31,11 +31,12 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     <span v-else class="text-muted-foreground">Advanced condition</span>
     <span class="max-w-60 truncate text-[11px] text-muted-foreground">{{ filter.name }}</span>
     <span class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">{{ direction }}</span>
-    <span v-if="filter.mode === 'shadow'" class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">Shadow · records only, blocks nothing</span>
+    <span class="max-w-60 truncate text-xs" :title="serviceName">{{ serviceName }}</span>
+    <span v-if="filter.mode === 'shadow'" class="rounded border px-1.5 text-xs leading-5 text-muted-foreground">Observe only</span>
     <dl class="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground">
       <div><dt class="sr-only">Author</dt><dd>{{ username(filter.created_by) }}</dd></div>
       <div><dt class="sr-only">Last editor</dt><dd>{{ username(filter.updated_by) }}</dd></div>
-      <div><dt class="sr-only">Hits</dt><dd class="tabular-nums">{{ filter.hit_count }}</dd></div>
+      <div class="flex gap-1"><dt>Hits:</dt><dd class="tabular-nums">{{ filter.hit_count }}</dd></div>
     </dl>
     <span :id="statusId" data-filter-application :data-state="application.state" class="flex items-center gap-1.5 text-xs" :class="application.state === 'enabled' ? 'text-green-500' : application.state === 'disabled' || application.state === 'error' ? 'text-destructive' : 'text-muted-foreground'" aria-live="polite">
       <Clock3 v-if="saving || application.state === 'pending'" class="size-4" aria-hidden="true" /><CircleAlert v-else-if="application.state === 'error'" class="size-4" aria-hidden="true" /><CheckCircle2 v-else-if="application.state === 'enabled'" class="size-4" aria-hidden="true" /><XCircle v-else class="size-4" aria-hidden="true" />
@@ -44,7 +45,7 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     <div class="flex items-center gap-1">
       <Button variant="ghost" size="xs" :disabled="disabled" @click="emit('edit')">Edit</Button>
       <Button v-if="filter.filter_type !== 'python'" variant="ghost" size="xs" :disabled="disabled" @click="emit('test')">Test</Button>
-      <Button v-if="filter.mode === 'shadow'" variant="ghost" size="xs" :disabled="disabled" @click="emit('enforce')">Enforce</Button>
+      <Button v-if="filter.mode === 'shadow' && enforceable" variant="ghost" size="xs" :disabled="disabled" @click="emit('enforce')">Enforce</Button>
       <Button variant="ghost" size="xs" class="text-destructive" :disabled="disabled" @click="emit('remove')">Delete</Button>
     </div>
   </article>

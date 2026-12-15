@@ -1,5 +1,6 @@
 /** Flat filter rows: one regex over the selected inspection scope, with a free-text tag. */
 import type { Expression } from './ruleBuilder'
+import { isGuardInline, supportsDropPacket, type ServiceBackendInfo } from './inspection'
 
 export type RowDirection = 'both' | 'client_to_server' | 'server_to_client'
 export const ROW_FIELD = 'stream.text'
@@ -41,6 +42,45 @@ export function defaultActionType(protocolId: string, transport: string, inline 
   if (inline) return 'drop_packet'
   if (protocolId === 'http') return 'block'
   return transport === 'udp' ? 'drop_datagram' : 'drop_connection'
+}
+
+export interface ActionService { protocol_id: string; transport: string; backend?: ServiceBackendInfo }
+
+/** A service is a Guard data-plane service when Core reports a guard backend. */
+export function isGuardBackend(backend: ServiceBackendInfo | undefined): boolean {
+  return backend?.kind === 'guard'
+}
+
+/**
+ * Defaults for a new rule. Guard services cannot honor HTTP status blocks,
+ * TCP connection close or UDP datagram drop, so a Guard service starts with
+ * Alert and, for non-INLINE (observe) services, Shadow mode. INLINE services
+ * keep Drop packet / Enforce and legacy services keep the historical defaults.
+ */
+export function defaultActionTypeFor(service: ActionService): string {
+  if (isGuardBackend(service.backend)) return isGuardInline(service.backend) ? 'drop_packet' : 'alert'
+  return defaultActionType(service.protocol_id, service.transport)
+}
+
+export function defaultModeFor(service: ActionService): 'shadow' | 'enforce' {
+  return isGuardBackend(service.backend) && !isGuardInline(service.backend) ? 'shadow' : 'enforce'
+}
+
+/**
+ * Whether the rule action can be applied by every selected backend. Guard
+ * services support observe/tag actions and, on INLINE, packet drop; legacy
+ * services (no backend information) keep every historical action.
+ */
+export function actionSupported(actionType: string, backends: Array<ServiceBackendInfo | undefined>): boolean {
+  const guard = backends.length > 0 && backends.every(isGuardBackend)
+  if (!guard) return true
+  if (actionType === 'drop_packet') return supportsDropPacket(backends)
+  return ['alert', 'log', 'allow', 'tag'].includes(actionType)
+}
+
+/** Escapes a literal string so it matches verbatim as a regular expression. */
+export function escapeRegex(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 /** Filters shown for one service; an empty id means every service. */

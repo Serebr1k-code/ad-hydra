@@ -15,17 +15,19 @@ import FilterRow from './FilterRow.vue'
 import { deleteWithFreshRevision } from '@/features/services/revisionDelete'
 import { applyStatusLabel } from '@/shared/labels'
 import { setFilterEnabled, type FilterRule } from './filterState'
+import { actionSupported } from './filterRow'
 import { createPendingReconciliation } from './pendingReconciliation'
 import { hitsByService, visibleFilters } from './filterRow'
 import { defaultServiceColor, resolveServiceColors } from '@/features/services/colors'
 import { parseStreamSelection, type StreamSelection } from '@/features/traffic/streamSelection'
 import { objectLink } from '@/features/traffic/objectLinks'
 import { useRoute } from 'vue-router'
+import FilterTestDialog from './FilterTestDialog.vue'
 
 type Filter = FilterRule
 type Filters = Omit<ListResponse, 'items'> & { items: Filter[] }
 const data = ref<Filters | null>(null)
-const services = ref<Array<{ id: string; name: string; transport: string; protocol_id: string; color: string | null }>>([])
+const services = ref<Array<{ id: string; name: string; transport: string; protocol_id: string; color: string | null; backend?: { kind: 'guard'; inspection_mode?: string } }>>([])
 const fromTraffic = ref<StreamSelection|null>(null)
 const busy = ref(false)
 const savingState = ref('')
@@ -34,6 +36,7 @@ const serviceNames = computed(() => Object.fromEntries(services.value.map(servic
 const editorOpen = ref(false)
 watch(editorOpen, open => { if (!open) fromTraffic.value = null })
 const editing = ref<Filter | undefined>()
+const testing = ref<Filter | null>(null)
 const error = ref('')
 const notice = ref('')
 const query = ref('')
@@ -45,6 +48,12 @@ const reconciliationError = ref('')
 const route = useRoute()
 const linkError = ref('')
 const linkNotice = ref('')
+const testOpen = ref(false)
+const streamPattern = computed(() => fromTraffic.value?.pattern ?? '')
+function openTest(filter: Filter) {
+  testing.value = filter
+  testOpen.value = true
+}
 const applyBanner = computed(() => data.value?.apply_error ? applyErrorBanner(data.value.apply_error, data.value.revision) : '')
 const applyErrorDetails = computed(() => data.value?.apply_error ? applyErrorCode(data.value.apply_error) : undefined)
 const errorLine = computed(() => splitErrorReference(error.value || reconciliationError.value))
@@ -195,23 +204,49 @@ async function enforce(filter: Filter) {
     notice.value = 'Enforcement requested. Check the applied revision below.'
   })
 }
+/** Backend descriptions for every service a rule applies to. */
+function backendsFor(filter: Filter) {
+  return [filter.service_id, ...(filter.additional_service_ids ?? [])].map(id => services.value.find(service => service.id === id)?.backend)
+}
+/** An unsupported action cannot be enforced; unknown/legacy services keep the button. */
+function enforceable(filter: Filter): boolean {
+  const backends = backendsFor(filter)
+  return backends.every(b => b?.inspection_mode === 'inline') && actionSupported(String(filter.action.type), backends)
+}
 onMounted(async () => {
   await load('')
   await openDeepLinkFilter()
-  if (new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('createFromTraffic') !== '1') return
-  const serialized = sessionStorage.getItem('hydra.filter.stream-selection')
-  sessionStorage.removeItem('hydra.filter.stream-selection')
-  try { fromTraffic.value = parseStreamSelection(serialized ? JSON.parse(serialized) : null) }
-  catch { fromTraffic.value = null }
-  if (fromTraffic.value) edit()
+  const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '')
+  if (params.get('createFromTraffic') === '1') {
+    const serialized = sessionStorage.getItem('hydra.filter.stream-selection')
+    sessionStorage.removeItem('hydra.filter.stream-selection')
+    try { fromTraffic.value = parseStreamSelection(serialized ? JSON.parse(serialized) : null) }
+    catch { fromTraffic.value = null }
+    if (fromTraffic.value && services.value.some(service => service.id === fromTraffic.value?.service_id)) {
+      serviceFilter.value = fromTraffic.value.service_id
+      edit()
+    } else linkError.value = 'The selected stream or service is no longer available. (F12)'
+    return
+  }
+  // Deep link `#/filters?service=<id>&create=1`: preselect the sidebar and open
+  // a new filter for that service. An unknown ID reports itself instead of
+  // silently opening another service's editor.
+  const serviceId = params.get('service')
+  if (params.get('create') === '1' && serviceId) {
+    if (services.value.some(service => service.id === serviceId)) {
+      serviceFilter.value = serviceId
+      edit()
+    } else linkError.value = 'The linked service is unknown.'
+  }
 })
 </script>
 
 <template>
   <section class="space-y-4">
-    <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" @save="saveFilter" />
+    <FilterEditorDialog v-model:open="editorOpen" :busy="busy" :error="error" :services="services" :filter="editing" :initial-service-id="fromTraffic?.service_id" :initial-flow-ids="fromTraffic?.flow_ids" :initial-pattern="streamPattern" :sidebar-service-id="serviceFilter" @save="saveFilter" />
+    <FilterTestDialog v-model:open="testOpen" :filter="testing" :service-name="testing ? serviceNames[testing.service_id] ?? testing.service_id : ''" />
     <h1 class="text-2xl font-semibold">Filters</h1>
-    <p class="text-sm text-muted-foreground">Write a regex or paste a Python program, choose a service and save. Enabled filters take effect when Guard applies them. Hits count matches. See Services for eBPF and queue drops.</p>
+    <p class="text-sm text-muted-foreground">Choose a service to add a filter. Test checks saved traffic without changing the service.</p>
     <div class="flex flex-wrap items-center gap-3">
       <Input v-model="query" :disabled="busy" class="max-w-xs" placeholder="Search filters" aria-label="Search filters" @change="load('')" />
       <p v-if="data" class="text-sm text-muted-foreground">{{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template><template v-if="data.applied_revision!==data.revision"> (saved change {{ data.revision }} is not applied yet)</template></p>
@@ -237,9 +272,9 @@ onMounted(async () => {
         </button>
       </aside>
       <div class="min-w-0 flex-1 space-y-3">
-      <p v-if="data && !rows.length" class="text-muted-foreground">{{ serviceFilter ? 'No filters for this service.' : 'No filters. New enabled filters enforce as soon as the Guard applies them.' }}</p>
+      <p v-if="data && !rows.length" class="text-muted-foreground">{{ serviceFilter ? 'No filters for this service.' : 'No filters yet.' }}</p>
       <div v-if="rows.length" aria-label="Filter rules" class="rounded-md border">
-      <FilterRow v-for="row in rows" :key="row.id" :filter="row" :service-name="[row.service_id, ...(row.additional_service_ids ?? [])].map(id => serviceNames[id] ?? id).join(', ')" :service-color="serviceColors[row.service_id] ?? defaultServiceColor(row.service_id)" :selected="selected.includes(row.id)" :disabled="busy || Boolean(savingState)" :saving="savingState === row.id" :apply-status="reconciliationError ? 'error' : data?.apply_status ?? ''" @select="toggleSelection(row.id, $event)" @state="setState(row, $event)" @edit="edit(row)" @enforce="enforce(row)" @remove="remove(row)" />
+      <FilterRow v-for="row in rows" :key="row.id" :filter="row" :service-name="[row.service_id, ...(row.additional_service_ids ?? [])].map(id => serviceNames[id] ?? id).join(', ')" :service-color="serviceColors[row.service_id] ?? defaultServiceColor(row.service_id)" :selected="selected.includes(row.id)" :disabled="busy || Boolean(savingState)" :saving="savingState === row.id" :apply-status="reconciliationError ? 'error' : data?.apply_status ?? ''" :enforceable="enforceable(row)" @select="toggleSelection(row.id, $event)" @state="setState(row, $event)" @edit="edit(row)" @test="openTest(row)" @enforce="enforce(row)" @remove="remove(row)" />
       </div>
       </div>
     </div>

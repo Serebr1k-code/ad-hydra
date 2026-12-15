@@ -5,14 +5,9 @@ import { events, type LiveState } from '@/shared/api/client'
 import { parseEventFrame } from '@/shared/api/sse'
 import FlowConversation from '@/features/traffic/FlowConversation.vue'
 import { trafficEvent } from '@/features/traffic/live'
+import type { StreamPreviewResult } from './previewApi'
 
-export interface StreamPreviewResult {
-  flow_id: string
-  state: string
-  matched: boolean
-  would_block: boolean
-  matched_messages: number
-}
+export type { StreamPreviewResult }
 
 const props = defineProps<{
   flowIds: string[]
