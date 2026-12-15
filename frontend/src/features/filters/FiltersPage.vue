@@ -3,6 +3,7 @@ import {username} from '@/shared/users/directory'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { FilterInput, ListResponse } from '@/generated/contracts'
 import { api, errorMessage } from '@/shared/api/client'
+import { listServices } from '@/shared/api/services'
 import { applyErrorBanner, applyErrorCode, splitErrorReference } from '@/shared/api/errors'
 import { enforceSavedFilter } from './filterWorkflow'
 import { saveDraft, type Draft } from './programState'
@@ -104,27 +105,20 @@ const rows = computed(() => [...visible.value].sort((a, b) => {
     default: return a.created_at.localeCompare(b.created_at)
   }
 }))
-async function loadServices(): Promise<ListResponse['items']> {
-  const first = await api<ListResponse>('/services?limit=100')
-  if (!first.next_cursor) return first.items
-  // Hydra supports at most 128 services, so there are at most two pages.
-  const second = await api<ListResponse>(`/services?limit=100&after=${encodeURIComponent(first.next_cursor)}`)
-  return [...first.items, ...second.items]
-}
 async function load(cursor = after.value) {
   reconciliation.invalidate()
   const filterQuery = query.value
   busy.value = true
   error.value = ''
   try {
-    const [filters, serviceItems] = await Promise.all([
+    const [filters, serviceList] = await Promise.all([
       api<Filters>(`/filters?q=${encodeURIComponent(filterQuery)}&after=${encodeURIComponent(cursor)}`),
-      loadServices(),
+      listServices(api),
     ])
     data.value = filters
     loadedQuery = filterQuery
     reconciliationError.value = '' 
-    services.value = serviceItems.flatMap(item => {
+    services.value = serviceList.items.flatMap(item => {
       if (typeof item.id !== 'string') return []
       const backend = typeof item.backend === 'object' && item.backend !== null && !Array.isArray(item.backend) ? item.backend as Record<string, unknown> : {}
       return [{

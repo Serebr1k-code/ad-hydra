@@ -7,6 +7,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import DataTable from '@/components/DataTable.vue'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
+import { listServices } from '@/shared/api/services'
 import { guardStatusDetail, guardStatusLabel, parseGuardCapability, type GuardCapability } from '@/shared/guard'
 import {
   captureLevelLabel,
@@ -116,7 +117,7 @@ async function load() {
     desiredRevision.value = status.desired_revision
     appliedRevision.value = status.applied_revision
     hasEnabledPolicy.value = status.has_enabled_policy
-    services.value = (await api<{ items: ServiceRow[] }>('/services').catch(() => ({ items: [] as ServiceRow[] }))).items
+    services.value = (await listServices<ServiceRow>(api)).items
     history.value = (await client.history(50).catch(() => ({ entries: [] as HistoryEntry[] }))).entries
     loaded.value = true
     unavailable.value = false

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { ListResponse, RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
+import { listServices } from '@/shared/api/services'
 import { applyErrorBanner, applyErrorCode, splitErrorReference } from '@/shared/api/errors'
 import { guardStatusLabel, parseGuardCapability, RELAY_HINT, relayListenerLines, type GuardCapability } from '@/shared/guard'
 import { Button } from '@/components/ui/button'
@@ -19,7 +20,6 @@ import ServiceColorDialog from './ServiceColorDialog.vue'
 import { deleteWithFreshRevision } from './revisionDelete'
 import { resolveServiceColors } from './colors'
 import { useRoute, useRouter } from 'vue-router'
-import { api as apiClient } from '@/shared/api/client'
 function scopeLabel(service: { transport: string; backend?: { kind?: string; interfaces?: string[]; local_addresses?: string[]; service_ports?: number[] } | null }): string {
   const backend = service.backend
   if (backend?.kind !== 'guard') return '—'
@@ -50,7 +50,7 @@ async function loadGuardStatus(){
   try {
     // Distinguish "not published" (older Core) from a live report: both leave the form on OBSERVE
     // only, and neither fabricates a capture/enforcement capability.
-    guardStatus.value=parseGuardCapability(await apiClient('/system/guard'))
+    guardStatus.value=parseGuardCapability(await api('/system/guard'))
   } catch {
     guardStatus.value=undefined
   }
@@ -78,17 +78,9 @@ async function load(generation = retryGeneration, silent = false) {
   if (!silent) busy.value = true
   error.value = ''
   try {
-    // Follow the paginated list so every service is shown regardless of count.
-    const first = await api<Services>('/services?limit=100')
-    const items = [...first.items]
-    const cursor = first.next_cursor
-    // At most 128 services, so two pages suffice.
-    if (cursor) {
-      const next = await api<Services>(`/services?limit=100&after=${encodeURIComponent(cursor)}`)
-      items.push(...next.items)
-    }
+    const services = await listServices<Service>(api)
     if (disposed || generation !== retryGeneration) return
-    data.value = { ...first, items }
+    data.value = services
     schedulePendingRefresh(generation)
   } catch (cause) { if (!disposed && generation === retryGeneration) error.value = errorMessage(cause) }
   finally { if (!disposed && generation === retryGeneration && !silent) busy.value = false }
@@ -100,11 +92,7 @@ async function load(generation = retryGeneration, silent = false) {
 const pendingRefreshTimer = ref<ReturnType<typeof setTimeout>>()
 function schedulePendingRefresh(generation: number) {
   if (disposed || generation !== retryGeneration || pendingRefreshTimer.value) return
-  const pending = !!data.value && (
-    data.value.apply_status === 'pending' ||
-    data.value.items.some(item => item.enabled && item.applied_enabled === null)
-  )
-  if (!pending) return
+  if (data.value?.apply_status !== 'pending') return
   pendingRefreshTimer.value = setTimeout(async () => {
     pendingRefreshTimer.value = undefined
     if (disposed) return

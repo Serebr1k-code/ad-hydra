@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed,nextTick,onMounted,onUnmounted,provide,ref,watch } from 'vue'
 import { compileFlagPattern, trafficFlagPattern } from './flagPattern'
-import type { ListResponse } from '@/generated/contracts'
+import { listServices } from '@/shared/api/services'
 import { api,errorMessage } from '@/shared/api/client'
 import { Button } from '@/components/ui/button'
 import { Alert,AlertDescription } from '@/components/ui/alert'
@@ -346,13 +346,9 @@ function visibility(){if(document.hidden)live?.pause();else live?.resume()}
 onMounted(async()=>{
  document.addEventListener('keydown',escapeExpanded);document.addEventListener('visibilitychange',visibility)
  try {
-  let after=''
-  do {
-   const page=await api<ListResponse>('/services?limit=100'+(after?'&after='+encodeURIComponent(after):''))
-   if(disposed)return
-   services.value.push(...page.items.map(s=>({id:text(s.id),name:text(s.name)||text(s.id),protocol_id:text(s.protocol_id)||'raw',color:typeof s.color==='string'?s.color:null,tls:Boolean(s.tls)})))
-   after=page.next_cursor??''
-  }while(after&&services.value.length<128)
+  const page=await listServices(api)
+  if(disposed)return
+  services.value=page.items.map(s=>({id:text(s.id),name:text(s.name)||text(s.id),protocol_id:text(s.protocol_id)||'raw',color:typeof s.color==='string'?s.color:null,tls:Boolean(s.tls)}))
   servicesLoaded.value=true
   const id=route.query.service
   if(typeof id==='string' && id){
