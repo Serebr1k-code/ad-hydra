@@ -245,7 +245,7 @@ async function remove(service: Service) {
   } catch (cause) { error.value = errorMessage(cause) }
   finally { busy.value = false }
 }
-const applyBanner=computed(()=>data.value?.apply_error?applyErrorBanner(data.value.apply_error,data.value.revision):'')
+const applyBanner=computed(()=>!timeoutWaiting.value && data.value?.apply_error?applyErrorBanner(data.value.apply_error,data.value.revision):'')
 const applyErrorDetails=computed(()=>data.value?.apply_error?applyErrorCode(data.value.apply_error):undefined)
 const errorLine=computed(()=>splitErrorReference(error.value))
 const route = useRoute(), router = useRouter()
@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
     <h1 class="text-2xl font-semibold">Services</h1>
     <p class="text-sm text-muted-foreground">Add a service once to see it in Traffic and Filters. Wait for Ready before sending a test request.</p>
     <div class="flex flex-wrap items-center gap-3">
-      <p v-if="data" class="text-sm text-muted-foreground">Configuration saved as change {{ data.revision }} · {{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template></p>
+      <p v-if="data" class="text-sm text-muted-foreground">Configuration saved as change {{ data.revision }} · {{ timeoutWaiting ? 'Waiting for Guard' : applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template></p>
       <Button :disabled="busy || !data" @click="edit()">Add service</Button>
       <Button variant="outline" :disabled="busy" @click="load()">Refresh</Button>
     </div>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test'
+import { isTransientGuardTimeout } from '@/shared/api/errors'
 import {
   FOLLOW_UP_INTERVAL_MS,
-  isTransientGuardTimeout,
   planFollowUp,
   timeoutWaitingMessage,
   type ApplySnapshot,
@@ -21,10 +21,18 @@ describe('isTransientGuardTimeout', () => {
     expect(isTransientGuardTimeout('guard status failed: Timeout expired')).toBe(true)
   })
 
+  it('continues reading after the full gRPC timeout reported by Core', () => {
+    const apply_error = 'guard apply failed: status: Cancelled, message: "Timeout expired", details: [], metadata: MetadataMap { headers: {} }'
+    const plan = planFollowUp(snapshot({ apply_status: 'error', apply_error }), undefined, 1000)
+    expect(plan.action).toBe('continue')
+    expect(plan.followUntil).toBeDefined()
+  })
+
   it('does not treat other Guard failures as transient', () => {
     expect(isTransientGuardTimeout('guard apply failed: invalid_scope')).toBe(false)
     expect(isTransientGuardTimeout('relay_bind_failed')).toBe(false)
     expect(isTransientGuardTimeout('invalid timeout setting')).toBe(false)
+    expect(isTransientGuardTimeout('guard apply failed: status: Cancelled, message: "invalid timeout setting"')).toBe(false)
     expect(isTransientGuardTimeout('')).toBe(false)
     expect(isTransientGuardTimeout(null)).toBe(false)
     expect(isTransientGuardTimeout(undefined)).toBe(false)

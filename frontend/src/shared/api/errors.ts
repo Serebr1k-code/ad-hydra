@@ -162,8 +162,18 @@ export function applyErrorCode(applyError: string): string | undefined {
   return undefined
 }
 
+/** Core may include the full tonic status or just its message. */
+export function isTransientGuardTimeout(error: string | null | undefined): boolean {
+  return typeof error === 'string' &&
+    /^guard (?:apply|status) failed: (?:status: (?:Cancelled|DeadlineExceeded), message: ")?Timeout expired\b/i.test(error)
+}
+
 /** One safe operator line for a Guard apply failure; the code stays in the Details line. */
 export function applyErrorBanner(applyError: string, revision: number | undefined): string {
+  if (isTransientGuardTimeout(applyError)) {
+    const change = revision === undefined ? 'the change' : `change ${revision}`
+    return `Guard did not confirm ${change} in time. Check its status before retrying. (S04)`
+  }
   const prefix = revision === undefined ? 'Guard could not apply the change: ' : `Guard could not apply change ${revision}: `
   const code = applyErrorCode(applyError)
   const hint = code ? errorHint(code) : undefined

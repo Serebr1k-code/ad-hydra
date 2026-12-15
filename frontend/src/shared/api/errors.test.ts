@@ -29,6 +29,11 @@ describe('parseErrorBody', () => {
 })
 
 describe('errorHint', () => {
+  test('a late Guard response is not described as a rejection and does not leak RPC metadata', () => {
+    const message = applyErrorBanner('guard apply failed: status: Cancelled, message: "Timeout expired", details: [], metadata: MetadataMap { headers: {} }', 1)
+    expect(message).toContain('S04')
+    expect(message).not.toMatch(/could not apply|Cancelled|MetadataMap|details:/)
+  })
   test('known codes have a sentence and unknown codes have none', () => {
     expect(errorHint('quota_exhausted')).toBe('A storage or count limit was reached. Remove old items first.')
     expect(errorHint('totally_made_up')).toBeUndefined()
