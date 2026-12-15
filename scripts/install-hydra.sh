@@ -52,7 +52,7 @@ source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
 --mode full|farm starts Core with every module (default) or in Farm-only mode:
        Farm, flags, submission and settings, without traffic, filters or Guard.
 --version TAG installs a chosen versioned release, e.g. v0.2.0 (default: newest).
-       It applies to --source github and github-auth only.
+       It requires --source github; the other sources only provide the newest build.
 Use it when that port is taken, for example by Docker: --core-port 18080.
 The address stays loopback; only the port changes. Ports below 1024 need root.
 --config-only renders operations.json, guard.toml and the systemd units into
@@ -77,9 +77,6 @@ fi
 if [[ -n "$release_version" && ! "$release_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "--version must be a release tag like v0.2.0 (got '$release_version')" >&2; exit 2
 fi
-if [[ -n "$release_version" && "$source_kind" == s3 ]]; then
-  echo '--version needs --source github or github-auth; the S3 source always serves the newest build' >&2; exit 2
-fi
 if [[ "$mode" == config && ( -n "$archive" || -n "$source_kind" || -n "$DOWNLOAD_URL" ) ]]; then
   echo '--config-only renders configuration only; it cannot be combined with --source, --archive or HYDRA_DOWNLOAD_URL' >&2; exit 2
 fi
@@ -89,6 +86,11 @@ fi
 if [[ -n "$archive" ]]; then source_kind=archive
 elif [[ -z "$source_kind" ]]; then
   if [[ -n "$DOWNLOAD_URL" ]]; then source_kind=https; else source_kind=s3; fi
+fi
+# Only the public GitHub release source can serve a chosen version. Every other
+# source must refuse `--version`, never silently install a different build.
+if [[ -n "$release_version" && "$source_kind" != github ]]; then
+  echo "--version needs --source github (a versioned public release); '$source_kind' only provides the newest build. Omit --version for that source." >&2; exit 2
 fi
 # --core-port validation. Only the port changes; the address stays 127.0.0.1.
 [[ "$core_port" =~ ^[0-9]{1,5}$ ]] || { echo "--core-port must be a number from 1 to 65535 (got '$core_port')" >&2; exit 2; }

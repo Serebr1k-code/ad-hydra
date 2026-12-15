@@ -27,8 +27,8 @@ The installer accepts these sources:
 
 | Option | Download and authorization |
 | --- | --- |
-| `--source github` | Archive from the newest release, or `--version vX.Y.Z`; no token |
-| `--source github-auth` | Verified Actions artifact ZIP; Actions-read token |
+| `--source github` | Archive from the newest release, or `--version vX.Y.Z`; no token. The only source that accepts `--version` |
+| `--source github-auth` | Newest verified Actions artifact ZIP; Actions-read token; no `--version` |
 | `--source s3` | Two binary objects with integrity metadata; stdin credentials; default source |
 | `--archive PATH` | Already downloaded Actions ZIP or release tar archive |
 

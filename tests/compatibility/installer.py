@@ -115,6 +115,28 @@ class Installer(unittest.TestCase):
             self.assertFalse((self.directory/'insecure-output').exists())
         finally:server.shutdown();server.server_close();thread.join()
 
+    def test_version_without_a_github_source_is_refused(self):
+        # The default source is S3, which cannot serve a chosen version. Asking
+        # for one must be an error, never a silent install of the newest build.
+        bundle = tar_bundle()
+        for index, extra in enumerate(([], ['--source', 's3'])):
+            arguments = ['bash', str(SCRIPT), '--version', 'v0.2.0', '--download-only', str(self.directory / f'v{index}')]
+            arguments += extra
+            result = subprocess.run(arguments, env={**os.environ, 'HYDRA_DOWNLOAD_URL': ''}, input='', capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0, extra)
+            self.assertIn('--version', result.stderr)
+            self.assertFalse((self.directory / f'v{index}').exists())
+        with_archive = ['bash', str(SCRIPT), '--version', 'v0.2.0', '--archive', str(self.directory / 'input'), '--download-only', str(self.directory / 'va')]
+        (self.directory / 'input').write_bytes(bundle)
+        result = subprocess.run(with_archive, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--version', result.stderr)
+        # The artifact source has no versions either.
+        result = subprocess.run(['bash', str(SCRIPT), '--version', 'v0.2.0', '--source', 'github-auth', '--download-only', str(self.directory / 'vg')],
+                                input='token\n', capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--version', result.stderr)
+
     def test_public_release_and_terminal_colors(self):
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
                         '-keyout',str(self.directory/'key'),'-out',str(self.directory/'cert'),
