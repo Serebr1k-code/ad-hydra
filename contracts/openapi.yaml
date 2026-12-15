@@ -1765,6 +1765,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuardView'
+  /api/v1/system/mode:
+    get:
+      tags:
+      - system
+      operationId: system_mode
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModeView'
+        '401':
+          description: ''
   /api/v1/system/settings:
     get:
       tags:
@@ -3766,6 +3780,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PolicyView'
+    ModeName:
+      type: string
+      enum:
+      - full
+      - farm
+    ModeView:
+      type: object
+      description: |-
+        Which modules this Core process started with. `farm` omits traffic, filters,
+        mirroring and the Guard connection; the console hides those sections.
+      required:
+      - mode
+      properties:
+        mode:
+          $ref: '#/components/schemas/ModeName'
     Page:
       type: object
       required:

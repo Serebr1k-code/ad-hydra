@@ -8,9 +8,14 @@ use clap::{Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    Full,
+    Farm,
+}
 #[derive(Parser)]
 #[command(version, about = "Hydra control plane; authenticated control plane")]
-struct Args {
+pub(crate) struct Args {
     /// Guard data-plane socket. Only used when a guard-backed service is configured; an absent
     /// socket is a reported "not installed" state, never a control-plane failure.
     #[arg(long, default_value = "/run/hydra-guard/guard.sock")]
@@ -24,10 +29,10 @@ struct Args {
     #[arg(long, global = true, default_value = "/var/lib/hydra/core/jwt.pem")]
     key: PathBuf,
     #[command(subcommand)]
-    command: Command,
+    pub(crate) command: Command,
 }
 #[derive(Subcommand)]
-enum Command {
+pub(crate) enum Command {
     Create {
         #[command(subcommand)]
         command: CreateCommand,
@@ -45,11 +50,14 @@ enum Command {
         tls_cert: Option<PathBuf>,
         #[arg(long, requires = "tls_cert")]
         tls_key: Option<PathBuf>,
+        /// Which modules to start. `farm` runs Farm without traffic, filters or Guard.
+        #[arg(long, value_enum, default_value_t = Mode::Full)]
+        mode: Mode,
     },
     Openapi,
 }
 #[derive(Subcommand)]
-enum CreateCommand {
+pub(crate) enum CreateCommand {
     User {
         username: String,
         password: Option<String>,
@@ -107,6 +115,7 @@ pub async fn run() -> anyhow::Result<()> {
             origin,
             tls_cert,
             tls_key,
+            mode: _,
         } => {
             ensure!(
                 listen.ip().is_loopback(),

@@ -292,6 +292,10 @@ export const operations = {
     "method": "POST",
     "path": "/api/v1/submitter/run"
   },
+  "system_mode": {
+    "method": "GET",
+    "path": "/api/v1/system/mode"
+  },
   "target": {
     "method": "PUT",
     "path": "/api/v1/farm/targets"
