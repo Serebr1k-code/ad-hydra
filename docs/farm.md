@@ -38,6 +38,30 @@ Example Bash source that only prints its configured destination:
 printf 'Team %s at %s:%s\n' "$HYDRA_TARGET_ID" "$1" "$2"
 ```
 
+## Running Farm without the traffic stack
+
+Core can start in **Farm-only mode**. It then serves Farm, the flag queue, flag submission and settings, and does not open traffic capture, services, filters or mirroring, and never contacts Guard. Guard is not needed on that machine.
+
+```bash
+hydra-core --database /var/lib/hydra-core/hydra.sqlite3 --key /var/lib/hydra-core/jwt.pem \
+  serve --mode farm --listen 127.0.0.1:8080 --origin https://localhost:8080 \
+  --operations /etc/hydra/core-settings/operations.json
+```
+
+With the installer:
+
+```bash
+sudo bash install-hydra.sh --source github --version v0.2.0 --mode farm
+```
+
+- The default mode is `full`, so an existing unit is unchanged.
+- Both modes use the same binary, database and login. Starting the same database in `full` mode later shows traffic and filters as they were.
+- The console shows Farm, Flags and Settings only, and the header reads **Farm-only mode**. A link to another page redirects to Farm.
+- Never run two Core processes on one database, in any combination of modes.
+- To switch an existing installation, edit `--mode` in `/etc/systemd/system/hydra-core.service` and restart `hydra-core`.
+- To exploit a target you still need a `host_runtime` block in `operations.json` (see below). Without it, runs fail with "host runtime not configured".
+- A `--snapshot` argument is refused in Farm-only mode, because a snapshot only configures the traffic stack.
+
 ## Host process execution
 
 Exploits run as ordinary host child processes; there is no other execution mode. To enable execution:
