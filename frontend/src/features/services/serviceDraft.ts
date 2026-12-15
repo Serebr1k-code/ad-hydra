@@ -49,6 +49,14 @@ const TYPE_WORDS: Record<DecoderId, string> = {
   length_prefix: 'Framed',
 }
 
+/** The colour menu's "Automatic" entry. Menus reject empty values, so this sentinel stands in for "no colour". */
+export const AUTOMATIC_COLOR = 'auto'
+
+/** The value for `PUT /services/{id}/color`: `null` resets to the automatic colour. */
+export function colorPayload(value: string): string | null {
+  return /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null
+}
+
 export function draftName(draft: ServiceDraft): string {
   const typed = draft.name.trim()
   if (typed) return typed

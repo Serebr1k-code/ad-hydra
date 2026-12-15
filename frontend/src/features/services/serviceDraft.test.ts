@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import type { BackendInput, ServiceInput } from '@/generated/contracts'
 import {
+  AUTOMATIC_COLOR,
+  colorPayload,
   editServicePayload,
   newServicePayload,
   pauseResumePayload,
@@ -123,6 +125,16 @@ describe('editServicePayload', () => {
     // Changing the port replaces the port list; the interfaces stay as stored.
     const moved = editServicePayload({ ...base, interface: 'eth0', address: '192.0.2.1', port: 8080, name: 'Shop' }, wide, {})
     expect(moved.backend).toEqual({ ...wide.backend, service_ports: [8080] })
+  })
+})
+
+describe('colour payload', () => {
+  test('the Automatic choice is sent as null and a picked colour is sent in lower case', () => {
+    expect(colorPayload(AUTOMATIC_COLOR)).toBeNull()
+    expect(colorPayload('#FF00AA')).toBe('#ff00aa')
+    // Anything that is not a colour is never sent to the service.
+    expect(colorPayload('red')).toBeNull()
+    expect(colorPayload('')).toBeNull()
   })
 })
 

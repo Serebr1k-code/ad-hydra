@@ -19,7 +19,7 @@ import { Switch } from '@/components/ui/switch'
 import { DECODER_OPTIONS, framingDraftFor, framingDefaults, framingPayload, isFramingDecoder, validateFraming, type DecoderId, type FramingDraft, type FramingProfileInput } from './decoders'
 import { servicePalette } from './colors'
 import { serviceErrorText, serviceRequest } from './serviceApi'
-import { editServicePayload, hasWiderScope, scopeOf, type AdvancedDraft, type ServiceDraft, type StoredService } from './serviceDraft'
+import { AUTOMATIC_COLOR, colorPayload, editServicePayload, hasWiderScope, scopeOf, type AdvancedDraft, type ServiceDraft, type StoredService } from './serviceDraft'
 import { applyServiceMirror, loadServiceMirror, type ServiceMirrorState } from './serviceMirroring'
 import { createMirroringApi, httpMirroringTransport, type MirroringApi } from '@/features/mirroring/mirroringApi'
 
@@ -35,7 +35,7 @@ const router = useRouter()
 const initial = props.service
 const shown = scopeOf(initial)
 const name = ref(initial.name ?? initial.id ?? '')
-const color = ref(typeof initial.color === 'string' ? initial.color : '')
+const color = ref(typeof initial.color === 'string' ? initial.color : AUTOMATIC_COLOR)
 const network = reactive({ interface: shown.interface, address: shown.address, port: String(shown.port || '') })
 const transport = ref<'tcp' | 'udp'>(initial.transport === 'udp' ? 'udp' : 'tcp')
 const decoder = ref<DecoderId>((initial.protocol_id as DecoderId) ?? 'raw')
@@ -122,8 +122,8 @@ async function save() {
     savedEnabled.value = input.enabled
     await serviceRequest(`/services/${encodeURIComponent(savedId.value!)}`, 'PATCH', input)
     savedRevision.value = input.expected_revision + 1
-    if (color.value !== (initial.color ?? '')) {
-      await api(`/services/${encodeURIComponent(savedId.value!)}/color`, 'PUT', { color: color.value || null })
+    if (color.value !== (initial.color ?? AUTOMATIC_COLOR)) {
+      await api(`/services/${encodeURIComponent(savedId.value!)}/color`, 'PUT', { color: colorPayload(color.value) })
     }
     // Mirroring is applied after the service is saved; a failure here leaves
     // the service saved and is shown on its own.
@@ -190,7 +190,7 @@ async function retrySnapshot() {
         <Select v-model="color" :disabled="saving">
           <SelectTrigger id="service-color" class="w-full" data-service-color><SelectValue /></SelectTrigger>
           <SelectContent>
-            <SelectItem value="">Automatic</SelectItem>
+            <SelectItem :value="AUTOMATIC_COLOR">Automatic</SelectItem>
             <SelectItem v-for="option in servicePalette" :key="option.value" :value="option.value">{{ option.name }}</SelectItem>
           </SelectContent>
         </Select>

@@ -15,7 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { defaultQuickChoice, isConcreteLocalAddress, isValidInterfaceName, quickChoices, validateQuickPort, type QuickChoice } from './quickAdd'
 import { servicePalette } from './colors'
 import { DECODER_OPTIONS, framingDefaults, framingPayload, isFramingDecoder, validateFraming, type DecoderId, type FramingDraft } from './decoders'
-import { draftName, newServicePayload, type ServiceDraft } from './serviceDraft'
+import { AUTOMATIC_COLOR, colorPayload, draftName, newServicePayload, type ServiceDraft } from './serviceDraft'
 
 const props = defineProps<{ networks?: CaptureNetwork[]; busy?: boolean; error?: string }>()
 const emit = defineEmits<{
@@ -38,7 +38,7 @@ watch(choices, list => {
 }, { immediate: true })
 
 const name = ref('')
-const color = ref('') // '' keeps the automatic preset colour
+const color = ref(AUTOMATIC_COLOR) // 'auto' keeps the automatic preset colour
 const manualInterface = ref('')
 const manualAddress = ref('')
 const port = ref('')
@@ -95,7 +95,7 @@ function submit() {
   attempted.value = true
   if (draftError.value || !draft.value) return
   const framingField = isFramingDecoder(decoder.value) ? framingPayload(decoder.value, framing) : undefined
-  emit('submit', newServicePayload(draft.value, framingField as never), color.value || undefined)
+  emit('submit', newServicePayload(draft.value, framingField as never), colorPayload(color.value) ?? undefined)
 }
 </script>
 
@@ -110,7 +110,7 @@ function submit() {
       <Select v-model="color" :disabled="busy">
         <SelectTrigger id="quick-color" class="w-full" data-quick-color><SelectValue /></SelectTrigger>
         <SelectContent>
-          <SelectItem value="">Automatic</SelectItem>
+          <SelectItem :value="AUTOMATIC_COLOR">Automatic</SelectItem>
           <SelectItem v-for="option in servicePalette" :key="option.value" :value="option.value">{{ option.name }}</SelectItem>
         </SelectContent>
       </Select>
