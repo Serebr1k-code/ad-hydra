@@ -229,6 +229,9 @@ pub struct Evaluation {
     pub hits: Vec<RuleHit>,
     pub action: Option<Action>,
     pub state_exhausted: bool,
+    /// An evaluated expression lacked enough information to decide. A
+    /// diagnostic caller must not interpret an empty hit list as a negative.
+    pub indeterminate: bool,
 }
 
 #[cfg(test)]

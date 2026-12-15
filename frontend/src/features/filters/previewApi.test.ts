@@ -43,7 +43,9 @@ describe('plain-terms preview verdicts', () => {
   test('a block verdict and partial-capture wording', () => {
     expect(previewVerdict({ state: 'complete', matched: false, would_block: true })).toBe('Would block')
     expect(previewVerdict({ state: 'partial', matched: false, would_block: true })).toBe('Would block · partial capture')
-    expect(previewVerdict({ state: 'partial', matched: false, would_block: false })).toBe('No match in partial capture')
+    const incomplete = previewVerdict({ state: 'partial', matched: false, would_block: false })
+    expect(incomplete).toContain('Inconclusive')
+    expect(incomplete).not.toMatch(/no match|would pass/i)
     expect(previewVerdict({ state: 'complete', matched: false, would_block: false })).toBe('No match · would pass')
   })
 })

@@ -119,42 +119,26 @@ In the visual editor, every nested group has a **Remove group** button. Removing
 its last parent child inserts a default condition so the parent stays editable;
 review that condition before saving. The root group stays in place.
 
-New filters default to **Enabled** and **Enforce**. Saving creates or updates the
-rule immediately; Core audits the change, publishes the revision, and Proxy
-validates and applies it. No captured-traffic test is required. Check desired and
-applied revisions to confirm acknowledgement. Requests sent directly to the
-private upstream bypass Hydra.
+New filters are enabled. For an Observe service, the default is **Alert** in
+**Shadow** mode: Guard records matches without blocking traffic. For an Inline
+service the default is **Drop packet** in **Enforce** mode. Saving publishes
+a revision. Check the applied revision to confirm Guard accepted it.
 
-Choose **Shadow** only when you want to count matches while allowing traffic.
-Click **Enforce** in the list to activate a Shadow rule directly. Enabled ON/OFF
-and bulk toggles also work without any prior test. Existing Shadow rules retain
-their selected mode until you change it.
+To check a saved rule, choose **Test**, select one of the service's 25 most
+recent streams, then choose **Run test**. For a draft, open a stream in Traffic
+and choose **Create filter from stream**, or select up to 50 streams from one
+service. A literal search fills in the pattern. Editing the draft updates the
+preview. Both checks use retained data in Core. They are audited and do not
+replay traffic, run Python checkers, change live hit counts or enable rules.
 
-**Test saved message** is an optional diagnostic. Select a captured session and
-message, then **Test only** to evaluate without changing the rule's mode. The
-optional **Test and enforce** shortcut activates on a match; it does not restrict
-direct activation or saving. No JSON or copied message IDs are required.
-
-The picker loads 25 sessions per page, retains at most 100 session choices, and
-shows at most 100 messages from the selected session. Use **Older sessions** or
-**Refresh traffic** to select other retained sessions. If no parsed messages are
-available, check the decoder profile and send a normal request through the proxy.
-
-From Traffic, select up to 50 streams from one service and choose **Create
-filter from streams**. The editor loads filterable scalar fields from that
-service's active built-in, framing, or installed WASM decoder. Byte fields such
-as `raw.bytes` accept hexadecimal input. Universal network, direction and
-stream-size fields remain available for every decoder. As the unsaved rule is
-edited, Core asks Proxy to replay each retained closed history through the
-same decoder and filter engine and shows whether it matches and would block.
-Only flow IDs, a candidate rule, and endpoint metadata cross gRPC; packet bytes
-stay in Proxy. Active streams wait until closure. Expired histories are marked
-unavailable, and truncated captures are explicitly partial; a no-match in a
-partial capture is not shown as a definite pass. Preview reads are audited.
+Open streams must close before testing. Expired history is unavailable.
+**Inconclusive** means the test could not rule out a match: for example, the
+capture lacks a field the rule needs, or the preview reached its read budget
+(256 messages per stream, 512 messages and 4 MiB total per request). These
+bounds apply to the diagnostic read, not the size of captured packets.
 
 The selected-stream filter dialog shows the rule configurator on the left and
 the same conversation component used on Traffic on the right. Click any selected
 stream to switch the viewer without losing the unsaved rule. Its decoded fields,
 client/server directions, captured-byte modes and live updates work as on Traffic.
 The selected streams remain clickable while filter outcomes are recalculated.
-On narrow screens the panes stack vertically.

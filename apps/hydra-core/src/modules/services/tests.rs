@@ -411,6 +411,21 @@ async fn preview_checks_retained_bytes_for_draft_and_saved_rules_without_applyin
         assert_eq!(rows[4]["state"], "not_retained");
         assert_eq!(rows[5]["state"], "active");
     }
+    // Payload bytes alone cannot answer a packet-size comparison: the
+    // original packet may include headers that aren't in the saved payload.
+    draft["expression"] = json!(Expression::Predicate {
+        field: "packet.size".into(),
+        op: Comparison::Gt,
+        value: FieldValue::Uint(100),
+    });
+    let response = post(json!({"filter":draft,"flow_ids":["yes"]}))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+        .unwrap_or_default();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["state"], "partial");
     assert_eq!(
         post(json!({"filter_id":"rule","flow_ids":["other"]}))
             .await

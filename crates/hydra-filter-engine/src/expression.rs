@@ -19,7 +19,7 @@ pub(crate) enum CompiledExpression {
     },
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Truth {
+pub(super) enum Truth {
     Yes,
     No,
     Unknown,
@@ -146,7 +146,7 @@ impl CompiledExpression {
     pub fn matches(&self, fields: &BTreeMap<String, FieldValue>) -> bool {
         self.evaluate(fields) == Truth::Yes
     }
-    fn evaluate(&self, fields: &BTreeMap<String, FieldValue>) -> Truth {
+    pub(super) fn evaluate(&self, fields: &BTreeMap<String, FieldValue>) -> Truth {
         match self {
             Self::Scoped { direction, child } => {
                 if !matches!(fields.get("direction"),Some(FieldValue::String(actual)) if actual==direction.as_str())

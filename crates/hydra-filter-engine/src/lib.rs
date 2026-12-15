@@ -395,7 +395,9 @@ impl CompiledSnapshot {
             if matches!(enforcement, Action::Block { .. }) && !context.safe_http {
                 continue;
             }
-            if compiled.expression.matches(context.fields) {
+            let outcome = compiled.expression.evaluate(context.fields);
+            result.indeterminate |= outcome == expression::Truth::Unknown;
+            if outcome == expression::Truth::Yes {
                 let action = if let Action::RateLimit {
                     key,
                     requests,

@@ -180,6 +180,9 @@ fn check(
             },
             false,
         );
+        if evaluation.indeterminate {
+            result.state = "partial";
+        }
         if let Some(hit) = evaluation.hits.first() {
             result.matched = true;
             result.matched_messages += 1;

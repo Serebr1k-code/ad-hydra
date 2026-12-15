@@ -32,5 +32,5 @@ export function previewVerdict(
   if (result.state === 'active') return 'Stream still open. Test again after it closes.'
   if (result.would_block) return 'Would block' + partial
   if (result.matched) return (mode === 'shadow' ? 'Matches · observe only' : 'Matches · non-blocking action') + partial
-  return result.state === 'partial' ? 'No match in partial capture' : 'No match · would pass'
+  return result.state === 'partial' ? 'Inconclusive · some data could not be checked' : 'No match · would pass'
 }
