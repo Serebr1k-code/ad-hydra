@@ -3,7 +3,9 @@
 set -euo pipefail
 umask 077
 
-[[ $# == 1 ]] || { echo 'Usage: publish-s3.sh VERIFIED_BUILD.tar.gz' >&2; exit 2; }
+[[ $# -eq 1 || $# -eq 2 ]] || { echo 'Usage: publish-s3.sh VERIFIED_BUILD.tar.gz [VERSION]' >&2; exit 2; }
+version=${2:-}
+[[ -z "$version" || "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must look like v0.2.0 (got '$version')" >&2; exit 2; }
 : "${AWS_ACCESS_KEY_ID:?Set the S3 access key through the environment}"
 : "${AWS_SECRET_ACCESS_KEY:?Set the S3 secret key through the environment}"
 : "${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION through the environment}"
@@ -48,20 +50,24 @@ import base64,hashlib,pathlib,sys
 print(base64.b64encode(hashlib.md5(pathlib.Path(sys.argv[1]).read_bytes(),usedforsecurity=False).digest()).decode())
 PY
 )
-  aws --endpoint-url "$HYDRA_S3_ENDPOINT" s3api put-object \
-    --bucket "$HYDRA_S3_BUCKET" --key "hydra-$name" --body "$binary" \
-    --content-type application/octet-stream --content-md5 "$md5" \
-    --cache-control 'no-cache, max-age=0, must-revalidate' \
-    --metadata "sha256=$sha,commit=$GITHUB_SHA,target=x86_64-unknown-linux-musl" \
-    > "$scratch/put-$name.json"
-  # Single-part Garage uploads return the payload MD5 as ETag. This works with
-  # a write-only release key: no bucket listing, HEAD or GET permission needed.
-  python3 - "$scratch/put-$name.json" "$md5" <<'PY'
+  # The unversioned keys keep the default S3 installer path working; a release
+  # additionally writes immutable keys under releases/<version>/ so an earlier
+  # release stays installable.
+  for key in "hydra-$name" "releases/$version/hydra-$name"; do
+    [[ -n "$version" || "$key" != releases/* ]] || continue
+    aws --endpoint-url "$HYDRA_S3_ENDPOINT" s3api put-object \
+      --bucket "$HYDRA_S3_BUCKET" --key "$key" --body "$binary" \
+      --content-type application/octet-stream --content-md5 "$md5" \
+      --cache-control 'no-cache, max-age=0, must-revalidate' \
+      --metadata "sha256=$sha,commit=$GITHUB_SHA,target=x86_64-unknown-linux-musl${version:+,version=$version}" \
+      > "$scratch/put-$name-${key//\//_}.json"
+    python3 - "$scratch/put-$name-${key//\//_}.json" "$md5" <<'PY'
 import base64,json,pathlib,sys
 result=json.loads(pathlib.Path(sys.argv[1]).read_text())
 expected=base64.b64decode(sys.argv[2]).hex()
 if result.get('ETag','').strip('"').lower()!=expected:
     raise SystemExit('Published object checksum response did not match the binary')
 PY
-  echo "Published s3://$HYDRA_S3_BUCKET/hydra-$name ($GITHUB_SHA, SHA-256 $sha)"
+    echo "Published s3://$HYDRA_S3_BUCKET/$key ($GITHUB_SHA, SHA-256 $sha)"
+  done
 done

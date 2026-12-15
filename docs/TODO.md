@@ -33,6 +33,7 @@ Status legend: `[ ]` open · `[~]` in progress · `[x]` done
 - [x] Read-only browser check of production: healthy; its findings fixed
 - [x] `docs/USAGE.md` (operator guide)
 - [x] Release `hydra-latest` published by CI with the kernel object and inline
+- [x] Versioned, immutable releases (`vX.Y.Z`) published on a manual dispatch; `--version` and `--mode farm` in the installer
   enforcement compiled in (CI green at `248efe8`)
 - [x] Production team1 on the final build (backup under
   `/root/hydra-rc-20261213/prod-backup-*`)

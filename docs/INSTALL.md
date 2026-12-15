@@ -74,7 +74,17 @@ The public release contains the static x86_64 Linux binaries and SHA256 checksum
 
 Installer status and error messages use ANSI colors when output is attached to a terminal with a usable `TERM`. Redirected output remains plain text. Set `NO_COLOR=1` to disable color.
 
-A public GitHub install needs the `hydra-latest` release and its Linux archive. HTTP 404 means that release or asset is unavailable. Check the repository's Actions page for the release build result. Authenticated workflow artifacts use `--source github-auth`.
+A public GitHub install downloads the newest versioned release. Pass `--version vX.Y.Z` to install a chosen release instead; the installer refuses when the server returns a different version. HTTP 404 means no release with the Linux archive is available. Check the repository's Actions page for the build result. Authenticated workflow artifacts use `--source github-auth`.
+
+## Run Core for Farm only
+
+Add `--mode farm` to install Core in Farm-only mode:
+
+```bash
+sudo bash install-hydra.sh --source github --version v0.2.0 --mode farm
+```
+
+Core then serves Farm, flags, flag submission and settings, and does not start traffic capture, filters, mirroring or a Guard connection. Guard is still installed and verified, but its unit is neither enabled nor started. To switch an existing installation between modes, edit `--mode` in `/etc/systemd/system/hydra-core.service` and restart `hydra-core`; the database and login are the same in both modes. Never run two Core processes on one database.
 
 If `sudo` prints `unable to resolve host`, check that the VM's hostname resolves locally. On Debian/Ubuntu, `/etc/hostname` and an appropriate hostname entry in `/etc/hosts` should agree. This warning is separate from a GitHub download error.
 

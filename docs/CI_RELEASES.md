@@ -2,17 +2,32 @@
 
 `.github/workflows/ci.yml` runs on main pushes affecting source/build/test/workflow paths, matching pull requests, and manual dispatch. The verification job builds Vue into Core, validates contracts, runs Rust/frontend/integration tests and produces static x86_64 Linux binaries. The existing Actions ZIP/tar artifact remains downloadable for 30 days.
 
-The final **Publish latest Linux binaries to S3** job depends on successful verification. Set the repository Actions variable `HYDRA_PUBLISH_S3` to `true` to enable publication on main pushes and manual main dispatches. It downloads the artifact from that exact run, checks the current main SHA, and skips superseded builds. Publication is serialized; an in-progress upload is not canceled by a newer run.
+The final **Publish versioned Linux binaries to S3** job runs only for a manual release dispatch (see below) when the repository Actions variable `HYDRA_PUBLISH_S3` is `true`. It downloads the artifact from that exact run and writes each binary under its unversioned key (`hydra-core`, `hydra-guard`) and under immutable versioned keys (`releases/<version>/hydra-core`, `releases/<version>/hydra-guard`). Publication is serialized; an in-progress upload is not canceled by a newer run.
 
-## Public GitHub releases and installer sources
+## Versioned GitHub releases
 
-After verification, **Publish public GitHub install archive** runs on main pushes and manual main dispatches. It checks that the build is still main's current commit, serializes publication, and replaces the moving `hydra-latest` release with `hydra-linux-x86_64-musl.tar.gz`. The archive contains both binaries, `SHA256SUMS` and `BUILD.txt` (commit and target). Actions artifacts retain the build-specific SHA in their names for 30 days; the public release is a moving latest build, not an immutable history of releases.
+Releases are immutable and made on purpose. A push to `main` only verifies the build and keeps the Actions artifact; it publishes nothing.
+
+To publish, dispatch **Rust verification** on `main` with a new version:
+
+```bash
+gh workflow run ci.yml --ref main -f version=v0.2.0
+```
+
+After verification, **Publish versioned GitHub release** runs `scripts/publish-release.sh`. It refuses, before any GitHub change, when the tag already exists, when the build is no longer main's current commit, or when `BUILD.txt` does not name the verified commit. Otherwise it creates the `vX.Y.Z` tag, then the release, then uploads:
+
+- `hydra-linux-x86_64-musl.tar.gz` — both binaries, `SHA256SUMS`, `BUILD.txt`
+- `hydra-core-linux-x86_64-musl`, `hydra-guard-linux-x86_64-musl`, `SHA256SUMS` — the same files on their own
+
+The release notes name the version, the commit, the changes since the previous `v*` tag, the archive SHA-256 and the install command. A dispatch without a version verifies the build and then fails the publish step with a clear message; nothing is published.
+
+The earlier moving `hydra-latest` release is no longer replaced and stays as it was. The installer still accepts it for repositories that have no versioned release yet.
 
 The installer accepts these sources:
 
 | Option | Download and authorization |
 | --- | --- |
-| `--source github` | Full archive from the public release; no token |
+| `--source github` | Archive from the newest release, or `--version vX.Y.Z`; no token |
 | `--source github-auth` | Verified Actions artifact ZIP; Actions-read token |
 | `--source s3` | Two binary objects with integrity metadata; stdin credentials; default source |
 | `--archive PATH` | Already downloaded Actions ZIP or release tar archive |
@@ -44,10 +59,10 @@ The first run populates the new caches; a later run is required to measure warm-
 | API endpoint | `https://s3.example.com` |
 | Region | `example-region` |
 | Bucket | `example-hydra-bucket` |
-| Core object | `hydra-core` |
-| Proxy object | `hydra-guard` |
+| Core object | `hydra-core`, and `releases/<version>/hydra-core` for a release |
+| Guard object | `hydra-guard`, and `releases/<version>/hydra-guard` for a release |
 
-Only these two fixed keys are written. Each successful build overwrites them; no commit prefixes, archives, manifests or timestamped objects are uploaded to S3. Other existing bucket contents are untouched. Both objects carry `commit`, `sha256` and `target` metadata and a revalidation cache policy.
+The two unversioned keys are overwritten by each publication and keep the default S3 installer path working. A versioned release additionally writes immutable keys under `releases/<version>/`; earlier releases stay in place. No other prefixes, archives, manifests or timestamped objects are uploaded. Both objects carry `commit`, `sha256` and `target` metadata and a revalidation cache policy.
 
 GitHub repository secrets:
 
@@ -72,9 +87,9 @@ export AWS_DEFAULT_REGION=example-region
 export HYDRA_S3_ENDPOINT=https://s3.example.com
 export HYDRA_S3_BUCKET=example-hydra-bucket
 export GITHUB_SHA=FULL_VERIFIED_COMMIT_SHA
-scripts/publish-s3.sh /path/to/hydra-linux-x86_64-musl.tar.gz
+scripts/publish-s3.sh /path/to/hydra-linux-x86_64-musl.tar.gz v0.2.0
 ```
 
-For routine publication, push to main or manually dispatch **Rust verification** on main. Tests must pass before the upload job starts.
+For routine publication, dispatch **Rust verification** on `main` with the version to publish. Tests must pass before either publish job starts.
 
 > **Retired history (2026-12-12).** The proxy data plane was deleted product-wide (see `DECISIONS.md` 061); this document is a historical delivery record (pre proxy removal) and is not a current guide and is kept only as history.
