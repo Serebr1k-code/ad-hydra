@@ -89,6 +89,134 @@ pub fn seed_startup_flag_pattern(
     traffic.with_highlight_pattern(flag_pattern)
 }
 
+/// Open the modules of `--mode farm`, in the order their migrations need:
+/// Flags first (it applies 0018), then Farm with the same runner as full mode,
+/// then Settings. Traffic, filters, mirroring and Guard are deliberately absent.
+pub async fn open_farm(
+    auth: crate::modules::auth::AuthState,
+    settings: &crate::infrastructure::operations::Settings,
+    operations: Option<std::path::PathBuf>,
+    database_dir: &std::path::Path,
+) -> anyhow::Result<(
+    crate::modules::farm::Farm,
+    crate::modules::flags::Flags,
+    crate::modules::settings::Settings,
+)> {
+    let flags = crate::modules::flags::Flags::open(auth.clone(), settings.flags()).await?;
+    let farm = crate::modules::farm::Farm::open(
+        auth.clone(),
+        database_dir.join("exploits"),
+        crate::infrastructure::operations::runner(
+            settings.host_runtime.clone(),
+            flags.clone(),
+            auth.db.clone(),
+        ),
+    )
+    .await?;
+    let view = crate::modules::settings::SettingsView::from_settings(settings);
+    let state =
+        crate::modules::settings::Settings::new(auth, view, operations)?.with_flags(flags.clone());
+    Ok((farm, flags, state))
+}
+
+/// `serve --mode farm`: the Farm console without traffic, filters, mirroring or
+/// a Guard connection. Only the flag submitter and Farm's scheduler run beside
+/// the server, and they are joined on shutdown in the same order as full mode.
+async fn serve_farm(
+    database: std::path::PathBuf,
+    key: std::path::PathBuf,
+    operations: Option<std::path::PathBuf>,
+    listen: SocketAddr,
+    origin: String,
+    tls_cert: Option<std::path::PathBuf>,
+    tls_key: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    let db = Database::open(&database).await?;
+    let crypto = Crypto::load(&key)?;
+    let auth = AuthState::new(db, crypto, origin);
+    let settings = crate::infrastructure::operations::Settings::load(operations.as_deref())?;
+    hydra_compression::set_level(settings.traffic_history_compression_level)?;
+    let database_dir = database
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let (farm, flags, settings_state) =
+        open_farm(auth, &settings, operations, &database_dir).await?;
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let shutdown = CancellationToken::new();
+    let submitter_flags = flags.clone();
+    let submitter_shutdown = shutdown.child_token();
+    let submitter_task =
+        tokio::spawn(async move { submitter_flags.run_submitter(submitter_shutdown).await });
+    let farm_task = tokio::spawn(farm.clone().background(shutdown.child_token()));
+    let signal = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        signal.cancel();
+    });
+    let term = shutdown.clone();
+    tokio::spawn(async move {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+            term.cancel();
+        }
+    });
+    tracing::info!(%listen, "core farm-only API ready");
+    let handle = axum_server::Handle::new();
+    let stopping = shutdown.clone();
+    let server_handle = handle.clone();
+    tokio::spawn(async move {
+        stopping.cancelled().await;
+        server_handle.graceful_shutdown(Some(std::time::Duration::from_secs(3)));
+    });
+    let router = api::farm_router(api::FarmModules {
+        auth: farm.auth.clone(),
+        flags,
+        farm,
+        settings: settings_state,
+    });
+    let listener = listener.into_std()?;
+    let result = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+        let mut server =
+            axum_server::from_tcp_rustls(listener, config).map(api::acceptor::Limited::new);
+        server
+            .http_builder()
+            .http1()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .max_headers(64)
+            .max_buf_size(32768)
+            .header_read_timeout(std::time::Duration::from_secs(5));
+        server.http_builder().http2().max_concurrent_streams(16);
+        server
+            .handle(handle)
+            .serve(router.into_make_service())
+            .await
+    } else {
+        let mut server = axum_server::from_tcp(listener).map(api::acceptor::Limited::new);
+        server
+            .http_builder()
+            .http1()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .max_headers(64)
+            .max_buf_size(32768)
+            .header_read_timeout(std::time::Duration::from_secs(5));
+        server.http_builder().http2().max_concurrent_streams(16);
+        server
+            .handle(handle)
+            .serve(router.into_make_service())
+            .await
+    };
+    shutdown.cancel();
+    submitter_task.await??;
+    farm_task.await?;
+    result?;
+    Ok(())
+}
+
 pub async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
@@ -115,20 +243,36 @@ pub async fn run() -> anyhow::Result<()> {
             origin,
             tls_cert,
             tls_key,
-            mode: _,
+            mode,
         } => {
             ensure!(
                 listen.ip().is_loopback(),
                 "management API with trusted documentation must bind to loopback; use an HTTPS reverse proxy"
             );
-            let snapshot = match snapshot {
-                Some(path) => Some(load_snapshot(&path).await?),
-                None => None,
-            };
             ensure!(
                 origin.starts_with("https://") && !origin.ends_with('/'),
                 "origin must be an HTTPS origin without trailing slash"
             );
+            if mode == Mode::Farm {
+                ensure!(
+                    snapshot.is_none(),
+                    "a service snapshot needs the traffic stack; it is not used in farm mode"
+                );
+                return serve_farm(
+                    args.database,
+                    args.key,
+                    operations,
+                    listen,
+                    origin,
+                    tls_cert,
+                    tls_key,
+                )
+                .await;
+            }
+            let snapshot = match snapshot {
+                Some(path) => Some(load_snapshot(&path).await?),
+                None => None,
+            };
             let db = Database::open(&args.database).await?;
             let crypto = Crypto::load(&args.key)?;
             let auth = AuthState::new(db, crypto, origin);

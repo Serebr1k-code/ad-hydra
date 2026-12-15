@@ -180,6 +180,14 @@ impl Settings {
         self.traffic = Some(traffic);
         self
     }
+    /// Test accessor: the storage counter the Settings view reports.
+    #[cfg(test)]
+    pub(crate) async fn storage_used_bytes_for_test(&self) -> u64 {
+        self.current_view()
+            .await
+            .unwrap()
+            .traffic_storage_used_bytes
+    }
     async fn current_view(&self) -> Result<SettingsView, StatusCode> {
         let file = self.file.lock().await.clone();
         let mut view = self.view.clone();
