@@ -11,6 +11,7 @@ import DataTable from '@/components/DataTable.vue'
 import ServiceForm from './ServiceForm.vue'
 import QuickAddForm from './QuickAddForm.vue'
 import { serviceStatusLabel } from './quickAdd'
+import { planFollowUp, timeoutWaitingMessage } from './applyFollowUp'
 import { serviceErrorText, serviceRequest } from './serviceApi'
 import { backendLabel, unavailableLabel } from './backend'
 import { applyStatusLabel, decoderShortLabel } from '@/shared/labels'
@@ -74,30 +75,44 @@ const colors = computed(() => resolveServiceColors(data.value?.items ?? []))
 const formRevision = ref(0)
 const formGeneration = ref(0)
 const columns = [{key:'name',label:'Name'},{ key: 'color', label: 'Color' }, { key: 'transport', label: 'Transport' }, { key: 'scope', label: 'Guard scope' }, { key: 'protocol_id', label: 'Decoder' }, { key: 'actions', label: '', aria: 'Row actions' }]
+let listRequest = 0
 async function load(generation = retryGeneration, silent = false) {
+  if (disposed || generation !== retryGeneration) return
+  const request = ++listRequest
+  clearTimeout(pendingRefreshTimer)
+  pendingRefreshTimer = undefined
   if (!silent) busy.value = true
   error.value = ''
   try {
     const services = await listServices<Service>(api)
-    if (disposed || generation !== retryGeneration) return
+    if (disposed || generation !== retryGeneration || request !== listRequest) return
+    if (services.revision !== data.value?.revision) followUntil = undefined
     data.value = services
-    schedulePendingRefresh(generation)
-  } catch (cause) { if (!disposed && generation === retryGeneration) error.value = errorMessage(cause) }
-  finally { if (!disposed && generation === retryGeneration && !silent) busy.value = false }
+    schedulePendingRefresh(generation, services)
+  } catch (cause) {
+    if (disposed || generation !== retryGeneration || request !== listRequest) return
+    timeoutWaiting.value = false
+    error.value = errorMessage(cause)
+  } finally { if (!disposed && generation === retryGeneration && request === listRequest && !silent) busy.value = false }
 }
 
-// While the Guard has not applied the pending changes yet, refresh the list
-// quietly. Readiness is claimed only from the applied state of a real load,
-// never from the passage of time.
-const pendingRefreshTimer = ref<ReturnType<typeof setTimeout>>()
-function schedulePendingRefresh(generation: number) {
-  if (disposed || generation !== retryGeneration || pendingRefreshTimer.value) return
-  if (data.value?.apply_status !== 'pending') return
-  pendingRefreshTimer.value = setTimeout(async () => {
-    pendingRefreshTimer.value = undefined
-    if (disposed) return
-    await load(generation, true)
-  }, 2000)
+// Core can still acknowledge a change after the initial Guard call times out.
+// Follow that revision with reads only. Manual retry owns its own timer.
+let pendingRefreshTimer: ReturnType<typeof setTimeout> | undefined
+let followUntil: number | undefined
+let following = false
+const timeoutWaiting = ref(false)
+const timeoutWaitingText = timeoutWaitingMessage()
+function schedulePendingRefresh(generation: number, services: Services) {
+  const plan = planFollowUp(services, followUntil, Date.now())
+  if (following && plan.action === 'stop') void loadGuardStatus()
+  following = plan.action === 'continue'
+  followUntil = plan.followUntil
+  const manualRetry = Object.values(retrying.value).some(Boolean)
+  timeoutWaiting.value = followUntil !== undefined && !manualRetry
+  if (plan.action === 'continue' && !manualRetry) {
+    pendingRefreshTimer = setTimeout(() => load(generation, true), plan.waitMs)
+  }
 }
 function stopRetry(id: string) {
   const timer = retryTimers.get(id)
@@ -132,6 +147,9 @@ async function retryService(service: Service) {
   if (!data.value || busy.value || Object.values(retrying.value).some(Boolean)) return
   const revision = data.value.revision
   const generation = ++retryGeneration
+  clearTimeout(pendingRefreshTimer)
+  followUntil = undefined
+  timeoutWaiting.value = false
   retrying.value = { ...retrying.value, [service.id]: true }
   error.value = ''; notice.value = ''
   try {
@@ -168,6 +186,9 @@ function addFilter(id: string) {
   void router.push({ path: '/filters', query: { service: id, create: '1' } })
 }
 function serviceStatus(row: Service) {
+  if (timeoutWaiting.value && row.enabled && row.applied_enabled === null) {
+    return { text: 'Checking startup…', tone: 'starting' as const }
+  }
   return serviceStatusLabel(row, data.value?.apply_error)
 }
 // Desktop quick add: the compact dialog builds the whole service input; only
@@ -180,7 +201,7 @@ const createdStatus = computed(() => {
   if (!quickCreated.value) return base
   const service = data.value?.items.find(item => item.id === quickCreated.value!.id)
   if (!service) return base
-  return serviceStatusLabel(service, data.value?.apply_error)
+  return serviceStatus(service)
 })
 const statusToneClass: Record<string, string> = {
   ready: 'text-green-400',
@@ -246,7 +267,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   retryGeneration++
-  if (pendingRefreshTimer.value) clearTimeout(pendingRefreshTimer.value)
+  clearTimeout(pendingRefreshTimer)
   for (const timer of retryTimers.values()) clearTimeout(timer)
   retryTimers.clear()
 })
@@ -264,11 +285,12 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="applyBanner" role="alert" class="text-sm text-destructive" data-apply-error-banner>{{ applyBanner }}<details v-if="applyErrorDetails" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>{{ applyErrorDetails }}</code></details></div>
     <p v-else-if="errorLine.sentence" role="alert" class="text-sm text-destructive">{{ errorLine.sentence }}<details v-if="errorLine.reference" class="mt-1 text-xs text-muted-foreground"><summary class="cursor-pointer">Details</summary><code>Reference: {{ errorLine.reference }}</code></details></p>
-    <p v-if="data?.apply_error" class="space-y-1 text-sm text-muted-foreground">
+    <p v-if="data?.apply_error && !timeoutWaiting" class="space-y-1 text-sm text-muted-foreground">
       <span class="block">If the Guard rejected the snapshot, resolve the reported failure, then retry.</span>
       <span class="block">Pending service and filter changes are applied together.</span>
     </p>
     <p v-if="notice" role="status" class="text-sm text-muted-foreground">{{ notice }}</p>
+    <p v-if="timeoutWaiting" role="status" class="text-sm text-muted-foreground" data-apply-timeout-waiting>{{ timeoutWaitingText }}</p>
     <p v-if="guardStatusText" class="text-sm text-muted-foreground" data-services-guard-status>{{ guardStatusText }}</p>
     <p v-if="guardCountersLine" class="text-sm text-muted-foreground" data-services-guard-counters>{{ guardCountersLine }}</p>
     <p v-if="relayLines.length" class="text-sm text-muted-foreground" data-services-guard-relay>
@@ -304,6 +326,7 @@ onBeforeUnmount(() => {
             <div class="space-y-1 rounded-md border p-3">
               <p class="text-sm font-medium">{{ quickCreated.summary }}</p>
               <p role="status" class="text-sm" :class="statusToneClass[createdStatus.tone]" data-quick-created-status>{{ createdStatus.tone==='error' ? applyBanner : error || createdStatus.text }}</p>
+              <p v-if="timeoutWaiting" class="text-sm text-muted-foreground">{{ timeoutWaitingText }}</p>
             </div>
             <div class="flex flex-wrap gap-2">
               <Button variant="outline" :disabled="!quickCreated.id" data-quick-view-traffic @click="viewTraffic(quickCreated.id)">View traffic</Button>
