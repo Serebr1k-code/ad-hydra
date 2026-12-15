@@ -11,6 +11,12 @@
 use serde::Serialize;
 use utoipa::ToSchema;
 
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct CaptureNetworkView {
+    pub interface: String,
+    pub address: String,
+}
+
 /// Honest Guard status for the operator.
 #[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct GuardView {
@@ -28,6 +34,7 @@ pub struct GuardView {
     /// Only modes this Guard build actually advertises. `strict_response` is never present until its
     /// acceptance gates pass.
     pub supported_inspection_modes: Vec<String>,
+    pub capture_networks: Vec<CaptureNetworkView>,
     /// Bounded cumulative per-rule counters as last reported by Guard. `rule_hits`
     /// counts applied-rule evaluation hits (an enforcement action or recorded
     /// evaluation, per the Guard's own counting); `rule_unknown` counts checker
@@ -90,6 +97,7 @@ impl GuardView {
             // whole struct, whose own last_error field is only the Guard's persistent one.
             self.last_error = error;
         } else {
+            self.capture_networks.clear();
             self.last_error = error;
         }
     }
@@ -117,6 +125,15 @@ impl GuardView {
             rule_hits: status.rule_hits.into_iter().collect(),
             rule_unknown: status.rule_unknown.into_iter().collect(),
             inline_counters: status.inline_counters.map(InlineCountersView::from_status),
+            capture_networks: status
+                .capture_networks
+                .into_iter()
+                .take(128)
+                .map(|pair| CaptureNetworkView {
+                    interface: pair.interface,
+                    address: pair.address,
+                })
+                .collect(),
             supported_inspection_modes: status
                 .supported_inspection_modes
                 .iter()

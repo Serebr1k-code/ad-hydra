@@ -12,6 +12,7 @@
 pub mod control;
 pub mod diagnostics;
 pub mod mirror;
+mod networks;
 pub mod snapshot;
 pub mod telemetry;
 

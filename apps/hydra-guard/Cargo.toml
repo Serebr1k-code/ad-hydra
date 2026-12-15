@@ -23,7 +23,7 @@ hydra-domain.workspace = true
 hydra-ebpf-common.workspace = true
 hydra-filter-engine.workspace = true
 hydra-wire.workspace = true
-nix = { workspace = true, features = ["user", "time", "socket", "poll"] }
+nix = { workspace = true, features = ["user", "time", "socket", "poll", "net"] }
 prost.workspace = true
 prost-types.workspace = true
 # Relay fake-flag substitution shares the workspace's bounded `regex` crate;

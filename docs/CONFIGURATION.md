@@ -4,7 +4,16 @@ Every service is observed in place by the **Guard** data plane. There is no prox
 
 ## 1. Create a guard service
 
-Give the service a name, choose TCP or UDP transport, then fill the Guard scope:
+In **Services → Add service**, pick the interface and local IPv4 address,
+enter the port and select the traffic type. A single available network is
+selected automatically. If discovery is unavailable, enter the exact pair
+manually. HTTP uses TCP; for raw bytes or UTF-8 text choose TCP or UDP.
+
+Hydra names and enables the service, saves history and starts in Observe
+mode with **Allow** if inspection is unavailable. Wait for **Ready**, then
+choose **View traffic** or **Add filter**. Both open with the service selected.
+
+Use **Edit** to change the generated name or configure the full Guard scope:
 
 - **Observation interfaces** — up to 8 existing Linux interfaces; wildcards are refused.
 - **Local service addresses** — concrete unicast addresses the service listens on; `0.0.0.0` and multicast are refused.

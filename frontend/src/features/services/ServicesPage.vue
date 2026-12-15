@@ -8,6 +8,9 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import DataTable from '@/components/DataTable.vue'
 import ServiceForm from './ServiceForm.vue'
+import QuickAddForm from './QuickAddForm.vue'
+import { serviceStatusLabel } from './quickAdd'
+import { serviceErrorText, serviceRequest } from './serviceApi'
 import { backendLabel, unavailableLabel } from './backend'
 import { applyStatusLabel, decoderShortLabel } from '@/shared/labels'
 import type { FramingProfileInput } from './decoders'
@@ -71,15 +74,42 @@ const colors = computed(() => resolveServiceColors(data.value?.items ?? []))
 const formRevision = ref(0)
 const formGeneration = ref(0)
 const columns = [{key:'name',label:'Name'},{ key: 'color', label: 'Color' }, { key: 'transport', label: 'Transport' }, { key: 'scope', label: 'Guard scope' }, { key: 'protocol_id', label: 'Decoder' }, { key: 'actions', label: '', aria: 'Row actions' }]
-async function load(generation = retryGeneration) {
-  busy.value = true
+async function load(generation = retryGeneration, silent = false) {
+  if (!silent) busy.value = true
   error.value = ''
   try {
-    const listeners=await api<Services>('/services')
+    // Follow the paginated list so every service is shown regardless of count.
+    const first = await api<Services>('/services?limit=100')
+    const items = [...first.items]
+    const cursor = first.next_cursor
+    // At most 128 services, so two pages suffice.
+    if (cursor) {
+      const next = await api<Services>(`/services?limit=100&after=${encodeURIComponent(cursor)}`)
+      items.push(...next.items)
+    }
     if (disposed || generation !== retryGeneration) return
-    data.value=listeners
+    data.value = { ...first, items }
+    schedulePendingRefresh(generation)
   } catch (cause) { if (!disposed && generation === retryGeneration) error.value = errorMessage(cause) }
-  finally { if (!disposed && generation === retryGeneration) busy.value = false }
+  finally { if (!disposed && generation === retryGeneration && !silent) busy.value = false }
+}
+
+// While the Guard has not applied the pending changes yet, refresh the list
+// quietly. Readiness is claimed only from the applied state of a real load,
+// never from the passage of time.
+const pendingRefreshTimer = ref<ReturnType<typeof setTimeout>>()
+function schedulePendingRefresh(generation: number) {
+  if (disposed || generation !== retryGeneration || pendingRefreshTimer.value) return
+  const pending = !!data.value && (
+    data.value.apply_status === 'pending' ||
+    data.value.items.some(item => item.enabled && item.applied_enabled === null)
+  )
+  if (!pending) return
+  pendingRefreshTimer.value = setTimeout(async () => {
+    pendingRefreshTimer.value = undefined
+    if (disposed) return
+    await load(generation, true)
+  }, 2000)
 }
 function stopRetry(id: string) {
   const timer = retryTimers.get(id)
@@ -135,9 +165,56 @@ async function retryService(service: Service) {
 function edit(service?: Service) {
   if (!data.value) return
   editing.value = service
-  formRevision.value = data.value.revision
-  formGeneration.value++
+  quickCreated.value = undefined
+  quickError.value = ''
+  if (service) {
+    formRevision.value = data.value.revision
+    formGeneration.value++
+  }
   formOpen.value = true
+}
+function viewTraffic(id: string) {
+  void router.push({ path: '/traffic', query: { service: id } })
+}
+function addFilter(id: string) {
+  void router.push({ path: '/filters', query: { service: id, create: '1' } })
+}
+function serviceStatus(row: Service) {
+  return serviceStatusLabel(row, data.value?.apply_error)
+}
+// Desktop quick add: the compact dialog builds the whole service input; only
+// the list revision is attached here before POSTing.
+const quickBusy = ref(false)
+const quickError = ref('')
+const quickCreated = ref<{ id: string; summary: string }>()
+const createdStatus = computed(() => {
+  const base = { text: 'Starting…', tone: 'starting' as const }
+  if (!quickCreated.value) return base
+  const service = data.value?.items.find(item => item.id === quickCreated.value!.id)
+  if (!service) return base
+  return serviceStatusLabel(service, data.value?.apply_error)
+})
+const statusToneClass: Record<string, string> = {
+  ready: 'text-green-400',
+  starting: 'text-amber-400',
+  off: 'text-muted-foreground',
+  error: 'text-destructive',
+}
+async function quickSubmit(input: Omit<ServiceInput, 'expected_revision'> & { name: string }) {
+  if (!data.value || quickBusy.value) return
+  quickBusy.value = true
+  quickError.value = ''
+  try {
+    const created = await serviceRequest<{ id?: string }>('/services', 'POST', { ...input, expected_revision: data.value.revision })
+    quickCreated.value = {
+      id: typeof created.id === 'string' ? created.id : '',
+      summary: input.name,
+    }
+    await load()
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 409) await load()
+    quickError.value = serviceErrorText(cause)
+  } finally { quickBusy.value = false }
 }
 async function saved() {
   formOpen.value = false
@@ -163,24 +240,35 @@ const applyBanner=computed(()=>data.value?.apply_error?applyErrorBanner(data.val
 const applyErrorDetails=computed(()=>data.value?.apply_error?applyErrorCode(data.value.apply_error):undefined)
 const errorLine=computed(()=>splitErrorReference(error.value))
 const route = useRoute(), router = useRouter()
-// The traffic view links here when a TLS stream needs a certificate.
+// The traffic view links here when a TLS stream needs a certificate; the
+// console links here with ?create=1 to open the compact Add service dialog.
 onMounted(async () => {
-  await load()
-  void loadGuardStatus()
+  await Promise.all([load(), loadGuardStatus()])
+  const wantsCreate = route.query.create === '1'
+  if (wantsCreate && !disposed) {
+    void router.replace({ path: '/services' })
+    edit()
+  }
   const target = typeof route.query.tls === 'string' ? route.query.tls : ''
   if (!target || disposed) return
   void router.replace({ path: '/services' })
   const service = data.value?.items.find(item => item.id === target)
   if (service) edit(service)
 })
-onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of retryTimers.values()) clearTimeout(timer); retryTimers.clear() })
+onBeforeUnmount(() => {
+  disposed = true
+  retryGeneration++
+  if (pendingRefreshTimer.value) clearTimeout(pendingRefreshTimer.value)
+  for (const timer of retryTimers.values()) clearTimeout(timer)
+  retryTimers.clear()
+})
 </script>
 
 <template>
   <section class="space-y-4">
     <ServiceColorDialog :service="coloring" :color="coloring ? colors[coloring.id] ?? '#4dabf7' : '#4dabf7'" @close="coloring=undefined" @saved="load" />
     <h1 class="text-2xl font-semibold">Services</h1>
-    <p class="text-sm text-muted-foreground">This is where you tell Hydra which traffic to watch. Add one entry per service with its ports and a decoder; capture happens in place unless you choose relay below the traffic handling. Turn a service off here to stop watching it.</p>
+    <p class="text-sm text-muted-foreground">Add a service once to see it in Traffic and Filters. Wait for Ready before sending a test request.</p>
     <div class="flex flex-wrap items-center gap-3">
       <p v-if="data" class="text-sm text-muted-foreground">Configuration saved as change {{ data.revision }} · {{ applyStatusLabel(data.apply_status) }}<template v-if="data.applied_revision"> · Guard is running change {{ data.applied_revision }}</template></p>
       <Button :disabled="busy || !data" @click="edit()">Add service</Button>
@@ -202,21 +290,47 @@ onBeforeUnmount(() => { disposed = true; retryGeneration++; for (const timer of 
     <p v-if="busy" role="status">Loading services…</p>
     <p v-else-if="data && !data.items.length" class="text-muted-foreground">No services yet. Use “Add service” to start watching traffic on one.</p>
     <DataTable v-if="data?.items.length" :columns="columns" :rows="data.items">
-      <template #cell-name="{row}"><span class="font-medium">{{row.name||row.id}}</span><span class="mt-1 block text-xs" :class="row.applied_enabled===null?'text-amber-400':row.enabled?'text-green-400':'text-muted-foreground'">{{row.applied_enabled===null?'Pending application':row.enabled?'Enabled':'Disabled'}}</span></template>
+      <template #cell-name="{row}"><span class="font-medium">{{row.name||row.id}}</span><span class="mt-1 block text-xs" :class="statusToneClass[serviceStatus(row).tone]" :data-service-status="row.id">{{serviceStatus(row).text}}</span></template>
       <template #cell-color="{row}"><Button variant="ghost" size="sm" class="size-8 p-2" :aria-label="'Set color for ' + (row.name||row.id)" @click="coloring=row"><span class="size-4 shrink-0 rounded-sm border border-white/10" :style="{backgroundColor:colors[row.id]}" aria-hidden="true"></span></Button></template>
       <template #cell-transport="{row}"><span class="uppercase">{{row.transport}}</span></template>
       <template #cell-scope="{row}"><span class="whitespace-nowrap font-mono text-xs">{{scopeLabel(row)}}</span><span class="block text-xs text-muted-foreground">{{backendLabel(row)}}</span><span v-if="unavailableLabel(row)" class="block text-xs text-muted-foreground">{{unavailableLabel(row)}}</span></template>
       <template #cell-protocol_id="{row}">{{decoderShortLabel(row.protocol_id)}}</template>
-      <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2"><Button v-if="data?.apply_error && row.enabled && row.applied_enabled === null" variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Retry snapshot for ${row.name || row.id}`" @click="retryService(row)">{{ retrying[row.id] ? 'Retrying…' : 'Retry snapshot' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="edit(row)">Edit</Button><Button variant="destructive" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="remove(row)">Delete</Button></div></template>
+      <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2"><Button v-if="data?.apply_error && row.enabled && row.applied_enabled === null" variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Retry snapshot for ${row.name || row.id}`" @click="retryService(row)">{{ retrying[row.id] ? 'Retrying…' : 'Retry snapshot' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`View traffic for ${row.name || row.id}`" @click="viewTraffic(row.id)">View traffic</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Add filter for ${row.name || row.id}`" @click="addFilter(row.id)">Add filter</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="edit(row)">Edit</Button><Button variant="destructive" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="remove(row)">Delete</Button></div></template>
 
     </DataTable>
-    <Dialog :open="formOpen" @update:open="value => { if (!formBusy) formOpen = value }">
-      <DialogContent class="max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{{ editing ? 'Edit service' : 'Create service' }}</DialogTitle>
-          <DialogDescription>Pick the traffic to watch, how to decode it, and how to handle it.</DialogDescription>
-        </DialogHeader>
-        <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :guard-status="guardStatus" @busy="value => formBusy = value" @saved="saved" />
+    <Dialog :open="formOpen" @update:open="value => { if (!formBusy && !quickBusy) formOpen = value }">
+      <DialogContent class="max-h-[90vh] overflow-y-auto" :class="!editing && !quickCreated ? 'max-w-3xl' : ''">
+        <template v-if="editing">
+          <DialogHeader>
+            <DialogTitle>Edit service</DialogTitle>
+            <DialogDescription>Pick the traffic to watch, how to decode it, and how to handle it.</DialogDescription>
+          </DialogHeader>
+          <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :guard-status="guardStatus" @busy="value => formBusy = value" @saved="saved" />
+        </template>
+        <template v-else-if="quickCreated">
+          <DialogHeader>
+            <DialogTitle data-quick-created-title>Service added</DialogTitle>
+            <DialogDescription>{{ createdStatus.tone==='ready' ? 'New requests will appear in Traffic.' : 'Capture starts when the service is ready.' }}</DialogDescription>
+          </DialogHeader>
+          <div class="space-y-4" data-quick-created>
+            <div class="space-y-1 rounded-md border p-3">
+              <p class="text-sm font-medium">{{ quickCreated.summary }}</p>
+              <p role="status" class="text-sm" :class="statusToneClass[createdStatus.tone]" data-quick-created-status>{{ createdStatus.tone==='error' ? applyBanner : error || createdStatus.text }}</p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <Button variant="outline" :disabled="!quickCreated.id" data-quick-view-traffic @click="viewTraffic(quickCreated.id)">View traffic</Button>
+              <Button variant="outline" :disabled="!quickCreated.id" data-quick-add-filter @click="addFilter(quickCreated.id)">Add filter</Button>
+              <Button @click="formOpen = false">Done</Button>
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <DialogHeader>
+            <DialogTitle>Add service</DialogTitle>
+            <DialogDescription>Watch incoming traffic and keep a history. Nothing will be blocked.</DialogDescription>
+          </DialogHeader>
+          <QuickAddForm :networks="guardStatus?.connected ? guardStatus.capture_networks : undefined" :busy="quickBusy" :error="quickError" @submit="quickSubmit" @cancel="formOpen = false" />
+        </template>
       </DialogContent>
     </Dialog>
   </section>

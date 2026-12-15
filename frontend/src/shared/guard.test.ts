@@ -107,6 +107,46 @@ describe('relayListenerLines', () => {
   })
 })
 
+describe('parseGuardCapability capture networks', () => {
+  it('narrows the interface/address pairs Guard discovered', () => {
+    const status = parseGuardCapability({
+      installed: true,
+      connected: true,
+      capture_networks: [
+        { interface: 'hlab_s', address: '192.0.2.1' },
+        { interface: 'eth1', address: '2001:db8::10' },
+      ],
+    })
+    expect(status?.capture_networks).toEqual([
+      { interface: 'hlab_s', address: '192.0.2.1' },
+      { interface: 'eth1', address: '2001:db8::10' },
+    ])
+  })
+
+  it('drops malformed rows and deduplicates, never inventing a pair', () => {
+    const status = parseGuardCapability({
+      installed: true,
+      connected: true,
+      capture_networks: [
+        { interface: '', address: '192.0.2.1' },
+        { interface: 'eth0' },
+        'nope',
+        { interface: 'eth0', address: '192.0.2.1' },
+        { interface: 'eth0', address: '192.0.2.1' },
+      ],
+    })
+    expect(status?.capture_networks).toEqual([{ interface: 'eth0', address: '192.0.2.1' }])
+  })
+
+  it('leaves capture_networks undefined when Core does not report an inventory', () => {
+    expect(parseGuardCapability({ installed: true, connected: true })?.capture_networks).toBeUndefined()
+    expect(
+      parseGuardCapability({ installed: true, connected: true, capture_networks: 'nope' })
+        ?.capture_networks,
+    ).toBeUndefined()
+  })
+})
+
 describe('parseGuardCapability inline counters', () => {
   it('distinguishes measured eBPF drops from unavailable or missing counters', () => {
     const drops = (capture: unknown) =>

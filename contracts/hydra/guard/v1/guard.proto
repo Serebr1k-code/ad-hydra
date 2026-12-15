@@ -195,6 +195,13 @@ message GuardStatus {
   // listener state per relay service. Absent/empty when no relay service is
   // configured.
   repeated RelayListenerStatus relay = 22;
+  // Up to 128 active IPv4 interface/address pairs for explicit capture setup.
+  repeated CaptureNetwork capture_networks = 23;
+}
+
+message CaptureNetwork {
+  string interface = 1;
+  string address = 2;
 }
 
 // Cumulative INLINE packet-decision counters since process start. Each accept

@@ -160,6 +160,9 @@ impl GuardControl for Rpc {
             last_error = "Python program inventory unavailable".into();
         }
         Ok(Response::new(GuardStatus {
+            capture_networks: tokio::task::spawn_blocking(super::networks::discover)
+                .await
+                .unwrap_or_default(),
             python_inventory_unavailable: inventory.is_err(),
             python_programs: inventory.ok().flatten().unwrap_or_default(),
             python_enabled: checker.is_some(),
@@ -1126,4 +1129,19 @@ mod tests {
         assert!(capture_degraded(false, 1, Some(&reading)));
         assert!(capture_degraded(true, 0, None));
     }
+}
+#[cfg(test)]
+#[test]
+fn address_picker_rejects_unsuitable_addresses_and_duplicate_aliases() {
+    let pairs = super::networks::choices([
+        ("lo", [127, 0, 0, 1]),
+        ("a", [169, 254, 1, 2]),
+        ("b", [0; 4]),
+        ("bad name", [192, 0, 2, 1]),
+        ("eth0", [192, 0, 2, 1]),
+        ("eth0", [192, 0, 2, 1]),
+    ]);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].interface, "eth0");
+    assert_eq!(pairs[0].address, "192.0.2.1");
 }

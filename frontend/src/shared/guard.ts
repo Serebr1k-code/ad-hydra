@@ -34,6 +34,18 @@ export interface GuardCapability {
   kernel_literal_drops?: number
   /** Measured relay listener state per service, when Guard reported it. */
   relay?: RelayListener[]
+  /**
+   * Interface/address pairs Guard discovered on its host, when connected.
+   * Absent from older Core builds and from disconnected Guards; the UI then
+   * falls back to an exact manual pair and never invents a wildcard scope.
+   */
+  capture_networks?: CaptureNetwork[]
+}
+
+/** One discovered interface/address pair exactly as Guard reported it. */
+export interface CaptureNetwork {
+  interface: string
+  address: string
 }
 
 /** One relay listener exactly as the generated contract types it. */
@@ -94,6 +106,29 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+/**
+ * Narrow the discovered interface/address pairs. Rows without both a concrete
+ * interface name and an address are dropped, and duplicates collapse: an
+ * absent inventory stays `undefined` so callers fall back to an exact manual
+ * pair instead of guessing a scope.
+ */
+function captureNetworks(value: unknown): CaptureNetwork[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const rows: CaptureNetwork[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    const row = record(item)
+    const name = typeof row.interface === 'string' ? row.interface : ''
+    const address = typeof row.address === 'string' ? row.address : ''
+    if (!name || name.includes('/') || /\s/.test(name) || !address) continue
+    const key = `${name}\u0000${address}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    rows.push({ interface: name, address })
+  }
+  return rows
 }
 
 /**
@@ -214,6 +249,7 @@ export function parseGuardCapability(value: unknown): GuardCapability | undefine
     inline_counters: inlineCounters(source.inline_counters),
     kernel_literal_drops: capture.counters_available === true ? optionalCount(capture.kernel_literal_drops) : undefined,
     relay: relayListeners(source.relay),
+    capture_networks: captureNetworks(source.capture_networks),
   }
 }
 
