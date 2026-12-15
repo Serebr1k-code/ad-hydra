@@ -26,6 +26,9 @@ export function decoderWarningText(value: unknown): string | undefined {
 export function endpoint(value: unknown) { const v=record(value), ip=text(v.ip); return ip ? `${ip.includes(':')?'['+ip+']':ip}:${text(v.port)}` : 'Unknown endpoint' }
 export function flowRows(page: Page) { return page.items.map(item => ({ ...item, closed:item.closed, favorite:item.favorite===true, raw_history_state:text(item.raw_history_state), decoded_incomplete:item.decoded_incomplete===true, blocked:item.blocked===true, has_flag:item.has_flag===true, flag_context_evicted:item.flag_context_evicted===true, flag_context_evicted_bytes:captureNumber(item.flag_context_evicted_bytes), flag_context_evicted_from_seq:captureNumber(item.flag_context_evicted_from_seq), flag_context_evicted_to_seq:captureNumber(item.flag_context_evicted_to_seq), flow_id:text(item.flow_id), service_id:text(item.service_id), transport:Number(item.transport??0), client:endpoint(item.client), destination:endpoint(item.upstream), started:timestamp(item.occurred_ms), state:item.closed?'Closed':'Open', bytesUp:text(record(item.closed).bytes_client_to_server), bytesDown:text(record(item.closed).bytes_server_to_client) })) }
 export type Flow = ReturnType<typeof flowRows>[number]
+export function requestSummary(flow: Flow): string {
+  return text(record(flow).request_summary ?? record(flow.closed).request_summary)
+}
 export type FlowByteTotals = {bytesUp:string;bytesDown:string}
 /** Show counters only when Core supplies both directions. */
 export function flowByteTotals(flow: Pick<Flow,'closed'|'bytesUp'|'bytesDown'> | undefined): FlowByteTotals | undefined {

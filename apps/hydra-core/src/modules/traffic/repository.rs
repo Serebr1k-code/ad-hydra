@@ -183,6 +183,38 @@ pub struct IngestResult {
     /// refused until a later pass fits, and the durable cursor still advances.
     pub quota_exhausted: Option<String>,
 }
+/// Read only the first retained request candidate. Do not copy URLs into
+/// long-lived flow metadata or keep displaying a request after eviction.
+fn request_summary(db: &rusqlite::Connection, flow: &mut Value) -> anyhow::Result<()> {
+    let Some(id) = flow["flow_id"].as_str() else {
+        return Ok(());
+    };
+    let mut statement = db.prepare_cached(
+        r#"SELECT json_extract(data,'$.fields."http.method".value','$.fields."http.path".value')
+           FROM traffic_messages WHERE flow_id=?1 ORDER BY seq LIMIT 1"#,
+    )?;
+    let Some(raw) = statement
+        .query_row([id], |r| r.get::<_, String>(0))
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let fields: Value = serde_json::from_str(&raw)?;
+    if let (Some(method), Some(target)) = (fields[0].as_str(), fields[1].as_str())
+        && method.len() <= 16
+        && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+        && target.starts_with('/')
+    {
+        let path: String = target
+            .chars()
+            .take_while(|c| !matches!(c, '?' | '#') && !c.is_control())
+            .take(128)
+            .collect();
+        flow["request_summary"] = format!("{method} {path}").into();
+    }
+    Ok(())
+}
+
 impl Traffic {
     pub async fn open(auth: AuthState) -> anyhow::Result<Self> {
         auth.db
@@ -470,6 +502,9 @@ impl Traffic {
                         data["blocked"] = blocked.into();
                         data["has_flag"] = flagged.into();
                         data["seq"] = seq.into();
+                        if data["kind"] == "flow_closed" {
+                            request_summary(&tx, data)?;
+                        }
                     }
                 }
                 #[cfg(test)]
@@ -661,7 +696,10 @@ impl Traffic {
             let mut stmt=db.prepare(&sql)?;
             let rows=stmt.query_map(rusqlite::params_from_iter(values),|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
             let next_cursor=if rows.len()>limit {Some(rows[limit-1].0)}else{None};
-            let items=rows.into_iter().take(limit).map(|(_,data)|serde_json::from_str(&data)).collect::<Result<Vec<_>,_>>()?;
+            let mut items=rows.into_iter().take(limit).map(|(_,data)|serde_json::from_str(&data)).collect::<Result<Vec<_>,_>>()?;
+            if !messages {
+                for flow in &mut items { request_summary(db, flow)?; }
+            }
             Ok(Page{items,next_cursor})
         }).await
     }

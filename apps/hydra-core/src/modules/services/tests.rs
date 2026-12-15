@@ -312,6 +312,109 @@ fn rule() -> Rule {
     }
 }
 #[tokio::test]
+async fn preview_checks_retained_bytes_for_draft_and_saved_rules_without_applying() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    let (c, path) = setup().await;
+    let _traffic = crate::modules::traffic::Traffic::open(c.auth.clone())
+        .await
+        .unwrap();
+    crate::modules::users::create(
+        &c.db,
+        &c.auth.crypto,
+        "preview".into(),
+        "correct horse battery".into(),
+    )
+    .await
+    .unwrap();
+    let token = c
+        .auth
+        .login(
+            "preview".into(),
+            "correct horse battery".into(),
+            "test".into(),
+        )
+        .await
+        .unwrap()
+        .response
+        .access_token;
+    c.put_service(actor("alice"), 0, service(), true, "create".into())
+        .await
+        .unwrap();
+    let mut r = rule();
+    r.expression = Expression::Predicate {
+        field: "stream.text".into(),
+        op: Comparison::Regex,
+        value: FieldValue::String("cart".into()),
+    };
+    r.inspection = Some(InspectionSpec {
+        version: 1,
+        scope: InspectionScope::PacketPayload,
+        direction: InspectionDirection::Both,
+        on_incomplete: InspectionFallback::Allow,
+        on_error: InspectionFallback::Allow,
+        window_bytes: None,
+    });
+    c.put_rule(actor("alice"), 1, r.clone(), true, "rule".into())
+        .await
+        .unwrap();
+    c.db.run(|db|{
+        for (id,service,coverage,bytes) in [
+            ("yes","service","complete_for_scope","63617274"),
+            ("no","service","complete_for_scope","626167"),
+            ("gap","service","gap","626167"),
+            ("other","elsewhere","complete_for_scope","63617274"),
+        ] {
+            db.execute("INSERT INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES(?1,?2,1,'',hydra_zstd(?3))",rusqlite::params![id,service,json!({"closed":{"history_truncated":false}}).to_string()])?;
+            db.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?1,?2,1,hydra_zstd(?3))",rusqlite::params![id,service,json!({"preview_hex":bytes,"direction":1,"coverage_state":coverage}).to_string()])?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let app = super::router(c.clone());
+    let post = |body: Value| {
+        app.clone().oneshot(
+            Request::post("/api/v1/filters/preview")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let mut draft = json!(r);
+    draft.as_object_mut().unwrap().remove("id");
+    draft["expected_revision"] = json!(0);
+    for mut body in [json!({"filter":draft}), json!({"filter_id":"rule"})] {
+        body["flow_ids"] = json!(["yes", "no", "gap", "gone"]);
+        let response = post(body).await.unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                .unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = &body["results"];
+        assert_eq!(rows[0]["matched_messages"], 1);
+        assert_eq!(rows[0]["would_block"], false);
+        assert_eq!(rows[1]["matched"], false);
+        assert_eq!(rows[1]["state"], "complete");
+        assert_eq!(rows[2]["state"], "partial");
+        assert_eq!(rows[3]["state"], "not_retained");
+    }
+    assert_eq!(
+        post(json!({"filter_id":"rule","flow_ids":["other"]}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(c.desired().await.unwrap().rules.revision, 2);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
 async fn filters_program_storage_audit_conflicts_and_cascade() {
     use crate::modules::filters::program;
     let (c, path) = setup().await;

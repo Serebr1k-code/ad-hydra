@@ -1,6 +1,7 @@
 mod capture_body;
 mod http;
 pub mod ingest;
+pub(crate) mod preview;
 mod repository;
 mod retention;
 mod search;

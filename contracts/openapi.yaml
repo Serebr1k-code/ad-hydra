@@ -663,6 +663,28 @@ paths:
           description: ''
         '409':
           description: ''
+  /api/v1/filters/preview:
+    post:
+      tags:
+      - filters
+      operationId: preview_filter
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreviewInput'
+        required: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreviewResponse'
+        '400':
+          description: ''
+        '401':
+          description: ''
   /api/v1/filters/state:
     put:
       tags:
@@ -2396,6 +2418,16 @@ components:
       - metadata_only
       - preview
       - full_frame
+    CaptureNetworkView:
+      type: object
+      required:
+      - interface
+      - address
+      properties:
+        address:
+          type: string
+        interface:
+          type: string
     CheckerConfig:
       oneOf:
       - type: object
@@ -3235,6 +3267,7 @@ components:
       - desired_revision
       - applied_revision
       - supported_inspection_modes
+      - capture_networks
       - applied_rules_revision
       - rule_hits
       - rule_unknown
@@ -3271,6 +3304,10 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/GuardCaptureStatusView'
+        capture_networks:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaptureNetworkView'
         connected:
           type: boolean
           description: A Guard socket was reachable on the last reconcile tick.
@@ -3854,6 +3891,36 @@ components:
           minimum: 0
         updated_by:
           type: string
+    PreviewInput:
+      type: object
+      required:
+      - flow_ids
+      properties:
+        filter:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/FilterInput'
+            description: Supply exactly one draft or saved filter ID.
+        filter_id:
+          type:
+          - string
+          - 'null'
+        flow_ids:
+          type: array
+          items:
+            type: string
+          maxItems: 50
+          minItems: 1
+      additionalProperties: false
+    PreviewResponse:
+      type: object
+      required:
+      - results
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/StreamResult'
     Program:
       type: object
       required:
@@ -4299,6 +4366,28 @@ components:
           format: int64
           minimum: 0
       additionalProperties: false
+    StreamResult:
+      type: object
+      required:
+      - flow_id
+      - state
+      - matched
+      - would_block
+      - matched_messages
+      properties:
+        flow_id:
+          type: string
+        matched:
+          type: boolean
+        matched_messages:
+          type: integer
+          format: int32
+          minimum: 0
+        state:
+          type: string
+          description: complete, partial, active or not_retained. Only complete permits a definitive negative.
+        would_block:
+          type: boolean
     SubmissionView:
       type: object
       required:

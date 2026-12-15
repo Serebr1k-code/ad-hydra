@@ -94,6 +94,30 @@ pub(crate) fn capture_event(
     }
 }
 
+#[tokio::test]
+async fn stream_card_uses_the_retained_request_without_query_parameters() {
+    let (traffic, path) = setup().await;
+    let mut m = capture_message("shop", 4, 1);
+    m.direction = 1;
+    m.message_type = "request".into();
+    let string = |s: &str| proto::FieldValue {
+        value: Some(proto::field_value::Value::StringValue(s.into())),
+    };
+    m.fields = Some(proto::FieldObject {
+        fields: HashMap::from([
+            ("http.method".into(), string("GET")),
+            ("http.path".into(), string("/cart?session=private")),
+        ]),
+    });
+    traffic
+        .ingest(batch(vec![capture_event("cart", "shop", "service", m)]))
+        .await
+        .unwrap();
+    let rows = traffic.flows(Query::default()).await.unwrap();
+    assert_eq!(rows.items[0]["request_summary"], "GET /cart");
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn batch(events: Vec<proto::Event>) -> proto::EventBatch {
     proto::EventBatch {
         events,

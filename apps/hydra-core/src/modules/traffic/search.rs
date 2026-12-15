@@ -583,7 +583,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// Rows that never carried raw bytes (older rows) and rows whose preview was
 /// dropped or truncated by the row cap return `None`: matching a partial
 /// prefix would let a definitive "no match" rest on unseen bytes.
-fn retained_bytes(data: &Value) -> Option<Vec<u8>> {
+pub(super) fn retained_bytes(data: &Value) -> Option<Vec<u8>> {
     if data.get("preview_truncated").and_then(Value::as_bool) == Some(true) {
         return None;
     }

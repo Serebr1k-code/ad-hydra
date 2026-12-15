@@ -1,4 +1,4 @@
-use super::program_http;
+use super::{preview, program_http};
 use crate::modules::services::{
     Control,
     http::{Error, ListQuery, ListResponse, Revision, actor, list, remove, request},
@@ -100,7 +100,7 @@ impl FilterInspectionInput {
     }
 }
 impl FilterInput {
-    fn into_rule(self, id: String) -> Result<Rule, String> {
+    pub(super) fn into_rule(self, id: String) -> Result<Rule, String> {
         let filter_type = match self.filter_type.as_deref() {
             None | Some("regex") => FilterType::Regex,
             Some("python") => FilterType::Python,
@@ -375,6 +375,7 @@ async fn from_message(
         delete_filter,
         get_filter,
         test_filter,
+        preview::preview_filter,
         bulk_state,
         from_message
     ),
@@ -385,6 +386,9 @@ async fn from_message(
         FilterInput,
         StateInput,
         TestInput,
+        preview::PreviewInput,
+        preview::PreviewResponse,
+        preview::StreamResult,
         BulkStateInput,
         FromMessageInput,
         ListResponse
@@ -405,6 +409,7 @@ pub fn router(control: Control) -> Router {
             get(get_filter).patch(update_filter).delete(delete_filter),
         )
         .route("/api/v1/filters/state", put(bulk_state))
+        .route("/api/v1/filters/preview", post(preview::preview_filter))
         .route("/api/v1/filters/from-message", post(from_message))
         .route("/api/v1/filters/{id}/state", put(filter_state))
         .route("/api/v1/filters/{id}/test", post(test_filter))
