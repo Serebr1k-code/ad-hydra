@@ -17,6 +17,8 @@ archive=""
 output=""
 source_kind=""
 core_port=8080
+core_mode=full
+release_version=""
 while (($#)); do
   case "$1" in
     --archive) [[ $# -ge 2 ]] || { echo '--archive needs a path' >&2; exit 2; }; archive=$2; shift 2 ;;
@@ -29,6 +31,12 @@ while (($#)); do
     --core-port)
       [[ $# -ge 2 ]] || { echo '--core-port needs a port number' >&2; exit 2; }
       core_port=$2; shift 2 ;;
+    --mode)
+      [[ $# -ge 2 ]] || { echo '--mode needs full or farm' >&2; exit 2; }
+      core_mode=$2; shift 2 ;;
+    --version)
+      [[ $# -ge 2 ]] || { echo '--version needs a release tag such as v0.2.0' >&2; exit 2; }
+      release_version=$2; shift 2 ;;
     -h|--help)
       cat <<'HELP'
 Usage: sudo bash install-hydra.sh [--source s3|github|github-auth] [--archive BUILD.tar.gz|BUILD.zip] [--core-port PORT]
@@ -41,6 +49,10 @@ the latest Actions archive and requires a repository read token. Set
 HYDRA_GITHUB_REPOSITORY to select a fork. --archive installs a downloaded archive without a network
 source; HYDRA_DOWNLOAD_URL retains the legacy HTTPS index override.
 --core-port PORT serves the Core HTTPS console on 127.0.0.1:PORT (default 8080).
+--mode full|farm starts Core with every module (default) or in Farm-only mode:
+       Farm, flags, submission and settings, without traffic, filters or Guard.
+--version TAG installs a chosen versioned release, e.g. v0.2.0 (default: newest).
+       It applies to --source github and github-auth only.
 Use it when that port is taken, for example by Docker: --core-port 18080.
 The address stays loopback; only the port changes. Ports below 1024 need root.
 --config-only renders operations.json, guard.toml and the systemd units into
@@ -58,6 +70,15 @@ HELP
 done
 if [[ -n "$archive" && -n "$source_kind" ]]; then
   echo '--archive cannot be combined with --source' >&2; exit 2
+fi
+if [[ "$core_mode" != full && "$core_mode" != farm ]]; then
+  echo "--mode must be full or farm (got '$core_mode')" >&2; exit 2
+fi
+if [[ -n "$release_version" && ! "$release_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "--version must be a release tag like v0.2.0 (got '$release_version')" >&2; exit 2
+fi
+if [[ -n "$release_version" && "$source_kind" == s3 ]]; then
+  echo '--version needs --source github or github-auth; the S3 source always serves the newest build' >&2; exit 2
 fi
 if [[ "$mode" == config && ( -n "$archive" || -n "$source_kind" || -n "$DOWNLOAD_URL" ) ]]; then
   echo '--config-only renders configuration only; it cannot be combined with --source, --archive or HYDRA_DOWNLOAD_URL' >&2; exit 2
@@ -105,11 +126,14 @@ if [[ "$mode" == install ]]; then
   command -v bwrap >/dev/null || { echo 'bubblewrap (bwrap) is required for checker sandboxes.' >&2; exit 1; }
   python3 -c 'import ctypes; ctypes.CDLL("libseccomp.so.2")' || { echo 'libseccomp.so.2 is required for checker sandboxes.' >&2; exit 1; }
 fi
-python3 - "$mode" "$archive" "$output" "$DOWNLOAD_URL" "$ARCHIVE_SHA256" "$INITIAL_USER" "$INSTALL_UV" "$UV_URL" "$UV_SHA256" "$source_kind" "$core_port" 3<&0 <<'PY'
+python3 - "$mode" "$archive" "$output" "$DOWNLOAD_URL" "$ARCHIVE_SHA256" "$INITIAL_USER" "$INSTALL_UV" "$UV_URL" "$UV_SHA256" "$source_kind" "$core_port" "$core_mode" "$release_version" 3<&0 <<'PY'
 import datetime, hashlib, json, os, pathlib, pwd, re, resource, select, shutil, signal, sqlite3, ssl, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-mode, archive, output, source_url, expected_sha, initial_user, install_uv, uv_url, uv_sha, source_kind, core_port = sys.argv[1:]
+mode, archive, output, source_url, expected_sha, initial_user, install_uv, uv_url, uv_sha, source_kind, core_port, core_mode, release_version = sys.argv[1:]
 core_port = int(core_port)
+# Validated here again so the embedded script cannot be misused on its own.
+if core_mode not in {'full','farm'}: raise RuntimeError('--mode must be full or farm')
+if release_version and not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',release_version): raise RuntimeError('--version must be a release tag like v0.2.0')
 CORE='hydra-core-linux-x86_64-musl'
 GUARD='hydra-guard-linux-x86_64-musl'
 ALLOWED={CORE,GUARD,'SHA256SUMS','BUILD.txt'}
@@ -317,11 +341,17 @@ def fetch_bundle(directory, url=None, token=''):
         require(source.stat().st_size<=2*1024*1024,'Release metadata exceeds 2 MiB')
         catalog=json.loads(source.read_text())
         if 'assets' in catalog:
-            require(catalog.get('tag_name')=='hydra-latest','Unexpected release tag')
+            tag=catalog.get('tag_name')
+            # Releases are versioned (vX.Y.Z); hydra-latest stays readable for
+            # repositories that still publish it.
+            require(isinstance(tag,str) and (tag.startswith('v') or tag=='hydra-latest'),'Unexpected release tag '+str(tag))
+            if release_version:
+                # Never install a version other than the one requested.
+                require(tag==release_version,'Release %s was not found (server returned %s)'%(release_version,tag))
             asset=next((item for item in catalog['assets'] if item.get('name')=='hydra-linux-x86_64-musl.tar.gz'),None)
-            require(asset is not None,'Latest public GitHub release has no Hydra Linux archive')
+            require(asset is not None,'The GitHub release %s has no Hydra Linux archive'%tag)
             source=directory/'release.tar.gz'
-            report('Downloading public release: '+catalog['tag_name'])
+            report('Downloading public release: '+tag)
             download(asset['browser_download_url'],source)
             if asset.get('digest'):
                 require(asset['digest']=='sha256:'+digest(source),'GitHub release asset digest mismatch')
@@ -426,7 +456,7 @@ def render_config(directory):
     if not existed: os.chmod(directory,0o700)
     files=[('operations.json',operations_config('/usr/local/bin/uv'),0o600),
            ('guard.toml',guard_config(core_uid),0o600),
-           ('hydra-core.service',core_unit(core_port),0o644),
+           ('hydra-core.service',core_unit(core_port,core_mode),0o644),
            ('hydra-guard.service',GUARD_UNIT,0o644)]
     created=[];preserved=[]
     for name,content,mode in files:
@@ -485,8 +515,10 @@ MemoryMax=1G
 [Install]
 WantedBy=multi-user.target
 '''
-def core_unit(port):
-    return CORE_UNIT_TEMPLATE.format(port=port)
+def core_unit(port,mode='full'):
+    unit=CORE_UNIT_TEMPLATE.format(port=port)
+    # The default unit stays byte-identical to before the mode existed.
+    return unit if mode=='full' else unit.replace('serve --listen','serve --mode '+mode+' --listen')
 
 GUARD_UNIT = '''[Unit]
 Description=Hydra Guard kernel data plane (capture + inline)
@@ -684,7 +716,7 @@ def install(bundle,directory):
             finally: temporary.unlink(missing_ok=True)
         if uv_binary:
             shutil.copyfile(uv_binary,uv_path);os.chmod(uv_path,0o755)
-        write_new('/etc/systemd/system/hydra-core.service',core_unit(core_port),'root',0o644)
+        write_new('/etc/systemd/system/hydra-core.service',core_unit(core_port,core_mode),'root',0o644)
         write_new('/etc/systemd/system/hydra-guard.service',GUARD_UNIT,'root',0o644)
         write_new(str(ROOT/'guard.toml'),guard_config(pwd.getpwnam('hydra-core').pw_uid),'root',0o600)
         # A guard bundle that cannot capture is an install that finishes
@@ -707,19 +739,25 @@ def install(bundle,directory):
                 if 'users' in tables: users=connection.execute('SELECT count(*) FROM users').fetchone()[0]
         if not users: create_initial_user()
         run('systemctl','daemon-reload')
-        run('systemctl','enable',*names)
+        # Farm mode never starts Guard: the binary is still installed and
+        # verified above, but its unit is neither enabled nor started.
+        enabled_names=[name for name in names if not (core_mode=='farm' and name=='hydra-guard')]
+        active_names=[name for name in enabled_names if name=='hydra-core' or core_mode!='farm']
+        run('systemctl','enable',*enabled_names)
         run('systemctl','restart','hydra-core')
-        run('systemctl','restart','hydra-guard')
+        if core_mode!='farm': run('systemctl','restart','hydra-guard')
         healthy=False
         for attempt in range(60):
             try:
                 with urllib.request.urlopen('https://127.0.0.1:%d/'%core_port,context=ssl._create_unverified_context(),timeout=2) as response: page_ok=response.status==200
-                healthy=page_ok and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in names)
+                healthy=page_ok and all(run('systemctl','is-active','--quiet',name,check=False).returncode==0 for name in active_names)
             except (OSError,urllib.error.URLError): healthy=False
             if healthy: break
             time.sleep(.5)
         require(healthy,'Hydra health checks failed')
         report('Hydra installed. Console: https://localhost:%d (SSH tunnel).'%core_port, '32')
+        if core_mode=='farm':
+            report('Core runs in Farm-only mode: Farm, flags, submission and settings. Guard is installed but not started.')
         report('Rollback backup: '+str(backup))
         report('Initial credentials: '+str(CREDENTIALS) if not users else 'Existing users and credentials preserved.')
         report('After adding a service, check Services for capture and Inline status. Setup checked the binaries and configuration only.')
@@ -769,7 +807,7 @@ try:
         elif source_kind=='github':
             repository=os.environ.get('HYDRA_GITHUB_REPOSITORY','nrf24l01/ad-hydra').strip()
             require(re.fullmatch(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}',repository),'Invalid HYDRA_GITHUB_REPOSITORY; expected owner/name')
-            index='https://api.github.com/repos/'+repository+'/releases/tags/hydra-latest'
+            index='https://api.github.com/repos/'+repository+('/releases/tags/'+release_version if release_version else '/releases/latest')
             bundle=fetch_bundle(directory,index)
         elif source_kind=='github-auth':
             token=read_github_token()

@@ -81,6 +81,22 @@ class InstallerConfig(unittest.TestCase):
         self.assertNotIn('traffic_history_per_service_mib', operations)
         self.assertIs(operations['auto_submit_captured'], False)
 
+    def test_farm_mode_is_rendered_into_the_core_unit_only_when_requested(self):
+        # The default unit stays byte-identical to before the mode existed.
+        self.assertEqual(self.render().returncode, 0)
+        self.assertNotIn('--mode', self.core_unit())
+        self.out = self.directory / 'farm'
+        result = self.render(environment={'HYDRA_CONFIG_CORE_UID': '1234'}, extra=['--mode', 'farm'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(self.core_unit(), r'serve .*--mode farm( |$)')
+        # Farm mode never starts Guard, so its unit is still rendered but not wanted.
+        self.assertIn('After=network.target', self.guard_unit())
+
+    def test_an_unknown_mode_is_refused(self):
+        result = self.render(extra=['--mode', 'other'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--mode', result.stderr)
+
     def test_existing_config_is_preserved_verbatim(self):
         self.out.mkdir()
         existing = '{"operator_note": "keep me"}\n'

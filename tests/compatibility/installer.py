@@ -125,6 +125,11 @@ class Installer(unittest.TestCase):
             def do_GET(inner):
                 if inner.path=='/missing':
                     inner.send_error(404);return
+                if inner.path=='/other-version':
+                    # A server that answers a version request with a different
+                    # release must never be installed.
+                    payload=json.dumps({'tag_name':'v0.1.0','assets':[]}).encode()
+                    inner.send_response(200);inner.send_header('Content-Length',str(len(payload)));inner.end_headers();inner.wfile.write(payload);return
                 payload=package if inner.path=='/archive' else json.dumps({
                     'tag_name':'hydra-latest',
                     'assets':[{'name':'hydra-linux-x86_64-musl.tar.gz',
@@ -138,10 +143,12 @@ class Installer(unittest.TestCase):
         server.socket=context.wrap_socket(server.socket,server_side=True)
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
-            # Run the actual public path against our HTTPS release fixture.
+            # Run the actual public path against our HTTPS release fixture. The
+            # installer now resolves the newest versioned release; point that
+            # lookup and a versioned one at the fixture.
             script=self.directory/'public-installer.sh'
             script.write_text(SCRIPT.read_text().replace(
-                "index='https://api.github.com/repos/'+repository+'/releases/tags/hydra-latest'",
+                "index='https://api.github.com/repos/'+repository+('/releases/tags/'+release_version if release_version else '/releases/latest')",
                 f"index='https://localhost:{server.server_port}/release'"))
             env={**os.environ,'SSL_CERT_FILE':str(self.directory/'cert'),'TERM':'xterm-256color'}
             env.pop('NO_COLOR',None)
@@ -176,6 +183,15 @@ class Installer(unittest.TestCase):
             result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=30)
             self.assertNotEqual(result.returncode,0)
             self.assertIn('No public Hydra install release',result.stderr)
+            # A requested version that is not what the server returns is refused.
+            script.write_text(SCRIPT.read_text().replace(
+                "index='https://api.github.com/repos/'+repository+('/releases/tags/'+release_version if release_version else '/releases/latest')",
+                f"index='https://localhost:{server.server_port}/other-version'"))
+            args=['bash',str(script),'--source','github','--version','v0.2.0','--download-only',str(self.directory/'wrong-version')]
+            result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('v0.2.0',result.stderr)
+            self.assertFalse((self.directory/'wrong-version').exists())
         finally:
             server.shutdown();server.server_close();thread.join()
 
