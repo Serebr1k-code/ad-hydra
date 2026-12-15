@@ -22,7 +22,7 @@ import { hitsByService, visibleFilters } from './filterRow'
 import { defaultServiceColor, resolveServiceColors } from '@/features/services/colors'
 import { parseStreamSelection, type StreamSelection } from '@/features/traffic/streamSelection'
 import { objectLink } from '@/features/traffic/objectLinks'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import FilterTestDialog from './FilterTestDialog.vue'
 
 type Filter = FilterRule
@@ -47,6 +47,7 @@ const sort = ref('created_at')
 const selected = ref<string[]>([])
 const reconciliationError = ref('')
 const route = useRoute()
+const router = useRouter()
 const linkError = ref('')
 const linkNotice = ref('')
 const testOpen = ref(false)
@@ -202,7 +203,7 @@ async function enforce(filter: Filter) {
 function backendsFor(filter: Filter) {
   return [filter.service_id, ...(filter.additional_service_ids ?? [])].map(id => services.value.find(service => service.id === id)?.backend)
 }
-/** An unsupported action cannot be enforced; unknown/legacy services keep the button. */
+/** Only show enforcement when all selected services support it. */
 function enforceable(filter: Filter): boolean {
   const backends = backendsFor(filter)
   return backends.every(b => b?.inspection_mode === 'inline') && actionSupported(String(filter.action.type), backends)
@@ -210,8 +211,7 @@ function enforceable(filter: Filter): boolean {
 onMounted(async () => {
   await load('')
   await openDeepLinkFilter()
-  const params = new URLSearchParams(window.location.hash.split('?')[1] ?? '')
-  if (params.get('createFromTraffic') === '1') {
+  if (route.query.createFromTraffic === '1') {
     const serialized = sessionStorage.getItem('hydra.filter.stream-selection')
     sessionStorage.removeItem('hydra.filter.stream-selection')
     try { fromTraffic.value = parseStreamSelection(serialized ? JSON.parse(serialized) : null) }
@@ -219,18 +219,25 @@ onMounted(async () => {
     if (fromTraffic.value && services.value.some(service => service.id === fromTraffic.value?.service_id)) {
       serviceFilter.value = fromTraffic.value.service_id
       edit()
-    } else linkError.value = 'The selected stream or service is no longer available. (F12)'
+    } else {
+      fromTraffic.value = null
+      linkError.value = 'The selected stream or service is no longer available. (F12)'
+    }
+    void router.replace({ path: '/filters', query: { service: serviceFilter.value || undefined } })
     return
   }
   // Deep link `#/filters?service=<id>&create=1`: preselect the sidebar and open
   // a new filter for that service. An unknown ID reports itself instead of
   // silently opening another service's editor.
-  const serviceId = params.get('service')
-  if (params.get('create') === '1' && serviceId) {
+  const serviceId = route.query.service
+  if (typeof serviceId === 'string' && serviceId) {
     if (services.value.some(service => service.id === serviceId)) {
       serviceFilter.value = serviceId
-      edit()
-    } else linkError.value = 'The linked service is unknown.'
+      if (route.query.create === '1') {
+        edit()
+        void router.replace({ path: '/filters', query: { service: serviceId } })
+      }
+    } else linkError.value = 'The linked service is unknown. (F12)'
   }
 })
 </script>
@@ -256,13 +263,13 @@ onMounted(async () => {
     <p v-if="linkNotice" role="status" class="text-sm text-muted-foreground">{{ linkNotice }}</p>
     <p v-if="busy" role="status">Loading filters…</p>
     <div class="flex items-start gap-3">
-      <aside v-if="services.length" aria-label="Services" class="w-56 shrink-0 overflow-hidden rounded-md border">
+      <aside v-if="services.length" aria-label="Services" class="w-64 shrink-0 overflow-hidden rounded-md border">
         <button type="button" class="flex w-full items-center gap-2 border-b px-2 py-2 text-left text-sm" :class="serviceFilter === '' ? 'bg-secondary' : ''" @click="serviceFilter = ''">
           <span class="flex-1 truncate">All services</span><span class="text-xs tabular-nums text-muted-foreground">Filters: {{ (data?.items ?? []).length }}</span>
         </button>
         <button v-for="service in serviceRows" :key="service.id" type="button" class="flex w-full items-center gap-2 border-b px-2 py-2 text-left text-sm last:border-b-0" :class="serviceFilter === service.id ? 'bg-secondary' : ''" @click="serviceFilter = service.id">
           <span class="size-2 shrink-0 rounded-full" :style="{ background: service.color }" aria-hidden="true" />
-          <span class="flex-1 truncate">{{ service.name }}</span><span class="text-xs tabular-nums text-muted-foreground">Hits: {{ service.hits }}</span>
+          <span class="min-w-0 flex-1 break-words text-left">{{ service.name }}</span><span class="shrink-0 text-xs tabular-nums text-muted-foreground">Hits: {{ service.hits }}</span>
         </button>
       </aside>
       <div class="min-w-0 flex-1 space-y-3">

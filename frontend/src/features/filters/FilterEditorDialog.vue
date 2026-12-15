@@ -18,7 +18,6 @@ import {
   STREAM_WINDOW_MAX_BYTES,
   STREAM_WINDOW_MIN_BYTES,
   guardInspectionPayloadPart,
-  isGuardInline,
   supportsDropPacket,
   validateInspectionDraft,
   type InspectionDraft,
@@ -345,7 +344,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         </div>
 
         <div class="grid gap-4 md:grid-cols-2">
-          <div class="space-y-2"><Label for="filter-name">{{ patternMode && !isPythonRule ? 'Tag' : 'Name' }}</Label><Input id="filter-name" v-model="form.name" :required="isPythonRule || !patternMode" :placeholder="patternMode && !isPythonRule ? 'tag (optional)' : ''" maxlength="256" /></div>
+          <div class="space-y-2"><Label for="filter-name">Name</Label><Input id="filter-name" v-model="form.name" :required="isPythonRule || !patternMode" :placeholder="patternMode && !isPythonRule ? 'Optional name' : ''" maxlength="256" /></div>
           <div class="space-y-2"><Label>Service</Label><Select v-model="form.service_id" :disabled="hasSelectedStreams"><SelectTrigger aria-label="Filter service"><SelectValue placeholder="Choose service" /></SelectTrigger><SelectContent><SelectItem v-for="service in services" :key="service.id" :value="service.id">{{ service.name }}</SelectItem></SelectContent></Select></div>
           <fieldset v-if="services.length > 1" class="space-y-2 md:col-span-2">
             <legend class="text-sm font-medium">Also apply to</legend>
@@ -435,7 +434,7 @@ function buildPayload(overrides: Record<string, unknown>): Omit<FilterInput, 'ex
         <p v-if="ruleError || error" role="alert" class="text-sm text-destructive">{{ ruleError || error }}</p>
         <DialogFooter><Button type="button" variant="outline" :disabled="busy" @click="isOpen = false">Cancel</Button><Button type="submit" :disabled="busy || loadingSource || !!sourceError || !form.service_id || !expressionEditable">{{ busy ? 'Saving…' : 'Save filter' }}</Button></DialogFooter>
       </form>
-      <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" />
+      <FilterStreamWorkspace v-if="open && initialFlowIds?.length" :flow-ids="initialFlowIds" :protocol-id="streamProtocol" :service-name="selectedServices.find(s => s.id === form.service_id)?.name" :results="previewRows" :busy="previewBusy" :error="previewError" :enabled="form.enabled" :mode="form.mode" :python="isPythonRule" @closed="schedulePreview" />
       </div>
     </DialogContent>
   </Dialog>

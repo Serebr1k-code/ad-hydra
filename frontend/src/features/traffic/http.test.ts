@@ -2,6 +2,16 @@ import {test,expect} from 'bun:test'
 import {httpMessage,isHttpMessage} from './http'
 import {messageRows} from './traffic'
 const str=(value:string)=>({type:'string',value})
+test('Guard header arrays remain readable when the HTTP decoder only emits a start line',()=>{
+ const message=messageRows({items:[{
+  fields:{'http.method':str('GET'),'http.path':str('/checkout')},
+  headers:[{name:'Host',value:' shop.test'},{name:'X-Test',value:' one'},{name:'X-Test',value:' two'}],
+  headers_truncated:true,
+ }],next_cursor:null})[0]!
+ const view=httpMessage(message)!
+ expect(view.headers.items).toEqual([{name:'Host',value:' shop.test'},{name:'X-Test',value:' one'},{name:'X-Test',value:' two'}])
+ expect(view.headers.truncated).toBe(true)
+})
 const headers=(values:[string,string][])=>({type:'list',value:values.map(([name,value])=>({type:'object',value:{name:str(name),value:str(value)}}))})
 test('HTTP request view preserves duplicate headers and parses repeated query parameters',()=>{
  const message=messageRows({items:[{message_id:'r',direction:1,fields:{'http.method':str('POST'),'http.path':str('/users?a=one&a=two&x=%3Cscript%3E'),'http.headers':headers([['X-Test',' first'],['X-Test','\tsecond'],['Content-Type',' application/json']]),'http.body_text':str('{"ok":true}'),'http.body_length':{type:'uint',value:'11'}}}],next_cursor:null})[0]!

@@ -13,6 +13,7 @@ const props = defineProps<{ filter: FilterRule; serviceName: string; serviceColo
 const emit = defineEmits<{ select: [checked: boolean]; state: [enabled: boolean]; edit: []; test: []; enforce: []; remove: [] }>()
 const row = computed(() => rowFromExpression(props.filter.expression))
 const pattern = computed(() => row.value?.pattern ?? '')
+const actionLabel = computed(() => String(props.filter.action.type ?? '').replaceAll('_', ' ').replace(/^./, c => c.toUpperCase()))
 const direction = computed(() => {
   const side = props.filter.filter_type === 'python' ? props.filter.inspection?.direction : row.value?.direction
   return directionLabel(side === 'client_to_server' || side === 'server_to_client' ? side : 'both')
@@ -32,6 +33,7 @@ const statusId = computed(() => `filter-application-${props.filter.id}`)
     <span class="max-w-60 truncate text-[11px] text-muted-foreground">{{ filter.name }}</span>
     <span class="rounded border px-1.5 text-[11px] leading-5 text-muted-foreground">{{ direction }}</span>
     <span class="max-w-60 truncate text-xs" :title="serviceName">{{ serviceName }}</span>
+    <span class="text-xs">{{ actionLabel }}</span>
     <span v-if="filter.mode === 'shadow'" class="rounded border px-1.5 text-xs leading-5 text-muted-foreground">Observe only</span>
     <dl class="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground">
       <div><dt class="sr-only">Author</dt><dd>{{ username(filter.created_by) }}</dd></div>

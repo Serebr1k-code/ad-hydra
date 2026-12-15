@@ -24,7 +24,7 @@ import { hasInspectionHit, inspectionBadge, messageInspection } from './inspecti
 import { PACKET_ENFORCEMENT_BANNER } from '@/features/filters/inspection'
 import type { WorkspaceStreamSource } from './liveSocket'
 const props=defineProps<{flowId:string;flow?:Flow;protocolId?:string;serviceName?:string;showBlocked?:boolean;flagPattern?:string;serviceTls?:boolean;wsSource?:WorkspaceStreamSource}>()
-const emit=defineEmits<{'configure-tls':[]}>()
+const emit=defineEmits<{'configure-tls':[]; loaded:[flow:Flow]}>()
 const detail=ref<Flow|undefined>(props.wsSource?.flow??props.flow),messages=ref<Message[]>([]),cursor=ref<number|null>()
 const usingWs=computed(()=>props.wsSource!==undefined)
 const wsLoading=computed(()=>usingWs.value&&props.wsSource?.status==='loading')
@@ -141,6 +141,7 @@ async function load(more=false) {
   const flow=await api<Record<string,unknown>>(path)
   if(disposed)return
   const received=flowRows({items:[flow],next_cursor:null})[0]
+  if(received)emit('loaded',received)
   if(!detail.value?.closed||received?.closed)detail.value=received
   const page=await api<Page>(`${path}/messages?limit=100&include_blocked=${props.showBlocked===true}&newest_first=${!detail.value?.closed}${more&&cursor.value?'&after='+cursor.value:''}`)
   if(disposed||current!==request)return

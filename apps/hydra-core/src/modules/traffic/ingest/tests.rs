@@ -115,6 +115,8 @@ async fn stream_card_uses_the_retained_request_without_query_parameters() {
         .unwrap();
     let rows = traffic.flows(Query::default()).await.unwrap();
     assert_eq!(rows.items[0]["request_summary"], "GET /cart");
+    let detail = traffic.flow("shop".into()).await.unwrap().unwrap();
+    assert_eq!(detail["request_summary"], "GET /cart");
     std::fs::remove_dir_all(path).unwrap();
 }
 

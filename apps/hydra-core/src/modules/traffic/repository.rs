@@ -799,7 +799,13 @@ impl Traffic {
                         |r| r.get::<_, String>(0),
                     )
                     .optional()?;
-                Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
+                let mut value = value.map(|s| serde_json::from_str(&s)).transpose()?;
+                if table == "traffic_flows"
+                    && let Some(flow) = &mut value
+                {
+                    request_summary(db, flow)?;
+                }
+                Ok(value)
             })
             .await
     }

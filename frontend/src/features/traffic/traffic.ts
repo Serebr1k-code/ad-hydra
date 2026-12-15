@@ -29,6 +29,10 @@ export type Flow = ReturnType<typeof flowRows>[number]
 export function requestSummary(flow: Flow): string {
   return text(record(flow).request_summary ?? record(flow.closed).request_summary)
 }
+export function streamLabel(flow: Flow): string {
+  const time = flow.started.includes('T') ? flow.started.slice(0, 19).replace('T', ' ') + ' UTC' : flow.started
+  return `${requestSummary(flow) || flow.client} · ${time}`
+}
 export type FlowByteTotals = {bytesUp:string;bytesDown:string}
 /** Show counters only when Core supplies both directions. */
 export function flowByteTotals(flow: Pick<Flow,'closed'|'bytesUp'|'bytesDown'> | undefined): FlowByteTotals | undefined {

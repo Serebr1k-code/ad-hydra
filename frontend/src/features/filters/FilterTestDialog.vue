@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { api, errorMessage } from '@/shared/api/client'
 import type { Page } from '@/generated/contracts'
-import { flowRows, requestSummary, type Flow } from '@/features/traffic/traffic'
+import { flowRows, streamLabel, type Flow } from '@/features/traffic/traffic'
 import { previewSaved, previewVerdict } from './previewApi'
 import type { FilterRule } from './filterState'
 
@@ -20,7 +20,6 @@ const verdict = ref('')
 const hits = ref<number | null>(null)
 const testError = ref('')
 const isOpen = computed({ get: () => props.open, set: value => emit('update:open', value) })
-const flowLabel = (flow: Flow) => `${requestSummary(flow) || flow.client} · ${flow.started} · ${flow.state}`
 let generation = 0
 watch(flowId, () => {
   verdict.value = testError.value = ''
@@ -76,7 +75,6 @@ async function run() {
       <div class="space-y-4 text-sm">
         <div class="flex flex-wrap gap-x-6 gap-y-1 text-muted-foreground">
           <span>Service: <span class="text-foreground">{{ serviceName }}</span></span>
-          <span>Recorded hits: <span class="tabular-nums text-foreground">{{ filter?.hit_count ?? 0 }}</span></span>
         </div>
         <p v-if="loading" role="status">Loading recent streams…</p>
         <p v-else-if="loadError" role="alert" class="text-destructive">Stream list unavailable: {{ loadError }}</p>
@@ -88,7 +86,7 @@ async function run() {
               <SelectTrigger id="test-flow" class="w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem v-for="flow in flows" :key="flow.flow_id" :value="flow.flow_id" class="max-w-md">
-                  <span class="block truncate text-xs" :title="flow.flow_id">{{ flowLabel(flow) }}</span>
+                  <span class="block truncate text-xs" :title="flow.flow_id">{{ streamLabel(flow) }} · {{ flow.state }}</span>
                 </SelectItem>
               </SelectContent>
             </Select>

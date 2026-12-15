@@ -151,6 +151,7 @@ fn check(
         .iter()
         .find(|s| s.id == stream.service)
         .ok_or_else(|| anyhow::anyhow!("Service unavailable. (F11)"))?;
+    let mut inspected = false;
     for raw in stream.messages {
         let row: serde_json::Value = serde_json::from_str(&raw)?;
         if row["reason"] == "stream_window" {
@@ -168,6 +169,7 @@ fn check(
             result.state = "partial";
             continue;
         };
+        inspected = true;
         let evaluation = snapshot.evaluate_capture(
             &EvaluationContext {
                 service_id: &stream.service,
@@ -183,6 +185,9 @@ fn check(
             result.matched_messages += 1;
             result.would_block |= hit.blocked;
         }
+    }
+    if !inspected {
+        result.state = "not_retained";
     }
     Ok(result)
 }

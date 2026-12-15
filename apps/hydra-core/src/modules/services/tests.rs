@@ -367,11 +367,17 @@ async fn preview_checks_retained_bytes_for_draft_and_saved_rules_without_applyin
             ("yes","service","complete_for_scope","63617274"),
             ("no","service","complete_for_scope","626167"),
             ("gap","service","gap","626167"),
+            ("missing","service","complete_for_scope",""),
             ("other","elsewhere","complete_for_scope","63617274"),
         ] {
             db.execute("INSERT INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES(?1,?2,1,'',hydra_zstd(?3))",rusqlite::params![id,service,json!({"closed":{"history_truncated":false}}).to_string()])?;
-            db.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?1,?2,1,hydra_zstd(?3))",rusqlite::params![id,service,json!({"preview_hex":bytes,"direction":1,"coverage_state":coverage}).to_string()])?;
+            let mut row = json!({"direction":1,"coverage_state":coverage});
+            if !bytes.is_empty() {
+                row["preview_hex"] = bytes.into();
+            }
+            db.execute("INSERT INTO traffic_messages_zstd(id,flow_id,service_id,occurred_ms,data) VALUES(?1,?1,?2,1,hydra_zstd(?3))",rusqlite::params![id,service,row.to_string()])?;
         }
+        db.execute("INSERT INTO traffic_flows_zstd(id,service_id,occurred_ms,client_ip,data) VALUES('live','service',1,'',hydra_zstd('{}'))",[])?;
         Ok(())
     }).await.unwrap();
     let app = super::router(c.clone());
@@ -388,7 +394,7 @@ async fn preview_checks_retained_bytes_for_draft_and_saved_rules_without_applyin
     draft.as_object_mut().unwrap().remove("id");
     draft["expected_revision"] = json!(0);
     for mut body in [json!({"filter":draft}), json!({"filter_id":"rule"})] {
-        body["flow_ids"] = json!(["yes", "no", "gap", "gone"]);
+        body["flow_ids"] = json!(["yes", "no", "gap", "gone", "missing", "live"]);
         let response = post(body).await.unwrap();
         let status = response.status();
         let body: Value =
@@ -402,6 +408,8 @@ async fn preview_checks_retained_bytes_for_draft_and_saved_rules_without_applyin
         assert_eq!(rows[1]["state"], "complete");
         assert_eq!(rows[2]["state"], "partial");
         assert_eq!(rows[3]["state"], "not_retained");
+        assert_eq!(rows[4]["state"], "not_retained");
+        assert_eq!(rows[5]["state"], "active");
     }
     assert_eq!(
         post(json!({"filter_id":"rule","flow_ids":["other"]}))

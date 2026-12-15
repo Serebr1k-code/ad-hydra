@@ -1,12 +1,20 @@
 import {record,type Message} from './traffic'
 export interface HttpPair {name:string;value:string}
 function stringField(message:Pick<Message,'fields'>,key:string):string|undefined{const f=record(message.fields[key]);return f.type==='string'&&typeof f.value==='string'?f.value:undefined}
-function headerRows(field:unknown):{items:HttpPair[];truncated:boolean;available:boolean}{
- const source=record(field),items:HttpPair[]=[];let size=0,truncated=false
- if(source.type!=='list'||!Array.isArray(source.value))return {items,truncated,available:false}
- truncated=source.value.length>128
- for(const entry of source.value.slice(0,128)){const pair=record(record(entry).value),name=record(pair.name),value=record(pair.value);if(name.type!=='string'||value.type!=='string'||typeof name.value!=='string'||typeof value.value!=='string')continue
-  size+=name.value.length+value.value.length;if(size>16384){truncated=true;break}items.push({name:name.value,value:value.value})
+function headerRows(field:unknown, captured:unknown, cut:unknown){
+ const source=record(field),items:HttpPair[]=[]
+ const typed=source.type==='list'&&Array.isArray(source.value)
+ const rows=typed?source.value:captured
+ if(!Array.isArray(rows))return {items,truncated:cut===true,available:false}
+ let size=0,truncated=cut===true||rows.length>128
+ for(const entry of rows.slice(0,128)){
+  const pair=record(typed?record(entry).value:entry)
+  const name=typed?record(pair.name).value:pair.name
+  const value=typed?record(pair.value).value:pair.value
+  if(typeof name!=='string'||typeof value!=='string')continue
+  size+=name.length+value.length
+  if(size>16384){truncated=true;break}
+  items.push({name,value})
  }return {items,truncated,available:true}
 }
 /** Change whitespace only; numbers, duplicate keys and string escapes stay exact. */
@@ -35,7 +43,10 @@ export function isHttpMessage(message:Pick<Message,'fields'>):boolean{return Boo
 export function httpMessage(message:Pick<Message,'fields'|'truncated'>){
  if(!isHttpMessage(message))return undefined
  const method=stringField(message,'http.method'),target=stringField(message,'http.path')??'',status=String(record(message.fields['http.status_code']).value??record(message.fields['http.status']).value??''),reason=stringField(message,'http.reason')??'',version=stringField(message,'http.version')
- const headers=headerRows(message.fields['http.headers']),trailers=headerRows(message.fields['http.trailers']),query:{items:HttpPair[];truncated:boolean}={items:[],truncated:false}
+ const row=record(message)
+ const headers=headerRows(message.fields['http.headers'],row.headers,row.headers_truncated)
+ const trailers=headerRows(message.fields['http.trailers'],row.trailers,row.trailers_truncated)
+ const query:{items:HttpPair[];truncated:boolean}={items:[],truncated:false}
  if(method&&target){try{const url=new URL(target,'http://hydra.invalid');for(const [name,value]of url.searchParams){if(query.items.length===128){query.truncated=true;break}query.items.push({name,value})}}catch{/* Keep the original target visible even if it is not a URL. */}}
  const body=stringField(message,'http.body_text'),contentType=stringField(message,'http.content_type')??headers.items.find(h=>h.name.toLowerCase()==='content-type')?.value.trim()??''
  const length=record(message.fields['http.body_length']).value
