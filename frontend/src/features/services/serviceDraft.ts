@@ -31,7 +31,7 @@ export interface AdvancedDraft {
   on_unavailable?: 'allow' | 'deny'
 }
 
-export type StoredService = Omit<ServiceInput, 'expected_revision'> & {
+export type StoredService = Omit<ServiceInput, 'expected_revision' | 'framing'> & {
   id?: string
   name?: string
   framing?: FramingProfileInput
@@ -99,10 +99,16 @@ function storedGuard(stored: StoredService): GuardBackend {
       }
 }
 
+/** A service payload with the typed framing field (the generated type is deliberately loose). */
+export type ServicePayload = Omit<ServiceInput, 'expected_revision' | 'framing'> & {
+  name: string
+  framing?: FramingProfileInput
+}
+
 export function newServicePayload(
   draft: ServiceDraft,
   framing: FramingProfileInput | undefined,
-): Omit<ServiceInput, 'expected_revision'> & { name: string } {
+): ServicePayload {
   const error = decoderTransportError(draft)
   if (error) throw new Error(error)
   const backend: GuardBackend = {
@@ -113,7 +119,7 @@ export function newServicePayload(
     inspection_mode: 'inline',
     on_unavailable: 'allow',
   }
-  const payload: Omit<ServiceInput, 'expected_revision'> & { name: string } = {
+  const payload: ServicePayload = {
     name: draftName(draft),
     transport: draft.transport,
     protocol_id: draft.decoder,
@@ -134,7 +140,7 @@ export function editServicePayload(
   draft: ServiceDraft,
   stored: StoredService,
   advanced: AdvancedDraft,
-): Omit<ServiceInput, 'expected_revision'> & { name: string } {
+): ServicePayload {
   const error = decoderTransportError(draft)
   if (error) throw new Error(error)
   const backend = storedGuard(stored)
@@ -149,7 +155,7 @@ export function editServicePayload(
   if (advanced.on_unavailable) backend.on_unavailable = advanced.on_unavailable
   const { id: _id, ...rest } = stored as StoredService & { id?: string }
   void _id
-  const payload: Omit<ServiceInput, 'expected_revision'> & { name: string } = {
+  const payload: ServicePayload = {
     ...rest,
     name: draftName(draft),
     transport: draft.transport,
@@ -164,13 +170,11 @@ export function editServicePayload(
 }
 
 /** The stored service with `enabled` toggled and nothing else changed. */
-export function pauseResumePayload(
-  stored: StoredService,
-  enabled: boolean,
-): Omit<ServiceInput, 'expected_revision'> {
+export function pauseResumePayload(stored: StoredService, enabled: boolean): ServicePayload {
   const { id: _id, ...rest } = stored as StoredService & { id?: string }
   void _id
-  return { ...rest, enabled }
+  // The request requires a name; an unnamed legacy service is sent under its id.
+  return { ...rest, name: rest.name ?? _id ?? '', enabled }
 }
 
 function isFraming(id: string): boolean {

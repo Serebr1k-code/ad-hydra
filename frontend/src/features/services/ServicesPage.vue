@@ -12,6 +12,7 @@ import ServiceForm from './ServiceForm.vue'
 import QuickAddForm from './QuickAddForm.vue'
 import { serviceStatusLabel } from './quickAdd'
 import { planFollowUp, timeoutWaitingMessage } from './applyFollowUp'
+import { pauseResumePayload } from './serviceDraft'
 import { serviceErrorText, serviceRequest } from './serviceApi'
 import { backendLabel, unavailableLabel } from './backend'
 import { applyStatusLabel, decoderShortLabel } from '@/shared/labels'
@@ -251,6 +252,24 @@ async function remove(service: Service) {
   } catch (cause) { error.value = errorMessage(cause) }
   finally { busy.value = false }
 }
+// Pause/Resume lives on the row so the edit form does not need an enabled box.
+async function toggleEnabled(service: Service) {
+  if (!data.value || busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await serviceRequest(`/services/${encodeURIComponent(service.id)}`, 'PATCH', {
+      ...pauseResumePayload(service, !service.enabled),
+      expected_revision: data.value.revision,
+    })
+    await load()
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 409) {
+      await load()
+      error.value = 'Service configuration changed. The list was refreshed; try again.'
+    } else error.value = serviceErrorText(cause, service.enabled ? 'pause the service' : 'resume the service')
+  } finally { busy.value = false }
+}
 const applyBanner=computed(()=>!timeoutWaiting.value && data.value?.apply_error?applyErrorBanner(data.value.apply_error,data.value.revision):'')
 const applyErrorDetails=computed(()=>data.value?.apply_error?applyErrorCode(data.value.apply_error):undefined)
 const errorLine=computed(()=>splitErrorReference(error.value))
@@ -311,7 +330,7 @@ onBeforeUnmount(() => {
       <template #cell-transport="{row}"><span class="uppercase">{{row.transport}}</span></template>
       <template #cell-scope="{row}"><span class="whitespace-nowrap font-mono text-xs">{{scopeLabel(row)}}</span><span class="block text-xs text-muted-foreground">{{backendLabel(row)}}</span><span v-if="unavailableLabel(row)" class="block text-xs text-muted-foreground">{{unavailableLabel(row)}}</span></template>
       <template #cell-protocol_id="{row}">{{decoderShortLabel(row.protocol_id)}}</template>
-      <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2"><Button v-if="data?.apply_error && row.enabled && row.applied_enabled === null" variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Retry snapshot for ${row.name || row.id}`" @click="retryService(row)">{{ retrying[row.id] ? 'Retrying…' : 'Retry snapshot' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`View traffic for ${row.name || row.id}`" @click="viewTraffic(row.id)">View traffic</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Add filter for ${row.name || row.id}`" @click="addFilter(row.id)">Add filter</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="edit(row)">Edit</Button><Button variant="destructive" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="remove(row)">Delete</Button></div></template>
+      <template #cell-actions="{ row }"><div class="flex flex-wrap gap-2"><Button v-if="data?.apply_error && row.enabled && row.applied_enabled === null" variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Retry snapshot for ${row.name || row.id}`" @click="retryService(row)">{{ retrying[row.id] ? 'Retrying…' : 'Retry snapshot' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`View traffic for ${row.name || row.id}`" @click="viewTraffic(row.id)">View traffic</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`Add filter for ${row.name || row.id}`" @click="addFilter(row.id)">Add filter</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" :aria-label="`${row.enabled ? 'Pause' : 'Resume'} ${row.name || row.id}`" @click="toggleEnabled(row)">{{ row.enabled ? 'Pause' : 'Resume' }}</Button><Button variant="outline" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="edit(row)">Edit</Button><Button variant="destructive" size="sm" :disabled="busy || Object.values(retrying).some(Boolean)" @click="remove(row)">Delete</Button></div></template>
 
     </DataTable>
     <Dialog :open="formOpen" @update:open="value => { if (!formBusy && !quickBusy) formOpen = value }">
@@ -319,7 +338,7 @@ onBeforeUnmount(() => {
         <template v-if="editing">
           <DialogHeader>
             <DialogTitle>Edit service</DialogTitle>
-            <DialogDescription>Pick the traffic to watch, how to decode it, and how to handle it.</DialogDescription>
+            <DialogDescription>Edit the traffic to watch, how to decode it, and where to mirror it.</DialogDescription>
           </DialogHeader>
           <ServiceForm v-if="formOpen" :key="formGeneration" :service="editing" :revision="formRevision" :guard-status="guardStatus" @busy="value => formBusy = value" @saved="saved" />
         </template>

@@ -1,66 +1,86 @@
 <script setup lang="ts">
+/**
+ * Edit service (operator amendment, 2026-12-15): the same fields as Add —
+ * name, colour, interface/local IP, port, transport, decoder — plus a
+ * Mirroring switch and an Advanced section for the values the simple form does
+ * not show. A save carries every stored field the form does not edit unchanged.
+ */
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import type { RetryAccepted, RetryInput, ServiceInput } from '@/generated/contracts'
 import { api, ApiError, errorMessage } from '@/shared/api/client'
-import { guardModeOptions, guardStatusDetail, guardStatusLabel, type GuardCapability } from '@/shared/guard'
+import { guardModeOptions, guardStatusLabel, guardStatusDetail, type GuardCapability } from '@/shared/guard'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { backendPayload, guardDraft, validateGuardScope } from './guardBackend'
-import {
-  DECODER_OPTIONS,
-  framingDefaults,
-  framingDraftFor,
-  framingPayload,
-  isFramingDecoder,
-  isTcpOnly,
-  validateFraming,
-  type DecoderId,
-  type FramingProfileInput,
-} from './decoders'
-import { RELAY_NOTICE, RELAY_SUBSTITUTION_OPTIONS, relayDraft, relayPayload, validateRelay, type RelayInput } from './relay'
+import { Switch } from '@/components/ui/switch'
+import { DECODER_OPTIONS, framingDraftFor, framingDefaults, framingPayload, isFramingDecoder, validateFraming, type DecoderId, type FramingDraft, type FramingProfileInput } from './decoders'
+import { servicePalette } from './colors'
 import { serviceErrorText, serviceRequest } from './serviceApi'
+import { editServicePayload, hasWiderScope, scopeOf, type AdvancedDraft, type ServiceDraft, type StoredService } from './serviceDraft'
+import { applyServiceMirror, loadServiceMirror, type ServiceMirrorState } from './serviceMirroring'
+import { createMirroringApi, httpMirroringTransport, type MirroringApi } from '@/features/mirroring/mirroringApi'
 
-/** Wire fields narrowed to the typed shapes checked against the generated contract (see decoders.ts / relay.ts). */
-type ServiceSaveInput = ServiceInput & { name?: string; framing?: FramingProfileInput; relay?: RelayInput }
-const props = defineProps<{ service?: Omit<ServiceInput, 'expected_revision'> & { id: string;name?:string; framing?: FramingProfileInput; relay?: RelayInput }; revision: number;guardStatus?:GuardCapability }>()
+type ServiceSaveInput = ServiceInput & { name?: string; framing?: FramingProfileInput }
+const props = defineProps<{
+  service: StoredService & { color?: string | null; applied_enabled?: boolean | null }
+  revision: number
+  guardStatus?: GuardCapability
+  mirroring?: MirroringApi
+}>()
 const emit = defineEmits<{ saved: []; busy: [value: boolean] }>()
+const router = useRouter()
 const initial = props.service
-const form = reactive({
-  name:initial?.name??initial?.id??'',
-  transport: initial?.transport ?? 'tcp',
-  protocol_id: initial?.protocol_id ?? 'raw',
-  enabled: initial?.enabled ?? true,
-  retain_history: initial?.retain_history ?? true,
+const shown = scopeOf(initial)
+const name = ref(initial.name ?? initial.id ?? '')
+const color = ref(typeof initial.color === 'string' ? initial.color : '')
+const network = reactive({ interface: shown.interface, address: shown.address, port: String(shown.port || '') })
+const transport = ref<'tcp' | 'udp'>(initial.transport === 'udp' ? 'udp' : 'tcp')
+const decoder = ref<DecoderId>((initial.protocol_id as DecoderId) ?? 'raw')
+const guardBackend = initial.backend?.kind === 'guard' ? initial.backend : undefined
+const advanced = reactive<Required<AdvancedDraft>>({
+  enabled: initial.enabled ?? true,
+  retain_history: initial.retain_history ?? true,
+  inspection_mode: (guardBackend?.inspection_mode ?? 'inline') as Required<AdvancedDraft>['inspection_mode'],
+  on_unavailable: guardBackend?.on_unavailable ?? 'allow',
 })
-const guard = reactive(guardDraft(initial?.backend))
 // Capture decoder framing parameters; loaded from the saved service so editing
 // round-trips, otherwise the documented defaults of the selected decoder.
-const framing = reactive(
-  initial?.framing && isFramingDecoder(form.protocol_id)
-    ? framingDraftFor(form.protocol_id, initial.framing)
-    : framingDefaults(isFramingDecoder(form.protocol_id) ? form.protocol_id : 'delimiter'),
+const framing = reactive<FramingDraft>(
+  initial.framing && isFramingDecoder(decoder.value)
+    ? framingDraftFor(decoder.value, initial.framing)
+    : framingDefaults(isFramingDecoder(decoder.value) ? decoder.value : 'delimiter'),
 )
-// Traffic handling: capture in place (default) or relay to another host.
-const relay = reactive(relayDraft(initial?.relay))
-// Switching to UDP must never leave a TCP-only decoder selected.
-watch(() => form.transport, transport => {
-  if (transport === 'udp' && isTcpOnly(form.protocol_id as DecoderId)) form.protocol_id = 'raw'
+watch(decoder, id => { Object.assign(framing, framingDefaults(isFramingDecoder(id) ? id : 'delimiter')) })
+// A UDP service cannot use a TCP-only decoder.
+watch(transport, value => {
+  if (value === 'udp' && DECODER_OPTIONS.find(option => option.value === decoder.value)?.tcp_only) decoder.value = 'raw'
 })
-// A decoder change starts from that decoder's documented defaults.
-watch(() => form.protocol_id, id => {
-  Object.assign(framing, framingDefaults(isFramingDecoder(id) ? id : 'delimiter'))
-})
-const framingError = computed(() => validateFraming(form.transport, form.protocol_id, framing))
-const relayError = computed(() => validateRelay(relay))
-const guardModeChoices = computed(() => guardModeOptions(props.guardStatus, initial?.backend?.kind === 'guard' ? initial.backend.inspection_mode : undefined))
+const guardModeChoices = computed(() => guardModeOptions(props.guardStatus, advanced.inspection_mode))
 const guardStatusText = computed(() => guardStatusLabel(props.guardStatus))
-const guardStatusHelp = computed(() => guardStatusDetail(props.guardStatus))
+const framingError = computed(() => (isFramingDecoder(decoder.value) ? validateFraming(transport.value, decoder.value, framing) : ''))
+const widerScope = hasWiderScope(initial)
 
-const savedId=ref(initial?.id), savedRevision=ref(props.revision)
-const savedEnabled=ref(initial?.enabled ?? false)
+// Mirroring: one policy per service, managed through the existing mirroring API.
+const mirroringApi = props.mirroring ?? createMirroringApi(httpMirroringTransport)
+const mirror = ref<ServiceMirrorState>({ enabled: false, shared: false, destinations: [] })
+const mirrorOn = ref(false)
+const mirrorDestination = ref('')
+const mirrorLoading = ref(true)
+const mirrorError = ref('')
+void (async () => {
+  try {
+    mirror.value = await loadServiceMirror(mirroringApi, initial.id!)
+    mirrorOn.value = mirror.value.enabled
+    mirrorDestination.value = mirror.value.policyId ? (await mirroringApi.listPolicies()).policies.find(p => p.id === mirror.value.policyId)?.destination_id ?? '' : (mirror.value.destinations[0]?.id ?? '')
+  } catch (cause) { mirrorError.value = `Mirroring status unavailable: ${errorMessage(cause)}` }
+  finally { mirrorLoading.value = false }
+})()
+
+const savedId = ref(initial.id), savedRevision = ref(props.revision)
+const savedEnabled = ref(initial.enabled ?? false)
 const saving = ref(false)
 const error = ref('')
 const showRetry = ref(false)
@@ -68,45 +88,60 @@ const retrying = ref(false)
 const retryGeneration = ref(0)
 let retryTimer: ReturnType<typeof setTimeout> | undefined
 onBeforeUnmount(() => { retryGeneration.value++; if (retryTimer) clearTimeout(retryTimer) })
+
+const draft = computed<ServiceDraft>(() => ({
+  name: name.value,
+  interface: network.interface.trim(),
+  address: network.address.trim(),
+  port: Number(network.port),
+  transport: transport.value,
+  decoder: decoder.value,
+}))
+
 async function save() {
   if (saving.value) return
-  const guardScope = validateGuardScope(guard, props.guardStatus, initial?.backend?.kind === 'guard' ? initial.backend.inspection_mode : undefined)
-  error.value = !form.name.trim()||new TextEncoder().encode(form.name.trim()).length>256?'Enter a service name up to 256 UTF-8 bytes.':guardScope?.error ?? ''
-  if (!error.value) error.value = framingError.value || relayError.value
+  const port = Number(network.port)
+  error.value = !name.value.trim() || new TextEncoder().encode(name.value.trim()).length > 256
+    ? 'Enter a service name up to 256 UTF-8 bytes.'
+    : !network.interface.trim() || !network.address.trim()
+      ? 'Enter the interface and the local IP the service listens on.'
+      : !Number.isSafeInteger(port) || port < 1 || port > 65535
+        ? 'The service port must be a whole number from 1 to 65535.'
+        : framingError.value
+  if (!error.value) {
+    try { editServicePayload(draft.value, initial, advanced) } catch (cause) { error.value = (cause as Error).message }
+  }
   if (error.value) return
   saving.value = true
   emit('busy', true)
   try {
-    const input: ServiceSaveInput = {
-      name:form.name.trim(),
-      transport: form.transport,
-      protocol_id: form.protocol_id.trim(),
-      enabled: form.enabled,
-      retain_history: form.retain_history,
-      backend: backendPayload(guard, guardScope?.value),
-      expected_revision: savedRevision.value,
-    }
-    // Framing parameters are sent only for the framing decoder ids; relay only
-    // when the operator chose relay instead of capture in place.
-    const framingField = framingPayload(form.protocol_id, framing)
-    if (framingField) input.framing = framingField
-    const relayField = relayPayload(relay)
-    if (relayField) input.relay = relayField
+    // `enabled` stays in the request: it is required, and the Advanced section owns it.
+    const payload = editServicePayload(draft.value, initial, advanced)
+    const framingField = isFramingDecoder(decoder.value) ? framingPayload(decoder.value, framing) : undefined
+    const input: ServiceSaveInput = { ...payload, ...(framingField ? { framing: framingField } : {}), expected_revision: savedRevision.value }
     savedEnabled.value = input.enabled
-    if (savedId.value) {
-      await serviceRequest(`/services/${encodeURIComponent(savedId.value)}`, 'PATCH', input)
-      savedRevision.value = input.expected_revision + 1
-    } else {
-      const created = await serviceRequest<{id?:string}>('/services', 'POST', input)
-      if (typeof created.id === 'string') { savedId.value = created.id; savedRevision.value = input.expected_revision + 1 }
+    await serviceRequest(`/services/${encodeURIComponent(savedId.value!)}`, 'PATCH', input)
+    savedRevision.value = input.expected_revision + 1
+    if (color.value !== (initial.color ?? '')) {
+      await api(`/services/${encodeURIComponent(savedId.value!)}/color`, 'PUT', { color: color.value || null })
     }
+    // Mirroring is applied after the service is saved; a failure here leaves
+    // the service saved and is shown on its own.
+    const mirrorFailure = await applyServiceMirror(mirroringApi, savedId.value!, name.value.trim(), mirrorOn.value, mirrorDestination.value, mirror.value)
+    mirrorError.value = mirrorFailure ?? ''
+    mirror.value = await loadServiceMirror(mirroringApi, savedId.value!)
     showRetry.value = false
+    if (mirrorFailure) {
+      error.value = `The service was saved, but mirroring was not changed: ${mirrorFailure}`
+      saving.value = false
+      emit('busy', false)
+      return
+    }
     emit('saved')
   } catch (cause) {
     error.value = serviceErrorText(cause)
     showRetry.value = Boolean(savedId.value && savedEnabled.value && error.value.startsWith('Service saved;'))
-  }
-  finally { saving.value = false; emit('busy', false) }
+  } finally { saving.value = false; emit('busy', false) }
 }
 function wait(ms: number) {
   return new Promise<void>(resolve => { retryTimer = setTimeout(() => { retryTimer = undefined; resolve() }, ms) })
@@ -148,70 +183,52 @@ async function retrySnapshot() {
 
 <template>
   <form id="service-form" class="space-y-4" @submit.prevent="save">
-    <div class="space-y-2"><Label for="service-name">Name</Label><Input id="service-name" v-model="form.name" required maxlength="256" :disabled="saving" placeholder="e.g. Aquarius" /></div>
-    <div class="space-y-2">
-      <Label for="service-transport">Transport</Label>
-      <Select v-model="form.transport" :disabled="saving">
-        <SelectTrigger id="service-transport"><SelectValue /></SelectTrigger>
-        <SelectContent><SelectItem value="tcp">TCP</SelectItem><SelectItem value="udp">UDP</SelectItem></SelectContent>
-      </Select>
-    </div>
-    <div class="space-y-3 rounded-md border p-3" data-guard-scope>
-      <p class="text-sm font-medium">What traffic to watch</p>
-      <p class="text-xs text-muted-foreground" data-guard-status>{{ guardStatusText }}</p>
-      <p class="text-xs text-muted-foreground">{{ guardStatusHelp }}</p>
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div class="space-y-2"><Label for="service-name">Name</Label><Input id="service-name" v-model="name" required maxlength="256" :disabled="saving" placeholder="e.g. Aquarius" /></div>
       <div class="space-y-2">
-        <Label for="guard-interfaces">Observation interfaces</Label>
-        <Input id="guard-interfaces" v-model="guard.interfaces" :disabled="saving" placeholder="e.g. lab0, eth1" aria-describedby="guard-interfaces-help" />
-        <p id="guard-interfaces-help" class="text-xs text-muted-foreground">Up to 8 existing Linux interfaces. Wildcards and whole-machine attachment are not accepted.</p>
-      </div>
-      <div class="space-y-2">
-        <Label for="guard-addresses">Local service addresses</Label>
-        <Input id="guard-addresses" v-model="guard.local_addresses" :disabled="saving" placeholder="e.g. 192.0.2.10, 2001:db8::10" aria-describedby="guard-addresses-help" />
-        <p id="guard-addresses-help" class="text-xs text-muted-foreground">Concrete unicast addresses the service listens on. No 0.0.0.0 or multicast scope.</p>
-      </div>
-      <div class="space-y-2">
-        <Label for="guard-ports">Service ports</Label>
-        <Input id="guard-ports" v-model="guard.service_ports" :disabled="saving" placeholder="e.g. 8000, 8443" aria-describedby="guard-ports-help" />
-        <p id="guard-ports-help" class="text-xs text-muted-foreground">Up to 32 ports from 1 to 65535. Guard owns this in-place scope instead of a listener.</p>
-      </div>
-      <div class="space-y-2">
-        <Label for="guard-mode">Blocking strictness</Label>
-        <Select v-model="guard.inspection_mode" :disabled="saving">
-          <SelectTrigger id="guard-mode"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem v-for="option in guardModeChoices" :key="option.value" :value="option.value" :disabled="option.disabled">{{ option.label }}</SelectItem></SelectContent>
-        </Select>
-        <p v-for="option in guardModeChoices.filter(item => item.value === guard.inspection_mode)" :key="option.value" class="text-xs text-muted-foreground" data-guard-mode-detail>{{ option.reason }}</p>
-      </div>
-      <div class="space-y-2">
-        <Label for="guard-unavailable">When Guard cannot inspect the service</Label>
-        <Select v-model="guard.on_unavailable" :disabled="saving">
-          <SelectTrigger id="guard-unavailable"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="allow">Allow · the service stays reachable</SelectItem><SelectItem value="deny">Deny · the service is refused without inspection</SelectItem></SelectContent>
+        <Label for="service-color">Colour</Label>
+        <Select v-model="color" :disabled="saving">
+          <SelectTrigger id="service-color" class="w-full" data-service-color><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="">Automatic</SelectItem>
+            <SelectItem v-for="option in servicePalette" :key="option.value" :value="option.value">{{ option.name }}</SelectItem>
+          </SelectContent>
         </Select>
       </div>
-      <p class="text-xs text-muted-foreground">This policy is enforced by Core/Guard. The UI neither runs nor proves a kernel decision.</p>
     </div>
-    <div class="space-y-2">
-      <p class="text-sm font-medium">How to decode it</p>
-      <Label for="service-profile">Decoder</Label>
-      <Select v-model="form.protocol_id" :disabled="saving">
-        <SelectTrigger id="service-profile" data-decoder-select><SelectValue /></SelectTrigger>
-        <SelectContent><SelectItem v-for="option in DECODER_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
-      </Select>
-      <p class="text-sm text-muted-foreground">Guard decodes with its built-in decoders. The framed decoders follow the stream of bytes on TCP only.</p>
+    <div class="grid gap-4 sm:grid-cols-3">
+      <div class="space-y-2"><Label for="service-interface">Interface</Label><Input id="service-interface" v-model="network.interface" :disabled="saving" placeholder="e.g. eth0" /><p v-if="widerScope" class="text-xs text-muted-foreground">This service also watches further interfaces, addresses or ports. They stay unchanged unless Advanced is edited.</p></div>
+      <div class="space-y-2"><Label for="service-address">Local IP</Label><Input id="service-address" v-model="network.address" :disabled="saving" placeholder="e.g. 192.0.2.10" /></div>
+      <div class="space-y-2"><Label for="service-port">Port</Label><Input id="service-port" v-model="network.port" inputmode="numeric" maxlength="5" :disabled="saving" placeholder="e.g. 8080" /></div>
     </div>
-    <div v-if="isFramingDecoder(form.protocol_id)" class="space-y-3 rounded-md border p-3" data-framing-fields>
-      <div v-if="form.protocol_id === 'delimiter'" class="space-y-2">
+    <div class="grid gap-4 sm:grid-cols-2">
+      <div class="space-y-2">
+        <Label for="service-transport">Transport</Label>
+        <Select v-model="transport" :disabled="saving">
+          <SelectTrigger id="service-transport"><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem value="tcp">TCP</SelectItem><SelectItem value="udp">UDP</SelectItem></SelectContent>
+        </Select>
+      </div>
+      <div class="space-y-2">
+        <Label for="service-profile">Decoder</Label>
+        <Select v-model="decoder" :disabled="saving">
+          <SelectTrigger id="service-profile" data-decoder-select><SelectValue /></SelectTrigger>
+          <SelectContent><SelectItem v-for="option in DECODER_OPTIONS" :key="option.value" :value="option.value" :disabled="transport === 'udp' && option.tcp_only">{{ option.label }}</SelectItem></SelectContent>
+        </Select>
+      </div>
+    </div>
+    <div v-if="isFramingDecoder(decoder)" class="space-y-3 rounded-md border p-3" data-framing-fields>
+      <p class="text-sm font-medium">Framing</p>
+      <div v-if="decoder === 'delimiter'" class="space-y-2">
         <Label for="framing-delimiter">Delimiter</Label>
         <Input id="framing-delimiter" v-model="framing.delimiter_text" :disabled="saving" placeholder="e.g. \r\n" aria-describedby="framing-delimiter-help" />
         <p id="framing-delimiter-help" class="text-xs text-muted-foreground">Escape sequences work: \n, \r, \t, \0, \\ or \xHH, or a short literal text. 1–64 bytes.</p>
       </div>
-      <div v-if="form.protocol_id === 'fixed_size'" class="space-y-2">
+      <div v-if="decoder === 'fixed_size'" class="space-y-2">
         <Label for="framing-size">Frame size (bytes)</Label>
         <Input id="framing-size" v-model="framing.frame_size" type="number" min="1" :disabled="saving" />
       </div>
-      <div v-if="form.protocol_id === 'length_prefix'" class="grid gap-3 sm:grid-cols-2">
+      <div v-if="decoder === 'length_prefix'" class="grid gap-3 sm:grid-cols-2">
         <div class="space-y-2">
           <Label for="framing-offset">Length field offset (bytes)</Label>
           <Input id="framing-offset" v-model="framing.offset" type="number" min="0" :disabled="saving" />
@@ -242,48 +259,54 @@ async function retrySnapshot() {
       </div>
       <p v-if="framingError" role="alert" class="text-sm text-destructive" data-framing-error>{{ framingError }}</p>
     </div>
-    <div class="space-y-3 rounded-md border p-3" data-traffic-handling>
-      <p class="text-sm font-medium">How to handle it</p>
-      <div class="space-y-2">
-        <Label for="service-relay-mode">Traffic handling</Label>
-        <Select v-model="relay.mode" :disabled="saving">
-          <SelectTrigger id="service-relay-mode"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="capture">Capture in place</SelectItem><SelectItem value="relay">Relay to another host</SelectItem></SelectContent>
-        </Select>
+
+    <div class="space-y-3 rounded-md border p-3" data-service-mirroring>
+      <div class="flex items-center justify-between gap-3">
+        <div>
+          <p class="text-sm font-medium">Mirroring</p>
+          <p class="text-xs text-muted-foreground">Send diagnostic copies of this service's traffic to a collector. Copies never affect the service or its filters.</p>
+        </div>
+        <Switch id="service-mirroring" v-model="mirrorOn" :disabled="saving || mirrorLoading || mirror.shared" :aria-label="'Mirroring for ' + name" />
       </div>
-      <div v-if="relay.mode === 'relay'" class="space-y-3" data-relay-fields>
-        <p class="text-xs text-muted-foreground">{{ RELAY_NOTICE }}</p>
+      <p v-if="mirror.shared" class="text-xs text-muted-foreground" data-mirror-shared>This service shares a mirror policy with other services. Manage it on the <Button type="button" variant="link" class="h-auto p-0" @click="router.push('/mirroring')">Mirroring page</Button>.</p>
+      <div v-else-if="mirrorOn" class="space-y-2">
+        <Label for="mirror-destination">Destination</Label>
+        <Select v-model="mirrorDestination" :disabled="saving || mirrorLoading">
+          <SelectTrigger id="mirror-destination" class="w-full"><SelectValue placeholder="Choose a destination" /></SelectTrigger>
+          <SelectContent><SelectItem v-for="option in mirror.destinations" :key="option.id" :value="option.id">{{ option.name }}</SelectItem></SelectContent>
+        </Select>
+        <p v-if="!mirrorLoading && !mirror.destinations.length" class="text-xs text-muted-foreground" data-mirror-no-destination>There is no mirror destination yet. Add one on the <Button type="button" variant="link" class="h-auto p-0" @click="router.push('/mirroring')">Mirroring page</Button>, then enable mirroring here.</p>
+      </div>
+      <p v-if="mirrorError && !error" role="alert" class="text-sm text-destructive" data-mirror-error>{{ mirrorError }}</p>
+    </div>
+
+    <details class="rounded-md border p-3" data-service-advanced>
+      <summary class="cursor-pointer text-sm font-medium">Advanced</summary>
+      <div class="mt-3 space-y-3">
+        <p class="text-xs text-muted-foreground" data-guard-status>{{ guardStatusText }}</p>
+        <div class="flex items-center gap-2"><Checkbox id="service-enabled" v-model="advanced.enabled" :disabled="saving" /><Label for="service-enabled">Service enabled</Label></div>
+        <div class="space-y-1">
+          <div class="flex items-center gap-2"><Checkbox id="service-retain-history" v-model="advanced.retain_history" :disabled="saving" /><Label for="service-retain-history">Keep a history of finished streams</Label></div>
+        </div>
         <div class="grid gap-3 sm:grid-cols-2">
           <div class="space-y-2">
-            <Label for="relay-host">Destination host</Label>
-            <Input id="relay-host" v-model="relay.host" :disabled="saving" placeholder="e.g. 10.0.0.5" />
+            <Label for="guard-mode">Blocking strictness</Label>
+            <Select v-model="advanced.inspection_mode" :disabled="saving">
+              <SelectTrigger id="guard-mode"><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem v-for="option in guardModeChoices" :key="option.value" :value="option.value" :disabled="option.disabled">{{ option.label }}</SelectItem></SelectContent>
+            </Select>
+            <p v-for="option in guardModeChoices.filter(item => item.value === advanced.inspection_mode)" :key="option.value" class="text-xs text-muted-foreground" data-guard-mode-detail>{{ option.reason }}</p>
           </div>
           <div class="space-y-2">
-            <Label for="relay-port">Destination port</Label>
-            <Input id="relay-port" v-model="relay.port" type="number" min="1" max="65535" :disabled="saving" placeholder="1–65535" />
+            <Label for="guard-unavailable">When Guard cannot inspect the service</Label>
+            <Select v-model="advanced.on_unavailable" :disabled="saving">
+              <SelectTrigger id="guard-unavailable"><SelectValue /></SelectTrigger>
+              <SelectContent><SelectItem value="allow">Allow · the service stays reachable</SelectItem><SelectItem value="deny">Deny · the service is refused without inspection</SelectItem></SelectContent>
+            </Select>
           </div>
         </div>
-        <div class="space-y-2">
-          <Label for="relay-substitute">Replace flags with fakes</Label>
-          <Select v-model="relay.substitute" :disabled="saving">
-            <SelectTrigger id="relay-substitute"><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem v-for="option in RELAY_SUBSTITUTION_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem></SelectContent>
-          </Select>
-        </div>
-        <p v-if="relayError" role="alert" class="text-sm text-destructive" data-relay-error>{{ relayError }}</p>
       </div>
-    </div>
-    <div class="flex items-center gap-2">
-      <Checkbox id="service-enabled" v-model="form.enabled" :disabled="saving" />
-      <Label for="service-enabled">Enable Guard observation</Label>
-    </div>
-    <div class="space-y-1">
-      <div class="flex items-center gap-2">
-        <Checkbox id="service-retain-history" v-model="form.retain_history" :disabled="saving" />
-        <Label for="service-retain-history">Retain completed stream history</Label>
-      </div>
-      <p class="text-sm text-muted-foreground">Keeps compressed history so finished streams remain inspectable.</p>
-    </div>
+    </details>
     <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
     <div v-if="showRetry && savedId && savedEnabled" class="space-y-2 rounded-md border p-3">
       <p class="text-sm text-muted-foreground">If the Guard rejected the snapshot, resolve the reported failure, then retry. The retry leaves this form draft unsaved.</p>

@@ -28,7 +28,7 @@ const guard: Extract<BackendInput, { kind: 'guard' }> = {
 
 const relaySample = { mode: 'relay', host: '10.0.0.5', port: 8080, substitute: 'never' }
 const framingSample = {
-  framing: { kind: 'delimiter', delimiter: [13, 10] },
+  framing: { kind: 'delimiter' as const, delimiter: [13, 10] },
   max_frame: 8192,
 }
 
@@ -133,6 +133,12 @@ describe('pauseResumePayload', () => {
     // The request body never carries the id; everything else is the stored service.
     const { id: _id, ...withoutId } = source
     void _id
-    expect(paused).toEqual({ ...withoutId, enabled: false })
+    expect(paused).toEqual({ ...withoutId, name: 'Shop', enabled: false })
+  })
+
+  test('an unnamed stored service is paused under its id, because the request needs a name', () => {
+    const paused = pauseResumePayload(stored({ name: undefined }), false)
+    expect(paused.name).toBe('svc-1')
+    expect(paused.enabled).toBe(false)
   })
 })
