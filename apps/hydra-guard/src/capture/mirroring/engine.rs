@@ -1573,7 +1573,8 @@ mod tests {
         apply_archive(&engine, 1, policy);
         let before = engine.status();
         engine.try_enqueue(test_observation("svc", 1, b"x"));
-        assert!(factory.sink("p1").wait_records(1, Duration::from_secs(2)));
+        // The sink wakes its waiters before the worker updates engine counters.
+        assert!(wait_for_forwarded(&engine, before.forwarded_records + 1));
         assert_eq!(factory.sink("p1").record_count(), 1);
         let after = engine.status();
         assert_eq!(after.forwarded_records, before.forwarded_records + 1);
