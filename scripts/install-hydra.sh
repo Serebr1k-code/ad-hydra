@@ -742,10 +742,15 @@ def install(bundle,directory):
         if not users: create_initial_user()
         run('systemctl','daemon-reload')
         # Farm mode never starts Guard: the binary is still installed and
-        # verified above, but its unit is neither enabled nor started.
+        # verified above, but its unit is neither enabled nor started. A Guard
+        # left running from an earlier full-mode install is stopped here, because
+        # nothing would serve its socket.
         enabled_names=[name for name in names if not (core_mode=='farm' and name=='hydra-guard')]
         active_names=[name for name in enabled_names if name=='hydra-core' or core_mode!='farm']
         run('systemctl','enable',*enabled_names)
+        if core_mode=='farm':
+            run('systemctl','disable','hydra-guard',check=False)
+            run('systemctl','stop','hydra-guard',check=False)
         run('systemctl','restart','hydra-core')
         if core_mode!='farm': run('systemctl','restart','hydra-guard')
         healthy=False
