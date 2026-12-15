@@ -44,3 +44,8 @@ export function parseConsoleMode(value: unknown): ConsoleMode {
 }
 
 export const FARM_MODE_HEADER = 'Farm-only mode'
+
+/** The live event stream is a traffic route; farm mode does not serve it. */
+export function liveEventsAllowed(mode: ConsoleMode): boolean {
+  return mode === 'full'
+}

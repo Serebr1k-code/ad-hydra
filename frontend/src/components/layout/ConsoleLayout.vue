@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { computed,ref,onMounted,onUnmounted } from 'vue'
+import { computed,ref,onMounted,onUnmounted,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
 import { Button } from '@/components/ui/button'
 import {loadUserDirectory,clearUserDirectory} from '@/shared/users/directory'
 import { api,events,errorMessage } from '@/shared/api/client'
 import { isTransientGuardTimeout } from '@/shared/api/errors'
-import { FARM_MODE_HEADER, visibleSections, type ConsoleMode } from '@/app/consoleMode'
-const props = defineProps<{ mode?: ConsoleMode }>()
+import { FARM_MODE_HEADER, liveEventsAllowed, visibleSections, type ConsoleMode } from '@/app/consoleMode'
+const props = defineProps<{ mode?: ConsoleMode; modeKnown?: boolean }>()
 const emit = defineEmits<{status:[value:string,connected:boolean]}>()
 const route = useRoute(), router = useRouter(), notice = ref('')
 const sections = computed(()=>visibleSections(props.mode ?? 'full'))
 const farmOnly = computed(()=>props.mode === 'farm')
+// The mode is read after sign-in. Until it is known, start nothing that depends on it.
+const settled = computed(()=>props.modeKnown !== false)
 const abort = new AbortController()
 let mounted=true
 let interval: ReturnType<typeof setInterval> | undefined
@@ -36,20 +38,6 @@ async function status() {
 }
 onMounted(() => {
   void loadUserDirectory().catch(e=>{notice.value=errorMessage(e)})
-  if(farmOnly.value){
-    // No Guard connection exists in farm mode; the router handles page redirects.
-    if(mounted) emit('status',FARM_MODE_HEADER,true)
-  } else {
-    void status(); interval = setInterval(() => void status(),5000)
-  }
-  void events(frame => {
-    if (frame.startsWith('event: loss')) notice.value = 'Live events were dropped. Refresh traffic.'
-    const line = frame.split('\n').find(x => x.startsWith('data:'))
-    if (line) try {
-      const data: unknown = JSON.parse(line.slice(5))
-      if (data && typeof data === 'object' && 'kind' in data && data.kind === 'event_loss') notice.value = 'Inspection reported lost events. Refresh traffic for details.'
-    } catch { /* Invalid metadata never enters the DOM. */ }
-  },abort.signal)
 })
 onUnmounted(() => { mounted=false;clearUserDirectory();abort.abort(); clearInterval(interval) })
 </script>
